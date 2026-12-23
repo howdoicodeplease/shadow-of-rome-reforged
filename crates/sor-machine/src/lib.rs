@@ -52,6 +52,7 @@ pub mod weekly;
 pub mod arena_mix;
 pub mod team_fights;
 pub mod parry;
+pub mod guard_sight;
 pub mod vr_physical;
 pub mod pause_screen;
 pub mod title_screen;

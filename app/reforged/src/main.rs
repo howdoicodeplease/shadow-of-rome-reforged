@@ -87,6 +87,7 @@ mod saves;
 mod settings_menu;
 mod settings_test;
 mod play_test;
+mod slow_keep;
 mod snapshots;
 mod starting;
 mod startup;
@@ -300,6 +301,8 @@ fn main() {
         }
     }
     bootlog::start();
+    // Before any thread starts: the environment is read from many.
+    slow_keep::init();
     win_sched::init();
     let mut args = parse_args();
     if args.verify_data {

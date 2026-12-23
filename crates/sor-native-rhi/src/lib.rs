@@ -29,6 +29,7 @@ pub mod gs;
 pub mod prep_more;
 pub mod prep_shadows;
 pub mod pipe_memo;
+mod pipe_ahead;
 pub mod rt_rr;
 pub mod settle;
 pub mod rt_vk;
@@ -717,6 +718,9 @@ pub struct Prep {
     /// Parallax relief depth of native textures that carry a height in
     /// alpha (`sor_native::parallax`), by key; as the wgpu backend's.
     pub parallax: HashMap<u64, f32>,
+    /// Textures that are natural ground (`sor_native::seams::GROUNDS` row),
+    /// by the key they are drawn with; empty while its joins are left alone.
+    pub grounds: HashMap<u64, u8>,
     /// Material shading (off: every draw exactly as before).
     pub materials: Materials,
     /// Textures (native keys) whose material maps the backend holds.
@@ -960,10 +964,18 @@ impl Prep {
         });
     }
 
+    /// `flags.x` of a natural ground texture (`sor_native::seams`).
+    fn ground_flags(&self, m: &Material, overlay: bool) -> u32 {
+        let Some(TexRef::Native(k)) = m.texture else { return 0 };
+        let Some(&g) = self.grounds.get(&k).filter(|_| m.repeat && m.tfx == TexFunc::Modulate) else { return 0 };
+        sor_native::seams::GROUNDS[g as usize].packed() | if overlay { sor_native::seams::OVERLAY } else { 0 }
+    }
+
     fn stage(&mut self, d: &StageDraw, t: &Target, out: &mut Vec<Rec>) {
-        // Relief pieces some way off are all small triangles: nothing to
+        let overlay = sor_native::seams::is_overlay(d.mesh);
+        // Relief pieces and ground overlays some way off are all small triangles: nothing to
         // cut at the screen's border, a sixth of the vertex work.
-        let band = band_clip(t.gs_size) && !(sor_native::relief::is_relief(d.mesh) && !d.clip);
+        let band = band_clip(t.gs_size) && !((sor_native::relief::is_relief(d.mesh) || overlay) && !d.clip);
         let Some(ranges) = self.stage_ranges.get(&d.mesh) else {
             return skip(&mut self.stats, "stage mesh not uploaded");
         };
@@ -995,7 +1007,7 @@ impl Prep {
                 offset_size: [d.camera.offset[0], d.camera.offset[1], t.gs_size[0], t.gs_size[1]],
                 misc: [d.alpha as f32, depth_scale(t.zpsm), m.alpha_param(), d.camera.fog_scale],
                 flags: [
-                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (sor_native::rt::relight::active() as u32) << 6,
+                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (sor_native::rt::relight::active() as u32) << 6 | self.ground_flags(m, overlay),
                     textured as u32,
                     m.tfx as u32,
                     m.tcc as u32,
@@ -1183,7 +1195,7 @@ mod meshlet_tests {
 /// (ns, count) spent making the native renderer's own DX12 pipelines.
 pub fn dx12_pipelines_made() -> (u64, u64) {
     #[cfg(windows)]
-    return rhi_dx12::pipeline::made();
+    return rhi_dx12::pso_cache::made();
     #[cfg(not(windows))]
     (0, 0)
 }

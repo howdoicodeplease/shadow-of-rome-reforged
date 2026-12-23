@@ -374,6 +374,13 @@ fn main() {
         *over.lock().expect("enemies") = Some(sor_machine::enemies::Scale::percent(p));
         stats
     });
+    // SOR_GUARD_SIGHT=original|reduced|short: the guard sight hook.
+    let guard_sight = std::env::var("SOR_GUARD_SIGHT").ok().and_then(|v| sor_machine::guard_sight::Level::parse(&v)).map(|l| {
+        let m = boot.machine().expect("machine");
+        sor_machine::guard_sight::global().set(l);
+        sor_machine::guard_sight::install(m, sor_machine::guard_sight::global().clone());
+        l
+    });
     // --parry LEVEL: the parry hook (sor_machine::parry).
     let parry = parry_level.map(|lv| {
         let m = boot.machine().expect("machine");
@@ -1366,6 +1373,9 @@ fn main() {
             }
         }
         println!("memory faults: {} {:x?}", m.ram.fault_count, &m.ram.faults[..m.ram.faults.len().min(8)]);
+        if let Some(l) = guard_sight {
+            println!("guard sight {}: {} sight tests scaled", l.as_str(), sor_machine::guard_sight::scaled_calls());
+        }
         if let Some(p) = dump_ram {
             let _ = std::fs::write(p, &m.ram.main);
         }

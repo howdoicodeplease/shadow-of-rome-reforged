@@ -31,6 +31,12 @@ where
 /// [`NetGame::step`]).
 const LOCKSTEP_AFTER: i32 = 20;
 
+/// Input delay (frames) while frames are played only with every input in
+/// (a movie, a long load). At the usual delay of two, a frame's inputs are
+/// asked of the others only two frames before it plays, and a movie ran
+/// at a third of its speed over a 160 ms round trip.
+const LOCKSTEP_DELAY: usize = 10;
+
 /// What happened over the session (shown in the overlay and logs).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NetStats {
@@ -88,6 +94,10 @@ where
     /// Players whose connection is shaky right now (no news for a while;
     /// the game waits for them until they come back or time out).
     pub shaky: Vec<PlayerHandle>,
+    /// Since when each of them has been quiet.
+    quiet: Vec<(PlayerHandle, std::time::Instant)>,
+    /// Players this PC has reached since the session began.
+    pub reached: Vec<PlayerHandle>,
     /// The co-op hook: told which players are away (dropped out, or a
     /// seat kept for someone who left) before every frame, on every PC
     /// alike (the inputs say so).
@@ -96,6 +106,10 @@ where
     pub empty: Vec<PlayerHandle>,
     /// Players in the game (the machine's player slots 1..=n).
     players: usize,
+    /// This side's usual input delay, and whether [`LOCKSTEP_DELAY`] is in
+    /// force instead (`None`: the delay is left alone).
+    delay: Option<usize>,
+    slow_input: bool,
     /// Frames to hold back (GGRS's time sync: this side is ahead).
     skip: u32,
     pub stats: NetStats,
@@ -124,7 +138,7 @@ where
     pub fn new(sess: P2PSession<Cfg<A>>, players: usize, keep: usize) -> Self {
         let keep = keep.max(sess.max_prediction() + 2);
         SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        NetGame { sess, rw: Rewind::new(keep), before_frame: None, disconnected: false, gone: Vec::new(), shaky: Vec::new(), coop: None, empty: Vec::new(), players, skip: 0, stats: NetStats::default(), log: Vec::new(), sums: None, deep: None, used: None, played: Default::default(), kept: Default::default(), hashes: None }
+        NetGame { sess, rw: Rewind::new(keep), before_frame: None, disconnected: false, gone: Vec::new(), shaky: Vec::new(), quiet: Vec::new(), reached: Vec::new(), coop: None, empty: Vec::new(), players, delay: None, slow_input: false, skip: 0, stats: NetStats::default(), log: Vec::new(), sums: None, deep: None, used: None, played: Default::default(), kept: Default::default(), hashes: None }
     }
 
     pub fn running(&self) -> bool {
@@ -147,17 +161,19 @@ where
                     self.shaky.retain(|h| !hs.contains(h));
                     self.log.push(format!("{addr:?} left (players {hs:?})"));
                 }
-                GgrsEvent::NetworkInterrupted { addr, disconnect_timeout } => {
+                GgrsEvent::NetworkInterrupted { addr, .. } => {
                     for h in self.sess.handles_by_address(addr.clone()) {
                         if !self.shaky.contains(&h) {
                             self.shaky.push(h);
+                            self.quiet.push((h, std::time::Instant::now() - NOTIFY_DELAY));
                         }
                     }
-                    self.log.push(format!("{addr:?} not heard from (dropped in {disconnect_timeout} ms unless it comes back)"));
+                    self.log.push(format!("{addr:?} not heard from for a second"));
                 }
                 GgrsEvent::NetworkResumed { addr } => {
                     let hs = self.sess.handles_by_address(addr.clone());
                     self.shaky.retain(|h| !hs.contains(h));
+                    self.quiet.retain(|(h, _)| !hs.contains(h));
                     self.log.push(format!("{addr:?} back"));
                 }
                 GgrsEvent::DesyncDetected { frame, local_checksum, remote_checksum, addr } => {
@@ -169,9 +185,64 @@ where
                         self.log.push(format!("connecting to {addr:?} ({count}/{total})"));
                     }
                 }
+                GgrsEvent::Synchronized { addr } => {
+                    self.reached.extend(self.sess.handles_by_address(addr.clone()));
+                    self.log.push(format!("connected to {addr:?}"));
+                }
                 other => self.log.push(format!("{other:?}")),
             }
         }
+    }
+
+    /// Sends this side's inputs further ahead while in lockstep (`on`), and
+    /// as usual again once the frames can be kept (`off`).
+    fn lockstep_delay(&mut self, on: bool, off: bool) {
+        let Some(usual) = self.delay else { return };
+        if self.slow_input == on || (self.slow_input && !off) {
+            return;
+        }
+        self.slow_input = on;
+        let delay = if on { LOCKSTEP_DELAY.max(usual) } else { usual };
+        for h in self.sess.local_player_handles() {
+            let _ = self.sess.set_input_delay(h, delay);
+        }
+    }
+
+    /// The only other PC has left (`handle`: a player there): this one
+    /// plays on by itself.
+    pub fn let_go(&mut self, handle: PlayerHandle) {
+        if self.gone.contains(&handle) {
+            return;
+        }
+        // Before the first frame: see `alone`.
+        if self.sess.current_frame() > 0 {
+            let _ = self.sess.disconnect_player(handle);
+        }
+        self.gone.push(handle);
+    }
+
+    /// The other PC left before the first frame was played. GGRS would go
+    /// back to a frame that has not begun, and panic; nothing has happened
+    /// yet, so a session without anyone else takes its place.
+    fn alone(&mut self) -> Result<(), String> {
+        let me = self.sess.local_player_handles();
+        self.sess = solo_session(self.players)?;
+        self.delay = None;
+        self.empty.extend(self.gone.iter().filter(|h| !me.contains(h)));
+        self.empty.sort_unstable();
+        self.empty.dedup();
+        self.shaky.clear();
+        self.quiet.clear();
+        self.played.clear();
+        self.kept.clear();
+        self.skip = 0;
+        self.log.push("the other PC left before the game began: playing on without it".into());
+        Ok(())
+    }
+
+    /// Players nothing has been heard from for `time` (a second or more).
+    pub fn silent(&self, time: std::time::Duration) -> Vec<PlayerHandle> {
+        self.quiet.iter().filter(|(h, t)| t.elapsed() >= time && !self.gone.contains(h)).map(|(h, _)| *h).collect()
     }
 
     /// Puts the game at the start of GGRS frame `frame`, which has no
@@ -249,6 +320,9 @@ where
     fn step_inner(&mut self, boot: &mut Boot, local: &[(PlayerHandle, NetInput)]) -> Result<Step, String> {
         self.sess.poll_remote_clients();
         self.events();
+        if self.sess.current_frame() == 0 && self.gone.iter().any(|h| !self.empty.contains(h)) {
+            self.alone()?;
+        }
         let waiting = Step { waiting: true, ..Step::default() };
         if !self.running() {
             return Ok(waiting);
@@ -266,6 +340,7 @@ where
         let keepable = boot.rewind_ready().is_ok();
         let cur = self.sess.current_frame();
         let near = self.kept.range(..=cur).next_back().is_some_and(|(f, _)| cur - f < LOCKSTEP_AFTER);
+        self.lockstep_delay(!keepable && !near, keepable);
         if !keepable && !near && self.sess.confirmed_frame() < cur {
             self.stats.waits += 1;
             return Ok(waiting);
@@ -434,10 +509,11 @@ where
     }
 }
 
-/// Players 2.. with no input or an unplugged pad (bit per slot).
+/// Players with no input or an unplugged pad (bit per slot). Player 1 too:
+/// their seat stays when the first host has left.
 pub fn away_mask(inputs: &[Option<NetInput>]) -> u8 {
     let mut m = 0;
-    for (k, i) in inputs.iter().enumerate().skip(1).take(8) {
+    for (k, i) in inputs.iter().enumerate().take(8) {
         if i.is_none_or(|i| i.flags & crate::input::PRESENT == 0) {
             m |= 1 << k;
         }
@@ -448,24 +524,65 @@ pub fn away_mask(inputs: &[Option<NetInput>]) -> u8 {
 /// How long a peer may go unheard before it counts as gone.
 pub const DISCONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// ... and before it is shown as not heard from.
+const NOTIFY_DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
+
 /// Peers' addresses for [`udp_game`]: (player slot, where its inputs come from).
 pub type Peers = Vec<(usize, crate::relay::PeerAddr)>;
 
+/// The socket of a session with nobody else in it.
+struct Nobody;
+
+impl<A> ggrs::NonBlockingSocket<A> for Nobody
+where
+    A: Clone + PartialEq + Eq + Hash + Send + Sync + Debug,
+{
+    fn send_to(&mut self, _: &ggrs::Message, _: &A) {}
+
+    fn receive_all_messages(&mut self) -> Vec<(A, ggrs::Message)> {
+        Vec::new()
+    }
+}
+
+/// A session with every player on this PC.
+fn solo_session<A>(players: usize) -> Result<P2PSession<Cfg<A>>, String>
+where
+    A: Clone + PartialEq + Eq + Hash + Send + Sync + Debug + 'static,
+{
+    let mut b = ggrs::SessionBuilder::<Cfg<A>>::new().with_num_players(players).map_err(|e| e.to_string())?.with_max_prediction_window(8);
+    for k in 0..players {
+        b = b.add_player(ggrs::PlayerType::Local, k).map_err(|e| e.to_string())?;
+    }
+    b.start_p2p_session(Nobody).map_err(|e| e.to_string())
+}
+
+/// The other PCs in a game with `peers` (a kept seat is played at the
+/// host's address).
+pub fn other_pcs(peers: &Peers) -> usize {
+    peers.iter().map(|(_, a)| a).collect::<std::collections::HashSet<_>>().len()
+}
+
 /// A session over UDP on `port`: `me` plays slot `me`, the others are at
-/// `peers`. `SOR_NET_LAG=delay,jitter,loss` (ms, ms, percent) adds a bad
-/// connection on purpose (tests).
-pub fn udp_game(port: u16, players: usize, me: usize, hub: bool, peers: &Peers, input_delay: usize, relay: Option<std::sync::Arc<crate::relay::Hub>>) -> Result<NetGame<crate::relay::PeerAddr>, String> {
-    use crate::lossy::{Conditions, Lossy};
+/// `peers`; `routes` says how packets go through the host.
+/// `SOR_NET_LAG=delay,jitter,loss` (ms, ms, percent) adds a bad connection
+/// on purpose (tests).
+///
+/// With two or more other PCs the session itself never gives anyone up:
+/// each PC would stop hearing a player at a different frame, and the ones
+/// that heard most would have to go back further than they can (GGRS
+/// panics there). Whoever runs the session watches [`NetGame::silent`] and
+/// starts a new one without the player.
+#[allow(clippy::too_many_arguments)]
+pub fn udp_game(port: u16, players: usize, me: usize, hub: bool, peers: &Peers, input_delay: usize, relay: Option<std::sync::Arc<crate::relay::Hub>>, routes: crate::relay::Routes) -> Result<NetGame<crate::relay::PeerAddr>, String> {
     use std::time::Duration;
-    let sock = ggrs::UdpNonBlockingSocket::bind_to_port(port).map_err(|e| format!("UDP port {port}: {e}"))?;
     let lag: Vec<u64> = std::env::var("SOR_NET_LAG").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).collect();
-    let c = Conditions {
+    let c = crate::lossy::Conditions {
         delay: Duration::from_millis(lag.first().copied().unwrap_or(0)),
         jitter: Duration::from_millis(lag.get(1).copied().unwrap_or(0)),
         loss: lag.get(2).copied().unwrap_or(0) as u32,
     };
-    let sock = Lossy::new(sock, c, 0x5eed ^ port as u64);
-    let sock = crate::relay::MixSocket { udp: sock, hub: relay };
+    let sock = crate::relay::GameSocket::bind(port, relay, routes, c).map_err(|e| format!("UDP port {port}: {e}"))?;
+    let give_up = if other_pcs(peers) > 1 { Duration::from_secs(24 * 3600) } else { DISCONNECT_TIMEOUT };
     let mut b = ggrs::SessionBuilder::<Cfg<crate::relay::PeerAddr>>::new()
         .with_num_players(players)
         .map_err(|e| e.to_string())?
@@ -474,8 +591,8 @@ pub fn udp_game(port: u16, players: usize, me: usize, hub: bool, peers: &Peers, 
         // A PC that stops for a moment (a level loading, a slow first
         // frame, a busy GPU) is waited for rather than dropped: "not heard
         // from" after 1 s, gone after 8 s.
-        .with_disconnect_timeout(DISCONNECT_TIMEOUT)
-        .with_disconnect_notify_delay(Duration::from_millis(1000))
+        .with_disconnect_timeout(give_up)
+        .with_disconnect_notify_delay(NOTIFY_DELAY)
         .with_desync_detection_mode(ggrs::DesyncDetection::On { interval: 10 });
     for k in 0..players {
         // The host (`hub`: whoever holds the game's links, player 1 unless
@@ -491,6 +608,37 @@ pub fn udp_game(port: u16, players: usize, me: usize, hub: bool, peers: &Peers, 
     }
     let sess = b.start_p2p_session(sock).map_err(|e| e.to_string())?;
     let mut g = NetGame::new(sess, players, 12);
+    g.delay = Some(input_delay);
     g.empty = (0..players).filter(|&k| k != me && hub && !peers.iter().any(|p| p.0 == k)).collect();
     Ok(g)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is left when the only other PC goes before the first frame.
+    #[test]
+    fn a_session_alone_plays_on() {
+        let mut s = solo_session::<u8>(3).unwrap();
+        assert_eq!(s.current_state(), SessionState::Running);
+        for f in 0..100 {
+            s.poll_remote_clients();
+            for h in 0..3 {
+                s.add_local_input(h, if h == 0 { NetInput::default() } else { NetInput::away() }).unwrap();
+            }
+            let played = s.advance_frame().unwrap().into_iter().fold(0, |n, r| match r {
+                ggrs::GgrsRequest::AdvanceFrame { inputs } => {
+                    assert_eq!(inputs.len(), 3);
+                    n + 1
+                }
+                ggrs::GgrsRequest::SaveGameState { cell, frame } => {
+                    cell.save(frame, None, None);
+                    n
+                }
+                ggrs::GgrsRequest::LoadGameState { .. } => panic!("nothing to go back for"),
+            });
+            assert_eq!((played, s.current_frame()), (1, f + 1));
+        }
+    }
 }

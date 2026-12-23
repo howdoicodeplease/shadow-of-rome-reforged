@@ -318,7 +318,7 @@ Every row can be found with the search box at the top of the menu.
 
 **Effects**
 
-- **Preset** (default: Clean; choices: Clean / Original / Modern / Remake): Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some. Remake: the Full Remake's look, none of the game's old full-screen filters (the remake's own tone mapping, glare, fog and motion blur replace them), only heat shimmer and water ripples kept.
+- **Preset** (default: Clean; choices: Clean / Original / Modern / Remake): Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some. Remake: the Full Remake's look, none of the game's old full-screen filters (the remake's own tone mapping, glare, fog and motion blur replace them), only heat shimmer kept.
 - **Afterimage trail** (default: Off; choices: Off / Modern (coming) / Original): The faint ghost that trails behind moving characters. Off gives a sharp picture in motion.
 - **Strength**: How strong afterimage trail is: 100% is the game's own, 0% none, 200% double.
 - **Glow** (default: Off; choices: Off / Modern (coming) / Original): The soft glow streaked around bright lights and skies (the game's directional glow).
@@ -344,7 +344,6 @@ Every row can be found with the search box at the top of the menu.
 
 - **Focus blur** (default: Off; choices: Off / On): The blur around the edges that pulls your eye to one spot, in some scenes and places.
 - **Heat shimmer** (default: Off; choices: Off / On): The wavy shimmer over fires and hot air.
-- **Water ripples** (default: Off; choices: Off / On): The ripples drawn over the picture by water.
 - **Glare** (default: Off; choices: Off / On): The bright streaks and star points around lights and shiny surfaces.
 - **Bright glow** (default: Off; choices: Off / On): The strong glow some places put around their brightest parts.
 - **Mist** (default: Off; choices: Off / On): The drifting mist laid over the picture in some places.

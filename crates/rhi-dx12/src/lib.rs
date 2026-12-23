@@ -24,6 +24,7 @@
 //! all descriptor structs outlive the call that reads them.
 
 pub mod shader;
+pub mod pso_cache;
 pub mod rt;
 
 /// Process scheduling for the game (power throttling, timer): Windows

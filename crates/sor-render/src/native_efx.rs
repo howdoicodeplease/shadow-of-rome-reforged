@@ -249,6 +249,13 @@ impl Renderer {
         if !self.efx.idx.contains(&i) {
             return false;
         }
+        // Wall candles with flames of their own: not the game's glow too.
+        let rest = self.candle_glow_out(d);
+        let d = match &rest {
+            Some(d) if d.vertices.is_empty() => return true,
+            Some(d) => d,
+            None => d,
+        };
         let w = self.display.0 as f32;
         let world = crate::wide::is_world(d) || (crate::wide::scene_layer(d) && !crate::wide::is_haze(d, w)) || self.efx_2d_ok();
         let why = if !world {

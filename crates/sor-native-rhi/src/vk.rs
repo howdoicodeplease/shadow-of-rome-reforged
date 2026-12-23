@@ -250,9 +250,8 @@ fn cull_test_all() -> bool {
 /// Stage draws with fewer triangles than this are drawn whole.
 const CULL_MIN_TRIS: u32 = 2 * crate::MESHLET_TRIS;
 
-/// The Vulkan native scene renderer.
-pub struct VkNative {
-    ctx: Arc<Context>,
+/// What the model and level pipelines are made from.
+struct Parts {
     shaders: [Shader; 4],
     /// `fs_material` (model.wgsl + shaders/model_material.wgsl).
     material_fs: Shader,
@@ -261,17 +260,97 @@ pub struct VkNative {
     /// The same four fragment shaders writing motion vectors too (model
     /// `fs_mv`, stage `fs_mv`, model and stage `fs_material_mv`), made on
     /// first use.
-    mv_fs: Option<[Shader; 4]>,
+    mv_fs: std::sync::OnceLock<[Shader; 4]>,
     /// Group 2 of material draws: constants, normal map, rmas map, sampler.
     mat_set: SetLayout,
+    model_set: SetLayout,
+    stage_set: SetLayout,
+    tex_set: SetLayout,
+}
+
+impl Parts {
+    fn make(&self, ctx: &Arc<Context>, key: PipeKey) -> rhi_vk::Result<Pipeline> {
+        if key.motion && self.mv_fs.get().is_none() {
+            // Two threads here at once: the first one's are kept.
+            let _ = self.mv_fs.set([
+                Shader::from_wgsl(ctx, &model_src(persist_on(), false), Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, crate::STAGE_WGSL, Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, &model_src_material(persist_on()), Stage::Fragment, "fs_material_mv")?,
+                Shader::from_wgsl(ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
+            ]);
+        }
+        let mv = self.mv_fs.get().filter(|_| key.motion);
+        let (vs, fs, set) = match (key.kind, mv) {
+            (Kind::Model, Some(m)) => (&self.shaders[0], if key.material { &m[2] } else { &m[0] }, &self.model_set),
+            (Kind::Stage, Some(m)) => (&self.shaders[2], if key.material { &m[3] } else { &m[1] }, &self.stage_set),
+            (Kind::Model, None) if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
+            (Kind::Model, None) => (&self.shaders[0], &self.shaders[1], &self.model_set),
+            (Kind::Stage, None) if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
+            (Kind::Stage, None) => (&self.shaders[2], &self.shaders[3], &self.stage_set),
+        };
+        let sets3 = [set, &self.tex_set, &self.mat_set];
+        let sets: &[&SetLayout] = if key.material { &sets3 } else { &sets3[..2] };
+        use rhi_vk::pipeline as p;
+        let blend = |src, dst, op| {
+            Some(p::Blend { src, dst, op, src_alpha: vk::BlendFactor::ONE, dst_alpha: vk::BlendFactor::ZERO, op_alpha: vk::BlendOp::ADD })
+        };
+        use vk::BlendFactor as F;
+        let blend = match key.blend {
+            Blend::Opaque => None,
+            Blend::Alpha => blend(F::SRC_ALPHA, F::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
+            Blend::Add => blend(F::SRC_ALPHA, F::ONE, vk::BlendOp::ADD),
+            Blend::Subtract => blend(F::SRC_ALPHA, F::ONE, vk::BlendOp::REVERSE_SUBTRACT),
+            // FIX is applied in the shader (misc.w).
+            Blend::AddFix(_) => blend(F::ONE, F::ONE, vk::BlendOp::ADD),
+            Blend::AddDst => blend(F::DST_ALPHA, F::ONE, vk::BlendOp::ADD),
+            // Cs * FIX in the shader, Cd * (1 - FIX) by the blend constant.
+            Blend::AlphaFix(_) => blend(F::ONE, F::ONE_MINUS_CONSTANT_COLOR, vk::BlendOp::ADD),
+        };
+        let write = if key.rgb_only {
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+        } else {
+            vk::ColorComponentFlags::RGBA
+        };
+        let color = [
+            p::ColorTarget { format: COLOR_FORMAT, blend, write },
+            p::ColorTarget { format: MOTION_FORMAT, blend: None, write: vk::ColorComponentFlags::RGBA },
+        ];
+        let color = &color[..1 + key.motion as usize];
+        let depth = key.depth.map(|(test, write)| p::Depth {
+            format: DEPTH_FORMAT,
+            test: true,
+            write,
+            compare: compare(test),
+        });
+        Pipeline::graphics(
+            ctx,
+            &p::GraphicsDesc {
+                vertex: vs,
+                fragment: Some(fs),
+                buffers: &[],
+                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                cull: vk::CullModeFlags::NONE,
+                front_ccw: true,
+                color,
+                depth,
+                sets,
+                push: 0,
+            },
+        )
+    }
+}
+
+/// The Vulkan native scene renderer.
+pub struct VkNative {
+    ctx: Arc<Context>,
     /// Material maps by native texture key: (normal, rmas).
     materials: HashMap<u64, (Image, Image)>,
     /// Texture-pack textures kept BC7-compressed (`crate::packtex`).
     pack: crate::packtex::PackTex,
-    model_set: SetLayout,
-    stage_set: SetLayout,
-    tex_set: SetLayout,
+    parts: Arc<Parts>,
     pipes: HashMap<PipeKey, Pipeline>,
+    /// Made on a thread before they are drawn with, by `PipeKey::motion`.
+    ahead: [Option<crate::pipe_ahead::Ahead<Pipeline>>; 2],
     meshes: HashMap<MeshKey, Mesh>,
     stage_meshes: HashMap<MeshKey, Mesh>,
     textures: HashMap<u64, Image>,
@@ -434,17 +513,20 @@ impl VkNative {
         let mut me = VkNative {
             ctx,
             device,
-            shaders,
-            material_fs,
-            stage_material_fs,
-            mv_fs: None,
-            mat_set,
             materials: HashMap::new(),
             pack: Default::default(),
-            model_set,
-            stage_set,
-            tex_set,
+            parts: Arc::new(Parts {
+                shaders,
+                material_fs,
+                stage_material_fs,
+                mv_fs: Default::default(),
+                mat_set,
+                model_set,
+                stage_set,
+                tex_set,
+            }),
             pipes: HashMap::new(),
+            ahead: [None, None],
             meshes: HashMap::new(),
             stage_meshes: HashMap::new(),
             textures: HashMap::new(),
@@ -465,6 +547,8 @@ impl VkNative {
         };
         let src = vec![staging(&me.ctx, &[0x80, 0x80, 0x80, 0x80])];
         me.uploads.push(Upload::Image { src, dst: me.dummy.raw, levels: vec![(1, 1)] });
+        // With motion vectors: the usual setting (TAA, the upscalers).
+        me.make_ahead(true);
         Ok(me)
     }
 
@@ -809,10 +893,10 @@ impl VkNative {
     fn keep_set(&mut self, layout: Kind3) -> vk::DescriptorSet {
         let ctx = self.ctx.clone();
         let l = match layout {
-            Kind3::Model => &self.model_set,
-            Kind3::Stage => &self.stage_set,
-            Kind3::Tex => &self.tex_set,
-            Kind3::Material => &self.mat_set,
+            Kind3::Model => &self.parts.model_set,
+            Kind3::Stage => &self.parts.stage_set,
+            Kind3::Tex => &self.parts.tex_set,
+            Kind3::Material => &self.parts.mat_set,
             _ => unreachable!("only scene sets are kept"),
         };
         let p = self.persist.as_mut().expect("persistent path");
@@ -923,10 +1007,10 @@ impl VkNative {
     fn alloc_set(&mut self, layout: Kind3) -> vk::DescriptorSet {
         let ctx = self.ctx.clone();
         let l = match layout {
-            Kind3::Model => &self.model_set,
-            Kind3::Stage => &self.stage_set,
-            Kind3::Tex => &self.tex_set,
-            Kind3::Material => &self.mat_set,
+            Kind3::Model => &self.parts.model_set,
+            Kind3::Stage => &self.parts.stage_set,
+            Kind3::Tex => &self.parts.tex_set,
+            Kind3::Material => &self.parts.mat_set,
             Kind3::Fx => &self.fx.as_ref().expect("fx made before its sets").set,
             Kind3::FxDecal => &self.fx.as_ref().expect("fx made before its sets").decal_set,
             Kind3::GsUniform => &self.gs.as_ref().expect("gs made before its sets").uset,
@@ -954,75 +1038,26 @@ impl VkNative {
         if self.pipes.contains_key(&key) {
             return Ok(());
         }
-        if key.motion && self.mv_fs.is_none() {
-            let ctx = &self.ctx;
-            self.mv_fs = Some([
-                Shader::from_wgsl(ctx, &model_src(persist_on(), false), Stage::Fragment, "fs_mv")?,
-                Shader::from_wgsl(ctx, crate::STAGE_WGSL, Stage::Fragment, "fs_mv")?,
-                Shader::from_wgsl(ctx, &model_src_material(persist_on()), Stage::Fragment, "fs_material_mv")?,
-                Shader::from_wgsl(ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
-            ]);
-        }
-        let mv = self.mv_fs.as_ref().filter(|_| key.motion);
-        let (vs, fs, set) = match (key.kind, mv) {
-            (Kind::Model, Some(m)) => (&self.shaders[0], if key.material { &m[2] } else { &m[0] }, &self.model_set),
-            (Kind::Stage, Some(m)) => (&self.shaders[2], if key.material { &m[3] } else { &m[1] }, &self.stage_set),
-            (Kind::Model, None) if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
-            (Kind::Model, None) => (&self.shaders[0], &self.shaders[1], &self.model_set),
-            (Kind::Stage, None) if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
-            (Kind::Stage, None) => (&self.shaders[2], &self.shaders[3], &self.stage_set),
+        self.make_ahead(key.motion);
+        let made = self.ahead[usize::from(key.motion)].as_ref().and_then(|a| a.take(&key));
+        let pipe = match made {
+            Some(p) => p,
+            None => {
+                crate::pipe_ahead::note_late(&key);
+                self.parts.make(&self.ctx, key)?
+            }
         };
-        let sets3 = [set, &self.tex_set, &self.mat_set];
-        let sets: &[&SetLayout] = if key.material { &sets3 } else { &sets3[..2] };
-        use rhi_vk::pipeline as p;
-        let blend = |src, dst, op| {
-            Some(p::Blend { src, dst, op, src_alpha: vk::BlendFactor::ONE, dst_alpha: vk::BlendFactor::ZERO, op_alpha: vk::BlendOp::ADD })
-        };
-        use vk::BlendFactor as F;
-        let blend = match key.blend {
-            Blend::Opaque => None,
-            Blend::Alpha => blend(F::SRC_ALPHA, F::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
-            Blend::Add => blend(F::SRC_ALPHA, F::ONE, vk::BlendOp::ADD),
-            Blend::Subtract => blend(F::SRC_ALPHA, F::ONE, vk::BlendOp::REVERSE_SUBTRACT),
-            // FIX is applied in the shader (misc.w).
-            Blend::AddFix(_) => blend(F::ONE, F::ONE, vk::BlendOp::ADD),
-            Blend::AddDst => blend(F::DST_ALPHA, F::ONE, vk::BlendOp::ADD),
-            // Cs * FIX in the shader, Cd * (1 - FIX) by the blend constant.
-            Blend::AlphaFix(_) => blend(F::ONE, F::ONE_MINUS_CONSTANT_COLOR, vk::BlendOp::ADD),
-        };
-        let write = if key.rgb_only {
-            vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
-        } else {
-            vk::ColorComponentFlags::RGBA
-        };
-        let color = [
-            p::ColorTarget { format: COLOR_FORMAT, blend, write },
-            p::ColorTarget { format: MOTION_FORMAT, blend: None, write: vk::ColorComponentFlags::RGBA },
-        ];
-        let color = &color[..1 + key.motion as usize];
-        let depth = key.depth.map(|(test, write)| p::Depth {
-            format: DEPTH_FORMAT,
-            test: true,
-            write,
-            compare: compare(test),
-        });
-        let pipe = Pipeline::graphics(
-            &self.ctx,
-            &p::GraphicsDesc {
-                vertex: vs,
-                fragment: Some(fs),
-                buffers: &[],
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                cull: vk::CullModeFlags::NONE,
-                front_ccw: true,
-                color,
-                depth,
-                sets,
-                push: 0,
-            },
-        )?;
         self.pipes.insert(key, pipe);
         Ok(())
+    }
+
+    /// Starts making the pipelines on a thread (once; `crate::pipe_ahead`).
+    fn make_ahead(&mut self, motion: bool) {
+        let a = &mut self.ahead[usize::from(motion)];
+        if a.is_none() && crate::pipe_ahead::on() {
+            let (parts, ctx) = (Arc::clone(&self.parts), Arc::clone(&self.ctx));
+            *a = Some(crate::pipe_ahead::Ahead::start(crate::pipe_ahead::keys(motion), move |k| parts.make(&ctx, k).ok()));
+        }
     }
 
     /// Records `items` into `target`, in order. `None` when nothing is to

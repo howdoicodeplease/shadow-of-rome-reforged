@@ -61,9 +61,16 @@ fn stage_smith(n_dot_l: f32, n_dot_v: f32, a: f32) -> f32 {
 fn material_shade(i: VOut) -> vec4<f32> {
     var c = vertex_light(i);
     let q = i.stq.z;
-    let uv0 = i.stq.xy / q;
+    var uv0 = i.stq.xy / q;
     let du1 = dpdx(uv0);
     let du2 = dpdy(uv0);
+    let ground = (P.flags.x & (HIDE_U | HIDE_V | OVERLAY)) != 0u;
+    var shows = 1.0;
+    if (ground) {
+        let g = ground_uv(uv0, du1, du2);
+        uv0 = g.xy;
+        shows = overlay_alpha(c.a, g.z);
+    }
     let p = i.pq / q;
     let dp1 = dpdx(p);
     let dp2 = dpdy(p);
@@ -76,6 +83,8 @@ fn material_shade(i: VOut) -> vec4<f32> {
         uv = r.xy;
         t = textureSampleGrad(tex, samp, uv, du1, du2) * 255.0;
         t = vec4(t.rgb * mix(0.78, 1.0, r.z), 128.0);
+    } else if (ground) {
+        t = textureSampleGrad(tex, samp, uv0, du1, du2) * 255.0;
     } else {
         t = textureSample(tex, samp, uv0) * 255.0;
     }
@@ -152,6 +161,9 @@ fn material_shade(i: VOut) -> vec4<f32> {
     }
     if (P.misc.z <= -2.0 && c.a >= -2.0 - P.misc.z) {
         discard;
+    }
+    if ((P.flags.x & OVERLAY) != 0u) {
+        return vec4(c.rgb / 255.0, shows);
     }
     return vec4(c.rgb / 255.0, c.a / 128.0);
 }

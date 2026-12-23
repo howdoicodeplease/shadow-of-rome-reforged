@@ -91,6 +91,7 @@ struct Sig {
     bodies: u32,
     cloth: bool,
     crowd: bool,
+    street_crowd: bool,
     foliage: bool,
     dist: u32,
     shadow_merge: bool,
@@ -157,6 +158,7 @@ fn sig(d: &Display) -> Sig {
         bodies: d.bodies,
         cloth: d.cloth,
         crowd: d.crowd,
+        street_crowd: d.street_crowd,
         foliage: d.foliage,
         dist: d.draw_distance,
         shadow_merge: d.shadow_merge,
@@ -212,6 +214,7 @@ fn values(l: Level) -> Sig {
         bodies: 0,
         cloth: false,
         crowd: false,
+        street_crowd: false,
         foliage: false,
         dist: 100,
         // Shade darkened twice was a PS2 fault: never brought back.
@@ -240,6 +243,7 @@ fn values(l: Level) -> Sig {
         bodies: 8,
         cloth: true,
         crowd: true,
+        street_crowd: true,
         foliage: true,
         shadow_merge: true,
         textures: 2,
@@ -317,6 +321,7 @@ pub fn apply(d: &mut Display, l: Level) {
     d.bodies = s.bodies;
     d.cloth = s.cloth;
     d.crowd = s.crowd;
+    d.street_crowd = s.street_crowd;
     d.foliage = s.foliage;
     d.draw_distance = s.dist;
     d.shadow_merge = s.shadow_merge;
@@ -347,6 +352,7 @@ pub fn apply(d: &mut Display, l: Level) {
     sor_machine::native::bodies::set_cap(d.bodies);
     sor_machine::native::cloth::set_enabled(d.cloth);
     sor_machine::native::crowd::set_enabled(d.crowd);
+    sor_machine::native::street::set_enabled(d.street_crowd);
     sor_machine::native::lights::set_enabled(d.fire_lights_read());
     sor_gs::store::set_enabled(d.tex_store);
     sor_native::textab::set_enabled(d.tex_store && d.tex_table);

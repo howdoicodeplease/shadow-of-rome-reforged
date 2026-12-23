@@ -58,6 +58,7 @@ const PT2_GI_QUAD: u32 = 8u;
 // An in-between frame: kept bounce samples only (`gi_initial`). Bits 8-9:
 // the turn of the frames that trace new ones.
 const PT2_GI_KEEP: u32 = 16u;
+const PT2_DI_MAIN: u32 = 32u;
 
 fn pt_flag2(bit: u32) -> bool {
     return (pt.counts3.w & bit) != 0u;
@@ -180,7 +181,8 @@ fn pt_surf(pixel: vec2<i32>, depth: f32, nr: vec4<f32>, base: vec3<f32>) -> PtSu
     s.rough = clamp(nr.z, 0.0, 1.0);
     s.metal = clamp(nr.w, 0.0, 1.0);
     s.diff = base * (1.0 - s.metal);
-    s.f0 = pbr_f0(base, s.metal);
+    // Below 0: a matte figure (`fs_pt`).
+    s.f0 = select(pbr_f0(base, s.metal), PBR_MATTE, nr.w < -0.5);
     return s;
 }
 

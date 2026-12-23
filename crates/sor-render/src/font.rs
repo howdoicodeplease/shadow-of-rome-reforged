@@ -118,7 +118,7 @@ impl<T: Send + Sync + 'static> Made<T> {
         let spawned = std::thread::Builder::new().name("text art".into()).spawn(move || {
             let t0 = std::time::Instant::now();
             let r = make().map(Arc::new);
-            if std::env::var_os("SOR_PERF_SLOW_MS").is_some() {
+            if std::env::var_os("SOR_PERF_SLOW_MS").is_some() && !sor_native::slow_quiet() {
                 eprintln!("text art: made in the background in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
             }
             let _ = tx.send(r);

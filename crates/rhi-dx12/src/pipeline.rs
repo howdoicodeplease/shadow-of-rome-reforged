@@ -350,20 +350,11 @@ fn make_root(ctx: &Context, sets: &[&SetLayout], push: u32, graphics: bool) -> R
     }
     let blob: ID3DBlob = blob.ok_or_else(|| Error::Dx("D3D12SerializeRootSignature", "no blob".into()))?;
     // SAFETY: the blob is a serialized root signature of that size.
-    let root: ID3D12RootSignature = unsafe {
-        ctx.device
-            .CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()))
-    }
-    .ctx("CreateRootSignature")?;
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+    // SAFETY: as above.
+    let root: ID3D12RootSignature = unsafe { ctx.device.CreateRootSignature(0, bytes) }.ctx("CreateRootSignature")?;
+    crate::pso_cache::note_root(&root, bytes);
     Ok(RootLayout { root, push_param, sampler_param, set_params, root_params })
-}
-
-static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static MADE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// (ns, count) the driver has spent making [`Pipeline::graphics`] states.
-pub fn made() -> (u64, u64) {
-    (MADE_NS.load(std::sync::atomic::Ordering::Relaxed), MADE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 impl Pipeline {
@@ -448,7 +439,7 @@ impl Pipeline {
             rtv_formats[i] = c.format;
         }
         let (topo_type, topology) = d.topology.d3d();
-        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // A borrowed pointer: the struct never releases it (ManuallyDrop).
             // SAFETY: same size and layout (one COM pointer); `rl.root` lives
             // past the call.
@@ -470,16 +461,8 @@ impl Pipeline {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        let t0 = std::time::Instant::now();
         // SAFETY: every struct and array above lives through the call.
-        let raw: ID3D12PipelineState = unsafe { ctx.device.CreateGraphicsPipelineState(&desc) }.ctx("CreateGraphicsPipelineState")?;
-        let took = t0.elapsed();
-        MADE_NS.fetch_add(took.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let ms = took.as_secs_f64() * 1000.0;
-        if ms > 20.0 {
-            eprintln!("rhi-dx12: the driver took {ms:.0} ms to make a pipeline");
-        }
+        let raw = unsafe { crate::pso_cache::graphics(&ctx.device, &mut desc) }.ctx("CreateGraphicsPipelineState")?;
         Ok(Pipeline {
             ctx: ctx.clone(),
             raw,
@@ -495,14 +478,14 @@ impl Pipeline {
 
     pub fn compute(ctx: &Arc<Context>, shader: &Shader, sets: &[&SetLayout], push: u32) -> Result<Self> {
         let rl = make_root(ctx, sets, push, false)?;
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: as in `graphics`.
             pRootSignature: unsafe { std::mem::transmute_copy(&rl.root) },
             CS: bytecode(shader),
             ..Default::default()
         };
         // SAFETY: as above.
-        let raw: ID3D12PipelineState = unsafe { ctx.device.CreateComputePipelineState(&desc) }.ctx("CreateComputePipelineState")?;
+        let raw = unsafe { crate::pso_cache::compute(&ctx.device, &mut desc) }.ctx("CreateComputePipelineState")?;
         Ok(Pipeline {
             ctx: ctx.clone(),
             raw,

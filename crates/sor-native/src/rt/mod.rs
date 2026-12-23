@@ -47,6 +47,7 @@ mod scene;
 pub mod skin;
 mod view;
 
+pub use game::take_slow_frame;
 pub use lod::ClusterLod;
 pub use pt::{PtFrameInput, PtSettings, PtView, PtViewOutputs};
 pub use scene::{AlbedoImage, RtInstance, RtMesh, RtScene, RtVertex, SceneStats, ALBEDO_SIZE, MASK_ALL, MASK_SHADOW};

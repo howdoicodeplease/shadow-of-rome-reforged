@@ -174,8 +174,8 @@ fn room_light(i: u32, p: vec3<f32>) -> RoomLight {
 // Light reflected per unit albedo at a hit in an area with real lights:
 // one light, picked by how much it would give unshadowed, one shadow ray.
 fn room_direct(p: vec3<f32>, n: vec3<f32>, u: f32) -> vec3<f32> {
-    let count = min(frame.counts.y, 16u);
-    var w: array<f32, 16>;
+    let count = min(frame.counts.y, 32u);
+    var w: array<f32, 32>;
     var sum = 0.0;
     for (var i = 0u; i < count; i += 1u) {
         let s = room_light(i, p);

@@ -335,6 +335,61 @@ fn two_writes_between_dispatches() {
     assert_eq!(g.validation_errors(), 0);
 }
 
+/// One pass, two pipelines (`render_steps`): the second blends one target by
+/// the shader's alpha, keeps the other and only tests depth.
+#[test]
+fn blended_step_keeps_other_target_and_depth() {
+    let Some(mut g) = gpu() else { return };
+    let usage = ImageUsage { sampled: true, storage: false, target: true };
+    let mut target = |label, format| g.create_image(&ImageDesc { label, width: SIZE, height: SIZE, layers: 1, format, usage });
+    let c0 = target("c0", Format::Rgba8Unorm);
+    let c1 = target("c1", Format::Rgba16Float);
+    let depth = target("depth", Format::Depth32Float);
+    let desc = RasterDesc {
+        label: "solid",
+        wgsl: RASTER,
+        vs: "vs",
+        fs: "fs",
+        vertex_stride: 12,
+        attributes: &[VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 }],
+        targets: &[
+            ColorTarget { format: Format::Rgba8Unorm, write_alpha: true },
+            ColorTarget { format: Format::Rgba16Float, write_alpha: true },
+        ],
+        depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::Greater, write: true }),
+    };
+    let solid = g.raster_pipeline(&desc);
+    let blend = g.raster_pipeline_writes(
+        &RasterDesc { label: "blend", depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::GreaterEqual, write: false }), ..desc },
+        &[TargetWrite::Blend, TargetWrite::Keep],
+    );
+    // Full-screen triangle, then the left half (x < 0).
+    let verts = g.create_buffer("verts", 72, BufferUsage::VERTEX);
+    g.write_buffer(verts, 0, &bytes_f32(&[-1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0, 0.0, -3.0, 0.0, 0.0, 3.0, 0.0, -3.0, 0.0, 0.0]));
+    let ubuf = g.create_buffer("draws", 768, BufferUsage::UNIFORM);
+    // Green at 0.2; half-clear red on the left at 0.4; blue behind both.
+    for (i, v) in [[0.0, 1.0, 0.0, 1.0, 0.2], [1.0, 0.0, 0.0, 0.5, 0.4], [0.0, 0.0, 1.0, 1.0, 0.1]].iter().enumerate() {
+        g.write_buffer(ubuf, i as u64 * 256, &bytes_f32(&[v[0], v[1], v[2], v[3], v[4], 0.0, 0.0, 0.0]));
+    }
+    let u = |offset| [Bind::new(0, 0, Res::Uniform { buffer: ubuf, offset, size: 32 })];
+    let (green, red, blue) = (u(0), u(256), u(512));
+    let draw = |binds, at| [Draw { binds, vertices: Some((verts, at)), indices: None, count: 3 }];
+    g.render_steps(
+        &[Attachment { image: c0, clear: Some([0.0; 4]) }, Attachment { image: c1, clear: Some([0.0; 4]) }],
+        Some(DepthAttachment { image: depth, clear: Some(0.0) }),
+        &[(solid, &draw(&green, 0)), (blend, &draw(&red, 36)), (blend, &draw(&blue, 0))],
+    );
+    let (px, other) = (g.read_image(c0).unwrap(), g.read_image(c1).unwrap());
+    let at = |x: usize| (4 * SIZE as usize + x) * 4;
+    let (l, r) = (at(1), at(SIZE as usize - 2));
+    for (c, want) in [128, 128, 0, 255].into_iter().enumerate() {
+        assert!((px[l + c] as i32 - want).abs() <= 1, "left {:?}", &px[l..l + 4]);
+    }
+    assert_eq!(&px[r..r + 4], &[0, 255, 0, 255]);
+    assert_eq!(other[l * 2..l * 2 + 8], other[r * 2..r * 2 + 8], "the kept target changed");
+    assert_eq!(g.validation_errors(), 0);
+}
+
 const PBR: &str = include_str!("../../sor-native/src/backend/pbr.wgsl");
 const RT_COMMON: &str = include_str!("../../sor-native/src/backend/rt_common.wgsl");
 

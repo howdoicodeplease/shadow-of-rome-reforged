@@ -6,7 +6,7 @@
 //! [`LOBBY`] (reliable, in order: the lobby's [`Msg`]s, cut into pieces
 //! the relay takes) and [`GAME`] (unreliable: GGRS's packets). [`Hub`]
 //! sorts what arrives by sender; [`RelayLink`] is a lobby [`Link`] over
-//! it and [`MixSocket`] the game socket that sends to IP addresses over
+//! it and [`GameSocket`] the game socket that sends to IP addresses over
 //! UDP and to relay ids over the relay.
 //!
 //! Besides Steam there is a stand-in over local TCP (`SOR_FAKE_RELAY=ID`,
@@ -14,10 +14,11 @@
 //! Steam.
 
 use crate::lobby::{Link, Msg, MAX_MSG};
+use crate::lossy::Conditions;
 use ggrs::{Message, NonBlockingSocket};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,9 @@ use std::time::{Duration, Instant};
 pub enum PeerAddr {
     Ip(SocketAddr),
     Relay(u64),
+    /// Player slot `k`, reached through the host's PC (two friends whose
+    /// routers do not let each other's packets in; see [`GameSocket`]).
+    Via(u8),
 }
 
 impl std::fmt::Display for PeerAddr {
@@ -33,6 +37,7 @@ impl std::fmt::Display for PeerAddr {
         match self {
             PeerAddr::Ip(a) => write!(f, "{a}"),
             PeerAddr::Relay(id) => write!(f, "steam:{id}"),
+            PeerAddr::Via(k) => write!(f, "player {} through the host", k + 1),
         }
     }
 }
@@ -208,36 +213,141 @@ impl Link for RelayLink {
     }
 }
 
-/// The game's socket: UDP for IP addresses, the relay for relay ids.
-pub struct MixSocket<U> {
-    pub udp: U,
-    pub hub: Option<Arc<Hub>>,
+/// First bytes of a game packet that goes from one friend to another
+/// through the host's PC; then the sender's slot, the receiver's slot and
+/// the packet. (No GGRS packet starts like this: its fifth byte on is a
+/// small message number.)
+const VIA: &[u8; 4] = b"SORV";
+
+/// Who is where, for the packets that go through the host.
+#[derive(Debug, Clone, Default)]
+pub struct Routes {
+    /// This PC's player slot.
+    pub me: u8,
+    /// Friend: where the host is reached.
+    pub host: Option<PeerAddr>,
+    /// Host: where every friend is reached, by slot (packets between two
+    /// friends are passed on to these).
+    pub players: Vec<(u8, PeerAddr)>,
 }
 
-impl<U> NonBlockingSocket<PeerAddr> for MixSocket<U>
-where
-    U: NonBlockingSocket<SocketAddr>,
-{
-    fn send_to(&mut self, msg: &Message, addr: &PeerAddr) {
-        match addr {
-            PeerAddr::Ip(a) => self.udp.send_to(msg, a),
-            PeerAddr::Relay(id) => {
-                if let (Some(h), Ok(b)) = (&self.hub, bincode::serialize(msg)) {
-                    let _ = h.relay.send(*id, GAME, false, &b);
-                }
+/// The game's socket: IP peers over UDP, relay ids over the relay, and
+/// friends that cannot reach each other through the host, who passes
+/// their packets on. `lag` makes the connection worse on purpose (tests).
+pub struct GameSocket {
+    udp: UdpSocket,
+    hub: Option<Arc<Hub>>,
+    routes: Routes,
+    lag: Conditions,
+    seed: u64,
+    late: VecDeque<(Instant, PeerAddr, Vec<u8>)>,
+}
+
+impl GameSocket {
+    pub fn bind(port: u16, hub: Option<Arc<Hub>>, routes: Routes, lag: Conditions) -> std::io::Result<GameSocket> {
+        let udp = UdpSocket::bind(("0.0.0.0", port))?;
+        udp.set_nonblocking(true)?;
+        Ok(GameSocket { udp, hub, routes, lag, seed: (0x5eed ^ port as u64) | 1, late: VecDeque::new() })
+    }
+
+    fn rand(&mut self) -> u64 {
+        // xorshift: the same bad connection every run.
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        self.seed
+    }
+
+    /// Sends a packet, late or not at all on a bad connection.
+    fn out(&mut self, to: PeerAddr, data: Vec<u8>) {
+        if self.lag.delay.is_zero() && self.lag.jitter.is_zero() && self.lag.loss == 0 {
+            return self.put(to, &data);
+        }
+        if self.rand() % 100 < self.lag.loss as u64 {
+            return;
+        }
+        let extra = self.rand() % (self.lag.jitter.as_micros() as u64).max(1);
+        self.late.push_back((Instant::now() + self.lag.delay + Duration::from_micros(extra), to, data));
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        let now = Instant::now();
+        // In due order: jitter reorders, as real networks do.
+        for (due, to, data) in std::mem::take(&mut self.late) {
+            if due <= now {
+                self.put(to, &data);
+            } else {
+                self.late.push_back((due, to, data));
             }
         }
     }
 
+    fn put(&self, to: PeerAddr, data: &[u8]) {
+        // A packet that does not go out is a lost packet: GGRS sends again.
+        match to {
+            PeerAddr::Ip(a) => {
+                let _ = self.udp.send_to(data, a);
+            }
+            PeerAddr::Relay(id) => {
+                if let Some(h) = &self.hub {
+                    let _ = h.relay.send(id, GAME, false, data);
+                }
+            }
+            PeerAddr::Via(_) => {}
+        }
+    }
+
+    /// One packet that arrived: a message for this PC, or one to pass on.
+    fn take(&mut self, from: PeerAddr, data: &[u8]) -> Option<(PeerAddr, Message)> {
+        if data.len() < 6 || &data[..4] != VIA {
+            return Some((from, bincode::deserialize(data).ok()?));
+        }
+        let (src, dst) = (data[4], data[5]);
+        if dst == self.routes.me {
+            // Only the host passes packets on.
+            return (self.routes.host == Some(from)).then(|| bincode::deserialize(&data[6..]).ok()).flatten().map(|m| (PeerAddr::Via(src), m));
+        }
+        let at = |k: u8| self.routes.players.iter().find(|p| p.0 == k).map(|p| p.1);
+        if let (true, Some(to)) = (at(src) == Some(from), at(dst)) {
+            self.out(to, data.to_vec());
+        }
+        None
+    }
+}
+
+impl NonBlockingSocket<PeerAddr> for GameSocket {
+    fn send_to(&mut self, msg: &Message, addr: &PeerAddr) {
+        let Ok(body) = bincode::serialize(msg) else { return };
+        match (*addr, self.routes.host) {
+            (PeerAddr::Via(k), Some(host)) => {
+                let mut d = VIA.to_vec();
+                d.extend_from_slice(&[self.routes.me, k]);
+                d.extend_from_slice(&body);
+                self.out(host, d);
+            }
+            (PeerAddr::Via(_), None) => {}
+            (a, _) => self.out(a, body),
+        }
+    }
+
     fn receive_all_messages(&mut self) -> Vec<(PeerAddr, Message)> {
-        let mut out: Vec<(PeerAddr, Message)> = self.udp.receive_all_messages().into_iter().map(|(a, m)| (PeerAddr::Ip(a), m)).collect();
-        if let Some(h) = &self.hub {
+        self.flush();
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match self.udp.recv_from(&mut buf) {
+                Ok((n, from)) => out.extend(self.take(PeerAddr::Ip(from), &buf[..n])),
+                // Windows: an earlier packet was refused at the other end.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(_) => break,
+            }
+        }
+        if let Some(h) = self.hub.clone() {
             h.pump();
             let got: Vec<_> = h.st().game.drain(..).collect();
             for (from, d) in got {
-                if let Ok(m) = bincode::deserialize(&d) {
-                    out.push((PeerAddr::Relay(from), m));
-                }
+                out.extend(self.take(PeerAddr::Relay(from), &d));
             }
         }
         out
@@ -451,6 +561,44 @@ pub fn start() -> Result<Arc<Hub>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two friends who cannot reach each other play through the host, who
+    /// passes on only what comes from where that friend really is.
+    #[test]
+    fn friends_through_the_host() {
+        let port = 45000 + (std::process::id() % 1000) as u16;
+        let at = |k: u16| PeerAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port + k)));
+        let lag = Conditions::default();
+        let mut host = GameSocket::bind(port, None, Routes { me: 0, host: None, players: vec![(1, at(1)), (2, at(2))] }, lag).unwrap();
+        let friend = |k: u16| GameSocket::bind(port + k, None, Routes { me: k as u8, host: Some(at(0)), players: Vec::new() }, lag).unwrap();
+        let (mut one, mut two) = (friend(1), friend(2));
+        // A real GGRS message without contents (its fields are private).
+        let msg: Message = (0u8..12).find_map(|v| bincode::deserialize::<Message>(&[7, 1, v, 0, 0, 0]).ok()).expect("a message");
+        let mut pump = |host: &mut GameSocket, to: &mut GameSocket| {
+            for _ in 0..50 {
+                assert!(host.receive_all_messages().is_empty(), "nothing in it for the host");
+                let got = to.receive_all_messages();
+                if !got.is_empty() {
+                    return got.into_iter().map(|(a, _)| a).collect();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Vec::new()
+        };
+        one.send_to(&msg, &PeerAddr::Via(2));
+        assert_eq!(pump(&mut host, &mut two), vec![PeerAddr::Via(1)]);
+        two.send_to(&msg, &PeerAddr::Via(1));
+        assert_eq!(pump(&mut host, &mut one), vec![PeerAddr::Via(2)]);
+        // Someone else saying they are player 2: not passed on.
+        let mut odd = GameSocket::bind(port + 3, None, Routes { me: 1, host: Some(at(0)), players: Vec::new() }, lag).unwrap();
+        odd.send_to(&msg, &PeerAddr::Via(2));
+        assert!(pump(&mut host, &mut two).is_empty());
+        // Straight to a friend without the host: not taken for a passed-on one.
+        let mut d = VIA.to_vec();
+        d.extend_from_slice(&[1, 2, 7, 1, 0, 0, 0, 0]);
+        odd.put(at(2), &d);
+        assert!(pump(&mut host, &mut two).is_empty());
+    }
 
     #[test]
     fn big_message_in_pieces() {

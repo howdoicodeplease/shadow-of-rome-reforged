@@ -917,7 +917,7 @@ impl Renderer {
     pub(crate) fn ground_meshes(&mut self, uploads: &[(MeshKey, ModelMesh)]) {
         let frame = self.frame;
         for (k, m) in uploads {
-            if k.generation == SPECTATOR_GEN {
+            if k.generation == SPECTATOR_GEN || sor_native::street::is_street(*k) {
                 continue;
             }
             self.ground.meshes.insert(*k, (Arc::new(m.clone()), frame));
@@ -949,6 +949,15 @@ impl Renderer {
         if set.draws.iter().any(|d| d.mesh.generation == SPECTATOR_GEN) {
             return;
         }
+        // Street crowds (`sor_native::street`) neither, but the character
+        // whose set they are drawn with does.
+        let own;
+        let set = if set.draws.iter().any(|d| sor_native::street::is_street(d.mesh)) {
+            own = ModelSet { instance: set.instance, draws: set.draws.iter().filter(|d| !sor_native::street::is_street(d.mesh)).cloned().collect() };
+            &own
+        } else {
+            set
+        };
         let fx = self.ground.fx.effective();
         // Wet ground needs them too: characters stay dry.
         if !(fx.footprints || fx.dust || fx.wet > 0) {

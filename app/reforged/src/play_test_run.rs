@@ -698,6 +698,18 @@ impl Game {
                 t.fall = *on;
                 t.phase = Phase::Next;
             }
+            Cmd::Lose(mode, reason) => {
+                if let Some(m) = self.boot.machine() {
+                    sor_machine::transition::lose(m, *mode, *reason);
+                }
+                t.phase = Phase::Next;
+            }
+            Cmd::Die => {
+                if let Some(m) = self.boot.machine() {
+                    sor_machine::coop::fall_now(m);
+                }
+                t.phase = Phase::Next;
+            }
             Cmd::Warp(area, door) => {
                 let area = area.unwrap_or(now.area);
                 let ok = self.boot.machine().is_some_and(|m| sor_machine::debug::warp(m, sor_machine::debug::Place { area, door: *door, scene: None, kind: None, area_type: None, player: None }));
@@ -979,7 +991,7 @@ impl Game {
             }
             Cmd::Friend(online, mode) => {
                 let begun = if *online {
-                    begin_online = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= 2);
+                    begin_online = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= crate::online_test::players_wanted());
                     if let (true, Some(m), Some(o)) = (begin_online, *mode, self.online.as_mut()) {
                         o.set_mode(m);
                     }

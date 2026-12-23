@@ -188,7 +188,7 @@ impl VkNative {
 
     fn caster_pipe(&mut self, key: CasterKey) -> bool {
         let ctx = self.ctx.clone();
-        let (vs, model_set, tex_set) = (&self.shaders[0], &self.model_set, &self.tex_set);
+        let (vs, model_set, tex_set) = (&self.parts.shaders[0], &self.parts.model_set, &self.parts.tex_set);
         let Some(st) = self.shadow.as_deref_mut() else { return false };
         if st.casters.contains_key(&key) {
             return true;

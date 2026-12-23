@@ -381,6 +381,31 @@ fn active(g: &mut dyn Guest, away: u8) -> Vec<(u32, u32)> {
     ps
 }
 
+/// Nobody plays but player 1 (whom the game's own code already looks at).
+/// One other player on their own, player 1 being away, does not count.
+fn only_first(ps: &[(u32, u32)]) -> bool {
+    matches!(ps, [] | [(0, _)])
+}
+
+/// `classAREA`'s second flags word, and its "the game is paused" bit.
+const AREA_FLAGS2: usize = 0x004e_a170;
+const PAUSED: u32 = 0x80_0000;
+
+/// Player 1 is away: whether the one who leads now should have pad 1's
+/// whole pad this frame. True where the game reads pad 1 as "the player's
+/// choice" and not as player 1's own moves: paused, outside an area
+/// (menus, game over), or with nobody left standing. Read from game
+/// memory only, so it is the same on every PC and after a rollback.
+pub fn lead_has_pad1(m: &crate::Machine, away: u8) -> bool {
+    let word = |a: usize| m.ram.main.get(a..a + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if word(AREA_FLAGS2) & PAUSED != 0 || !crate::transition::travel(m).in_area {
+        return true;
+    }
+    let life = |w: usize| m.ram.main.get(w + LIFE as usize..w + LIFE as usize + 2).map_or(0, |b| i16::from_le_bytes([b[0], b[1]]));
+    let here: Vec<usize> = (0..4).filter(|k| away & 1 << k == 0).map(|k| word(PLAYER_SLOTS as usize + 4 * k) as usize).filter(|&w| w != 0).collect();
+    !here.is_empty() && here.iter().all(|&w| life(w) < 0)
+}
+
 /// `Pl_life_set(this, life change, flag)`: every change to a player's life.
 const PL_LIFE_SET: u32 = 0x0015_9420;
 
@@ -440,7 +465,7 @@ fn talkable(g: &mut dyn Guest) -> Vec<[f64; 2]> {
 /// is the same on every PC and after a rollback.
 fn talk_owner(g: &mut dyn Guest, away: u8) -> Option<u32> {
     let ps = active(g, away);
-    if ps.len() < 2 {
+    if only_first(&ps) {
         return None;
     }
     let people = talkable(g);
@@ -586,6 +611,18 @@ pub(crate) fn fall(g: &mut dyn Guest) {
     fall_down(g, pl);
 }
 
+/// The host's play test: player 1 falls, as from a deadly blow.
+pub fn fall_now(m: &mut crate::Machine) {
+    let ram = &mut m.ram;
+    let pl = (0..4).fold(0u32, |v, i| v | u32::from(ram.rd(PLAYER_SLOTS + i)) << (8 * i));
+    if pl == 0 {
+        return;
+    }
+    for (a, v) in [(LIFE, 0xffu8), (LIFE + 1, 0xff), (RNO, 1), (RNO + 1, RNO_DIE), (RNO + 2, 0), (RNO + 3, 0)] {
+        ram.wr(pl + a, v);
+    }
+}
+
 /// Tests: this player falls, as from a deadly blow.
 pub(crate) fn fall_down(g: &mut dyn Guest, pl: u32) {
     g.write_u16(pl + LIFE, 0xffff);
@@ -618,7 +655,7 @@ impl CoopHooks {
                     st.away
                 };
                 let ps = active(g, away);
-                if ps.len() < 2 {
+                if only_first(&ps) {
                     None
                 } else {
                     Some(target_for(g, this, &ps))
@@ -673,14 +710,14 @@ impl CoopHooks {
             // Each player gets a view of their own: the camera stays on
             // player 1, the others' offsets go to the renderer.
             let at = |g: &mut dyn Guest, w: u32, base: u32| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(g.read_u32(w + base + 4 * i as u32))) };
-            let views = if ps.len() > 1 { ps.iter().map(|&(slot, w)| (slot as u8, at(g, w, POS), at(g, w, POS_OLD))).collect() } else { Vec::new() };
+            let views = if !only_first(&ps) { ps.iter().map(|&(slot, w)| (slot as u8, at(g, w, POS), at(g, w, POS_OLD))).collect() } else { Vec::new() };
             lock(&self.st).views = views;
             return;
         }
-        if ps.len() < 2 {
+        let p1 = g.read_u32(PLAYER_SLOTS);
+        if only_first(&ps) || p1 == 0 {
             return;
         }
-        let p1 = ps[0].1;
         let mut words = [0u32; 8];
         for (i, w) in words.iter_mut().enumerate() {
             *w = g.read_u32(pos_word(p1, i as u32));
@@ -703,13 +740,16 @@ impl CoopHooks {
         }
     }
 
-    /// `get_pl_work_adr(0, ..)` ("player 1") while swapped answers the
-    /// swapped-in player instead.
     /// Before the text box runs: pad 0's buttons plus every other
-    /// player's (by their pad, `mPad_no`).
+    /// player's (by their pad, `mPad_no`). Not while the game is paused:
+    /// the pause menu's questions ("Quit?") are the one's who paused, and
+    /// the others, still pressing to fight, would answer them.
     fn msg_pads_in(&mut self, g: &mut dyn Guest) {
         let (trg, rep) = (g.read_u32(PAD_WORK), g.read_u32(PAD_WORK + 4));
         self.msg_saved.push((trg, rep));
+        if g.read_u32(AREA_FLAGS2 as u32) & PAUSED != 0 {
+            return;
+        }
         let away = lock(&self.st).away;
         let (mut t, mut r) = (trg, rep);
         for (_, w) in active(g, away) {
@@ -730,6 +770,8 @@ impl CoopHooks {
         }
     }
 
+    /// `get_pl_work_adr(0, ..)` ("player 1") while swapped answers the
+    /// swapped-in player instead.
     fn redirect_get_pl(&mut self, g: &mut dyn Guest, call: &mut Call) {
         if self.swapped.last().is_some_and(|&p| p != 0) && call.int.get(1) == Some(&0) {
             let now = g.read_u32(PLAYER_SLOTS);

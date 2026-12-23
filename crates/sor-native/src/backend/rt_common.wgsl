@@ -33,7 +33,7 @@ struct RtFrame {
     // sub-pixel x, y inside the divisor block; lights with shadow rays;
     // 1 = drop history.
     extra: vec4<u32>,
-    lights: array<RtLight, 16>,
+    lights: array<RtLight, 32>,
     // An area lit by real lights (`rt::relight`; all zero elsewhere).
     // xyz: lowest corner of the inside of the level; w: 1 = on.
     room_lo: vec4<f32>,

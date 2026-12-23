@@ -18,8 +18,20 @@
 //! (`classEMNPC_CORE::neck_dir_calc` 0x248ce0: the neck joint's forward
 //! axis), and closer than 250 units within a quarter turn either side
 //! (0x400): a guard notices someone right next to it even off to the side.
-//! Walls block the view as well (`Obstruct_check_near`); the map does not
-//! clip the cones by walls.
+//! The distance is measured from the guard's eyes (its neck joint) to the
+//! player's feet, and the up/down angle from the guard's feet to the
+//! player's feet must stay within `mSight_ang_x` (+0x654; negative = no
+//! limit): a guard on a balcony sees the floor below only further out.
+//! Unless the controller's `mObstruct_check_mask_flag` (+0xbaf) bit 1 is
+//! set, the line from the eyes to one of the player's joints (the one
+//! `SIGHT_INFO::mParts_id` names: the hips, ~88 units up standing, lower
+//! crouched) must not cross a wall: `Obstruct_check` 0x276c40 with 0x105
+//! tests the wall triangles of `classADJ_SCR_MAN` 0x4c8a60 (not those
+//! marked see-through, attr 2, or 0x2000) and the boxes and cylinders of
+//! objects marked 0x2000 (gates, doors: `Obj_cross_check` 0x171110).
+//! [`sight_walls`] and [`View::blockers`] give the map the same shapes.
+//!
+//! A player hiding (`Pl_stealth_check` 0x1b3610) is never seen.
 //!
 //! Guards that take part in the stealth rules have `mCtrl_attr` (+0x714)
 //! bit 0x80 (`classENEMY_MAN::suspicion_check` 0x1d37d0 only counts those):
@@ -64,7 +76,13 @@ const ENV_TYPE: u32 = 0x63c;
 const ENV_CLASS: u32 = 0x640;
 const SIGHT_RAD: u32 = 0x64c;
 const HEARING_RAD: u32 = 0x650;
+const SIGHT_ANG_X: u32 = 0x654;
 const SIGHT_ANG_Y: u32 = 0x656;
+/// `classEM_CONTROLLER::m648`, the `SIGHT_INFO` (+0x71 `mParts_id`).
+const SIGHT_INFO: u32 = 0x648;
+const OBSTRUCT_MASK: u32 = 0xbaf;
+/// Player part -> joint slot in `EM_RES_INFO` (`target_check_sight`).
+const PARTS_SLOT: u32 = 0x004b_0ad0;
 const SIGHT_TARGET: u32 = 0x6a0;
 /// Resource tables: `0x432c40[mRes_group][mRes_id]` -> `EM_RES_INFO`,
 /// whose +0xe is the main neck joint.
@@ -111,6 +129,15 @@ pub struct Guard {
     /// blinded by lime, falling or dying. Drawn as a dot without a cone
     /// until the game puts the guard back on its feet.
     pub down: bool,
+    /// Eye height (world y): the neck joint the game measures from.
+    pub eye: f32,
+    /// Up/down limit (radians) from the guard's feet to the player's
+    /// feet; negative = none.
+    pub pitch: f32,
+    /// Whether walls block this guard's view (almost always).
+    pub walls: bool,
+    /// World height of the player joint this guard looks for.
+    pub aim: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +150,10 @@ pub struct View {
     pub fwd: [f32; 2],
     pub right: [f32; 2],
     pub guards: Vec<Guard>,
+    /// Objects that block sight now (closed gates, doors), as triangles.
+    pub blockers: Vec<Tri>,
+    /// The player is hiding: no guard can see them.
+    pub hidden: bool,
 }
 
 impl View {
@@ -218,13 +249,58 @@ fn neck_look(r: &mut Rd<'_>, em: u32) -> Option<f32> {
     (x.is_finite() && z.is_finite() && x.hypot(z) > 1e-6).then(|| x.atan2(z))
 }
 
+/// The world position of a character's main neck joint.
+fn neck_pos(r: &mut Rd<'_>, em: u32) -> Option<[f32; 3]> {
+    let (grp, id) = (r.u8(em + 8) as u32, r.u8(em + 9) as u32);
+    let t = r.ptr(RES_TBL + 4 * grp)?;
+    let info = r.ptr(t + 4 * id)?;
+    let neck = r.u8(info + RES_NECK) as u32;
+    if neck >= 128 {
+        return None;
+    }
+    let mtx = r.ptr(em + MTX)?;
+    let a = mtx + neck * 0x40 + 0x30;
+    Some([r.f32(a), r.f32(a + 4), r.f32(a + 8)])
+}
+
+/// World height of the player joint a guard aims its wall test at
+/// (`target_check_sight`: part -> `0x4b0ad0` slot -> `EM_RES_INFO` joint;
+/// joint 0 for no part).
+fn joint_y(r: &mut Rd<'_>, pl: u32, parts: i32) -> Option<f32> {
+    let jnt = if parts >= 0 {
+        let slot = r.u8(PARTS_SLOT + parts as u32) as i8 as i32 as u32;
+        let (grp, id) = (r.u8(pl + 8) as u32, r.u8(pl + 9) as u32);
+        let t = r.ptr(RES_TBL + 4 * grp)?;
+        let info = r.ptr(t + 4 * id)?;
+        r.u8(info.wrapping_add(slot)) as u32
+    } else {
+        0
+    };
+    if jnt >= 128 {
+        return None;
+    }
+    let mtx = r.ptr(pl + MTX)?;
+    let y = r.f32(mtx + jnt * 0x40 + 0x34);
+    y.is_finite().then_some(y)
+}
+
 /// Reads the mini map, or `None` when no area is being played (menus,
 /// fades, scenes) or there is no player or camera.
 pub fn read(m: &mut Machine) -> Option<View> {
     if !playing(m) {
         return None;
     }
-    read_ram(&m.ram.main)
+    let mut v = read_ram(&m.ram.main)?;
+    // F1 Guard sight: the hook hands stealth guards a shorter, narrower
+    // view; the cones follow.
+    let l = crate::guard_sight::global().get();
+    for g in v.guards.iter_mut().filter(|g| g.stealth && g.sight > 0.0) {
+        let half = (g.half * 4096.0 / std::f32::consts::TAU).round() as i32;
+        let (r, a) = crate::guard_sight::scale(l, g.sight, half);
+        g.sight = r;
+        g.half = rad(a);
+    }
+    Some(v)
 }
 
 /// [`read`] from a copy of main RAM (a RAM dump in tests), without the
@@ -270,6 +346,15 @@ pub fn read_ram(ram: &[u8]) -> Option<View> {
                 continue;
             }
             let look = neck_look(&mut r, em).unwrap_or_else(|| rad(r.i16(em + DIR_Y) as i32));
+            let eye = neck_pos(&mut r, em).map(|p| p[1]).filter(|e| e.is_finite()).unwrap_or(y + 160.0);
+            let ax = r.i16(ctl + SIGHT_ANG_X) as i32;
+            let pitch = if ax < 0 { -1.0 } else { rad(ax.min(0x400)) };
+            let walls = r.u8(ctl + OBSTRUCT_MASK) & 1 == 0;
+            let parts = match r.ptr(ctl + SIGHT_INFO) {
+                Some(si) => r.u8(si + 0x71) as i8 as i32,
+                None => 0,
+            };
+            let aim = joint_y(&mut r, pl, parts).unwrap_or(player[1] + 88.0);
             let hearing = r.f32(ctl + HEARING_RAD);
             let stealth = r.u32(em + CTRL_ATTR) & 0x80 != 0;
             // (+0x69c is not a sign: scripts park the player there as the
@@ -292,10 +377,16 @@ pub fn read_ram(ram: &[u8]) -> Option<View> {
                 awareness,
                 stealth,
                 down,
+                eye,
+                pitch,
+                walls,
+                aim,
             });
         }
     }
-    Some(View { player, facing, fwd, right, guards })
+    // `Pl_stealth_check`: hiding (routine 23 with a hide flag).
+    let hidden = r.u8(pl + 1) == 0 && r.u8(pl + 2) == 23 && r.u32(pl + 0x20) & 0xb00 != 0;
+    Some(View { player, facing, fwd, right, guards, blockers: blockers(&mut r), hidden })
 }
 
 /// One collision triangle of the stage: corners (x, y, z; y up) and
@@ -329,7 +420,8 @@ pub fn level_key(ram: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: u32| h = (h ^ v as u64).wrapping_mul(0x0100_0000_01b3);
     mix(r.u16(AREA_NO) as u32);
-    let mut w = r.u32(ADJ_SCR_MAN + MODEL_TOP);
+    for man in [ADJ_SCR_MAN, SIGHT_MAN] {
+    let mut w = r.u32(man + MODEL_TOP);
     let mut n = 0;
     while w != 0 && w < RAM_END && n < 256 {
         let (pn, pp) = (r.u32(w), r.u32(w + 8));
@@ -346,6 +438,7 @@ pub fn level_key(ram: &[u8]) -> u64 {
         }
         w = r.u32(w + 0x18);
         n += 1;
+    }
     }
     h
 }
@@ -374,6 +467,118 @@ pub fn level(ram: &[u8]) -> Vec<Tri> {
         }
         w = r.u32(w + 0x18);
         n += 1;
+    }
+    out
+}
+
+/// `classADJ_SCR_MAN` the guards' wall test uses (`Obstruct_check`).
+pub const SIGHT_MAN: u32 = 0x004c_8a60;
+
+/// The triangles that block the guards' view: per model, every grid
+/// cell's wall list (`ADJ_SCR_GRID_INDEX`: list +0, wall count +8, at
+/// `ADJ_SCR_MODEL_WORK::pIdx` +0xc, `div` x `div` cells), less those with
+/// attr (+0x28) 2 (see-through: fences, railings) or 0x2000, as
+/// `Adj_scr_line_check` 0x153d20 with options 1|8 picks them.
+pub fn sight_walls(ram: &[u8]) -> Vec<Tri> {
+    let mut r = Rd(ram);
+    let div = (r.i16(SIGHT_MAN + 0x40).max(0) as u32).min(64);
+    let mut out = Vec::new();
+    let mut w = r.u32(SIGHT_MAN + MODEL_TOP);
+    let mut n = 0;
+    while w != 0 && w < RAM_END && n < 256 {
+        let (pn, pp, idx) = (r.u32(w).min(65_536), r.u32(w + 8), r.u32(w + 0xc));
+        if pp != 0 && pp < RAM_END && idx != 0 && idx < RAM_END {
+            let mut seen = vec![false; pn as usize];
+            for c in 0..div * div {
+                let g = idx + c * 0x18;
+                let (list, walls) = (r.u32(g), r.u32(g + 8).min(65_536));
+                for k in 0..walls {
+                    let i = r.u16(list + 2 * k) as u32;
+                    if i >= pn || std::mem::replace(&mut seen[i as usize], true) {
+                        continue;
+                    }
+                    let a = pp + i * POLY_SIZE;
+                    if r.u32(a + 0x28) & 0x2002 != 0 {
+                        continue;
+                    }
+                    if let Some(t) = tri_at(&mut r, a) {
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        w = r.u32(w + 0x18);
+        n += 1;
+    }
+    out
+}
+
+fn tri_at(r: &mut Rd<'_>, a: u32) -> Option<Tri> {
+    let f = |r: &mut Rd<'_>, o: u32| r.f32(a + o);
+    let nrm = [f(r, 0x30), f(r, 0x34), f(r, 0x38)];
+    let mut v = [[0f32; 3]; 3];
+    for (j, c) in v.iter_mut().enumerate() {
+        *c = [f(r, 0x40 + 16 * j as u32), f(r, 0x44 + 16 * j as u32), f(r, 0x48 + 16 * j as u32)];
+    }
+    nrm.iter().chain(v.iter().flatten()).all(|x| x.is_finite() && x.abs() < 1e6).then_some(Tri { v, n: nrm })
+}
+
+/// Objects that block sight (`Obj_cross_check` 0x171110): every work on
+/// `classWORK_MAN`'s object list (0x4e69e0 + 0x20) with `classADJ_OBJ`
+/// (+0x280) attr 0x2000 and not 1; each entry (`ADJ_OBJ_WORK`, 0xa0
+/// apart) sits at `pMat` x `mOffset_org` (+0x80), turned like `pMat`:
+/// attr 2 a box of half size `mSize` (+0x10), else an upright cylinder of
+/// radius size x from there up size y. Built as triangles.
+fn blockers(r: &mut Rd<'_>) -> Vec<Tri> {
+    let mut out = Vec::new();
+    let mut p = r.u32(0x004e_69e0 + 0x20);
+    let mut n = 0;
+    while p != 0 && p < RAM_END && n < 4096 {
+        n += 1;
+        let om = r.u32(p + 4);
+        p = r.u32(p);
+        if om == 0 || om >= RAM_END || r.u8(om) == 0 {
+            continue;
+        }
+        let adj = om + 0x280;
+        let (entries, attr, mut wk) = (r.u8(adj + 1) as i8, r.u32(adj + 0xc), r.u32(adj + 4));
+        if entries <= 0 || wk == 0 || wk >= RAM_END || attr & 1 != 0 || attr & 0x2000 == 0 {
+            continue;
+        }
+        for _ in 0..entries.min(16) {
+            let Some(mat) = r.ptr(wk + 4) else { break };
+            let m: Vec<f32> = (0..16).map(|i| r.f32(mat + 4 * i)).collect();
+            let o = [r.f32(wk + 0x80), r.f32(wk + 0x84), r.f32(wk + 0x88)];
+            let size = [r.f32(wk + 0x10), r.f32(wk + 0x14), r.f32(wk + 0x18)];
+            wk += 0xa0;
+            if m.iter().chain(o.iter()).chain(size.iter()).any(|x| !x.is_finite() || x.abs() > 1e6) {
+                continue;
+            }
+            let axis = |i: usize| [m[4 * i], m[4 * i + 1], m[4 * i + 2]];
+            let c = [0, 1, 2].map(|k| o[0] * m[k] + o[1] * m[4 + k] + o[2] * m[8 + k] + m[12 + k]);
+            let at = |l: [f32; 3]| [0, 1, 2].map(|k| c[k] + l[0] * axis(0)[k] + l[1] * axis(1)[k] + l[2] * axis(2)[k]);
+            let mut quad = |a: [f32; 3], b: [f32; 3], cc: [f32; 3], d: [f32; 3]| {
+                out.push(Tri { v: [a, b, cc], n: [0.0; 3] });
+                out.push(Tri { v: [a, cc, d], n: [0.0; 3] });
+            };
+            if attr & 2 != 0 {
+                let [x, y, z] = size;
+                let k = |sx: f32, sy: f32, sz: f32| at([sx * x, sy * y, sz * z]);
+                quad(k(-1., -1., -1.), k(1., -1., -1.), k(1., 1., -1.), k(-1., 1., -1.));
+                quad(k(-1., -1., 1.), k(1., -1., 1.), k(1., 1., 1.), k(-1., 1., 1.));
+                quad(k(-1., -1., -1.), k(-1., -1., 1.), k(-1., 1., 1.), k(-1., 1., -1.));
+                quad(k(1., -1., -1.), k(1., -1., 1.), k(1., 1., 1.), k(1., 1., -1.));
+                quad(k(-1., 1., -1.), k(1., 1., -1.), k(1., 1., 1.), k(-1., 1., 1.));
+                quad(k(-1., -1., -1.), k(1., -1., -1.), k(1., -1., 1.), k(-1., -1., 1.));
+            } else {
+                let (rad, h) = (size[0], size[1]);
+                for i in 0..12 {
+                    let (a0, a1) = (i as f32 * std::f32::consts::TAU / 12.0, (i + 1) as f32 * std::f32::consts::TAU / 12.0);
+                    let p = |a: f32, y: f32| at([rad * a.cos(), y, rad * a.sin()]);
+                    quad(p(a0, 0.0), p(a1, 0.0), p(a1, h), p(a0, h));
+                }
+            }
+        }
     }
     out
 }
@@ -437,7 +642,7 @@ mod tests {
     use super::*;
 
     fn guard() -> Guard {
-        Guard { pos: [0.0, 0.0], y: 0.0, look: 0.0, sight: 1000.0, half: rad(0x200), hearing: 300.0, awareness: Awareness::Calm, stealth: true, down: false }
+        Guard { pos: [0.0, 0.0], y: 0.0, look: 0.0, sight: 1000.0, half: rad(0x200), hearing: 300.0, awareness: Awareness::Calm, stealth: true, down: false, eye: 160.0, pitch: -1.0, walls: true, aim: 88.0 }
     }
 
     #[test]
@@ -467,6 +672,8 @@ mod tests {
             fwd: [1.0, 0.0],
             right: [0.0, -1.0],
             guards: vec![],
+            blockers: vec![],
+            hidden: false,
         };
         // A point 50 along +x (where the camera looks) is straight up.
         let (x, y) = v.to_map([150.0, 100.0]);

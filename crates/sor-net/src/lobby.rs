@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the messages or the game's state layout change: both
 /// sides must run the same build of the game anyway.
-pub const PROTOCOL: u32 = 8;
+pub const PROTOCOL: u32 = 9;
 
 /// Biggest message accepted (the start snapshot, compressed, fits easily).
 pub const MAX_MSG: usize = 256 << 20;
@@ -25,8 +25,10 @@ pub const MAX_MSG: usize = 256 << 20;
 /// Settings both sides must play with (beyond what the snapshot holds).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionConfig {
-    /// Players in the game (2..4); the host is player 1.
+    /// Players in the game (2..4); a new game's host is player 1.
     pub players: u8,
+    /// The host's slot (not 0 once the first host has left).
+    pub host: u8,
     /// Frames of input delay (fewer rollbacks, a little lag).
     pub input_delay: u8,
     /// Players' names, by slot.
@@ -89,7 +91,8 @@ pub struct LobbyState {
 
 /// First bytes of the small UDP packets sent in the lobby so routers let
 /// the game's traffic through both ways ("hole punching"), then the
-/// sender's seat.
+/// sender's seat and the seats it has had such packets from (a bit each:
+/// the host learns which friends reach each other).
 pub const PUNCH: &[u8; 4] = b"SORP";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,7 +142,16 @@ pub enum Msg {
     Desync { frame: i32 },
     /// Host -> everyone in a running game: it has gone back to its title.
     /// Stop playing; the lobby is up again, on the same connection.
-    ToLobby,
+    /// `seat`: this player's seat there.
+    ToLobby { seat: u8 },
+    /// Player -> host: nothing arrives from player `seat` any more, while
+    /// the host still does: pass their packets on.
+    CantReach { seat: u8 },
+    /// Host -> player: taken out of the running game (nothing was heard
+    /// from them for too long).
+    Dropped { why: String },
+    /// Either way, now and then: keeps the connection open.
+    Alive,
 }
 
 /// A reliable, ordered message channel to one peer.
@@ -150,6 +162,14 @@ pub trait Link: Send {
     /// The peer's address (to tell GGRS where its UDP inputs come from).
     fn peer(&self) -> Option<crate::relay::PeerAddr>;
 }
+
+/// How long a message may be stuck on its way out (the other PC gone
+/// without a word) before the connection counts as lost.
+const SEND_STALL: Duration = Duration::from_secs(20);
+
+/// How long a player may take to load the game once it is sent. The others
+/// wait meanwhile.
+const LOAD_TIME: Duration = Duration::from_secs(120);
 
 /// [`Link`] over TCP.
 pub struct TcpLink {
@@ -198,13 +218,17 @@ impl Link for TcpLink {
         let mut out = Vec::with_capacity(body.len() + 4);
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(&body);
-        // Non-blocking socket: keep at it until all is out.
+        // Non-blocking socket: keep at it until all is out, as long as
+        // something still gets through.
         let mut sent = 0;
-        let end = Instant::now() + Duration::from_secs(300);
+        let mut end = Instant::now() + SEND_STALL;
         while sent < out.len() {
             match self.s.write(&out[sent..]) {
                 Ok(0) => return Err("connection closed".into()),
-                Ok(n) => sent += n,
+                Ok(n) => {
+                    sent += n;
+                    end = Instant::now() + SEND_STALL;
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     if Instant::now() > end {
                         return Err("send timed out".into());
@@ -423,7 +447,7 @@ pub fn host_go(links: Vec<(u8, Box<dyn Link>, Vec<(u8, crate::relay::PeerAddr)>)
     let mut ready = Vec::new();
     for (slot, mut l) in out {
         let r = loop {
-            match wait(&mut *l, Duration::from_secs(300)) {
+            match wait(&mut *l, LOAD_TIME) {
                 Ok(Msg::Ready) => break Ok(()),
                 Ok(Msg::Bye) => break Err(format!("player {} gave up loading", slot + 1)),
                 Ok(_) => {}

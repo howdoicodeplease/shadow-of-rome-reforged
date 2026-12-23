@@ -75,6 +75,9 @@ pub struct AreaLight {
     /// Unit direction to the sun, and its light.
     pub to_sun: [f32; 3],
     pub sun: [f32; 3],
+    /// The sun's radius seen from the ground (radians): how soft its shadows
+    /// are. The moon's are softer: it stands in thin cloud.
+    pub sun_size: f32,
     pub windows: &'static [Window],
     pub lamps: &'static [Lamp],
     /// Textures of see-through layers the game paints shadows with; not
@@ -86,6 +89,11 @@ pub struct AreaLight {
     /// Textures where only the evenly and brightly lit faces do (a pane in one
     /// texture with a candle and a wall).
     pub panes: &'static [u64],
+    /// Textures of polished floors. The game has no reflections: it keeps a
+    /// second, upside-down copy of the room under such a floor and draws the
+    /// stone half see-through over it. Rays reflect in the floor itself, so
+    /// it is drawn and traced as solid stone and the copy stays hidden.
+    pub floors: &'static [u64],
     /// The level's stored light also paints it (red boards from one grey
     /// texture): its hue belongs to the surface.
     pub paint: bool,
@@ -124,6 +132,7 @@ pub const AREAS: &[AreaLight] = &[
         // cell floor, where the game's painted bar shadows lie.
         to_sun: [0.0998, 0.5438, 0.8332],
         sun: [1.7, 1.5, 1.15],
+        sun_size: SUN_SIZE,
         windows: &[
             // Added: the sky's bright patch near the sun, small enough to draw
             // the gate's bars across the floor as the painted shadows did.
@@ -150,6 +159,7 @@ pub const AREAS: &[AreaLight] = &[
         painted: &[0xf0b8_9785_dd4f_8d24],
         glow: &[],
         panes: &[],
+        floors: &[],
         paint: false,
         ambient: [0.060, 0.060, 0.064],
         outdoors: false,
@@ -166,12 +176,14 @@ pub const AREAS: &[AreaLight] = &[
         // The game's own sun of the area (its light file), and its sky.
         to_sun: [0.5000, 0.8125, 0.2997],
         sun: [2.05, 1.94, 1.72],
+        sun_size: SUN_SIZE,
         sky: [0.27, 0.295, 0.345],
         windows: &[],
         lamps: &[],
         painted: &[],
         glow: &[],
         panes: &[],
+        floors: &[],
         paint: false,
         ambient: [0.05, 0.05, 0.05],
         characters: 3.0,
@@ -186,12 +198,14 @@ pub const AREAS: &[AreaLight] = &[
         outdoors: true,
         to_sun: [-0.4051, 0.8438, -0.3521],
         sun: [1.42, 1.37, 1.26],
+        sun_size: SUN_SIZE,
         sky: [0.36, 0.38, 0.43],
         windows: &[],
         lamps: &[],
         painted: &[],
         glow: &[],
         panes: &[],
+        floors: &[],
         paint: false,
         ambient: [0.05, 0.05, 0.055],
         characters: 3.0,
@@ -204,7 +218,7 @@ pub const AREAS: &[AreaLight] = &[
 pub const BRIGHTNESS: f32 = 1.0;
 
 /// Most lights in a frame record (`RtFrame.lights`).
-pub const FRAME_LIGHTS: usize = 16;
+pub const FRAME_LIGHTS: usize = 32;
 
 /// A lamp this near to the camera counts as if the camera were at it.
 const LAMP_NEAR: f32 = 600.0;
@@ -226,6 +240,12 @@ pub fn painted_shadow(id: u64) -> bool {
     active() && AREAS.iter().any(|a| a.painted.contains(&id))
 }
 
+/// Whether texture `id` is a polished floor over an upside-down copy of the
+/// room ([`AreaLight::floors`]) that is solid stone now.
+pub fn solid_floor(id: u64) -> bool {
+    active() && AREAS.iter().chain(listed()).any(|a| a.floors.contains(&id))
+}
+
 /// The real lights of `area`, when it has them.
 pub fn find(area: u16) -> Option<AreaLight> {
     static OFF: OnceLock<bool> = OnceLock::new();
@@ -245,13 +265,18 @@ fn listed() -> &'static [AreaLight] {
 }
 
 /// One area per `area` line (hex number, name), then its `box` (low and
-/// high corner), `sky`, `sun` (direction to it, colour), `ambient`, `gain`,
+/// high corner), `sky`, `sun` or `moon` (direction to it, colour), `ambient`, `gain`,
 /// `glow` and `panes` (texture ids, hex), `paint 1` and any number of `fire`
 /// and `lamp` lines (place, range, radius, colour).
+/// `mirror`: height of a polished floor over an upside-down copy of the room,
+/// then its texture ids; lamps under it lit only the copy and are left out.
 /// `like NEW OLD`: area NEW is the same place as OLD, with the same light.
 /// The process keeps the list for good, so the lamps are leaked.
 fn parse(text: &str) -> Vec<AreaLight> {
+    let ids = |words: &str| -> &'static [u64] { Box::leak(words.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect()) };
     let mut out: Vec<(AreaLight, Vec<Lamp>)> = Vec::new();
+    // Height of the area's `mirror` floor, once read.
+    let mut under = f32::MIN;
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         let Some((key, rest)) = line.split_once(' ') else { continue };
@@ -260,6 +285,7 @@ fn parse(text: &str) -> Vec<AreaLight> {
             let Ok(area) = u16::from_str_radix(no, 16) else { continue };
             let name: &'static str = Box::leak(name.trim().to_string().into_boxed_str());
             out.push((AreaLight { area, name, ..NO_LIGHT }, Vec::new()));
+            under = f32::MIN;
             continue;
         }
         if key == "like" {
@@ -278,16 +304,23 @@ fn parse(text: &str) -> Vec<AreaLight> {
         match (key, v.len()) {
             ("box", 6) => (a.lo, a.hi) = (at(0), at(3)),
             ("sky", 3) => a.sky = at(0),
-            ("sun", 6) => {
+            ("sun" | "moon", 6) => {
                 a.to_sun = crate::pbr::normalize(at(0));
                 a.sun = at(3);
+                a.sun_size = if key == "moon" { MOON_SIZE } else { SUN_SIZE };
             }
-            ("glow", _) => a.glow = Box::leak(rest.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect()),
-            ("panes", _) => a.panes = Box::leak(rest.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect()),
+            ("glow", _) => a.glow = ids(rest),
+            ("panes", _) => a.panes = ids(rest),
+            ("mirror", _) => {
+                let (height, textures) = rest.split_once(' ').unwrap_or((rest, ""));
+                a.floors = ids(textures);
+                under = height.parse().unwrap_or(f32::MIN);
+                lamps.retain(|l| l.pos[1] > under);
+            }
             ("paint", _) => a.paint = rest == "1",
             ("ambient", 3) => a.ambient = at(0),
             ("gain", 1) => a.gain = v[0],
-            ("fire" | "lamp", 8) => lamps.push(Lamp { pos: at(0), range: v[3], radius: v[4], color: at(5), fire: key == "fire" }),
+            ("fire" | "lamp", 8) if v[1] > under => lamps.push(Lamp { pos: at(0), range: v[3], radius: v[4], color: at(5), fire: key == "fire" }),
             _ => {}
         }
     }
@@ -299,6 +332,10 @@ fn parse(text: &str) -> Vec<AreaLight> {
         .collect()
 }
 
+/// [`AreaLight::sun_size`] of the two.
+const SUN_SIZE: f32 = 0.006;
+const MOON_SIZE: f32 = 0.022;
+
 /// An area of the list before its lines are read.
 const NO_LIGHT: AreaLight = AreaLight {
     area: 0,
@@ -309,11 +346,13 @@ const NO_LIGHT: AreaLight = AreaLight {
     sky: [0.0; 3],
     to_sun: [0.0, 1.0, 0.0],
     sun: [0.0; 3],
+    sun_size: SUN_SIZE,
     windows: &[],
     lamps: &[],
     painted: &[],
     glow: &[],
     panes: &[],
+    floors: &[],
     paint: false,
     ambient: [0.0; 3],
     outdoors: true,
@@ -359,7 +398,7 @@ impl AreaLight {
     pub fn lights(&self, eye: [f32; 3], more: &[Lamp], flicker: impl Fn(u32) -> (f32, [f32; 3])) -> Vec<RtLight> {
         let t = tune();
         let mut v = vec![RtLight {
-            kind: RtLightKind::Directional { to_light: self.to_sun, angular_radius: 0.006 },
+            kind: RtLightKind::Directional { to_light: self.to_sun, angular_radius: self.sun_size },
             color: self.sun.map(|c| c * t.sun),
         }];
         v.extend(self.windows.iter().map(|w| RtLight {
@@ -370,22 +409,30 @@ impl AreaLight {
             },
             color: w.sky.map(|c| c * t.win),
         }));
-        // By how much light they give around the camera.
-        let mut near: Vec<(f32, usize, &Lamp)> = (self.lamps.iter().chain(more).enumerate())
-            .map(|(i, l)| {
-                let d = (0..3).map(|k| (l.pos[k] - eye[k]).powi(2)).sum::<f32>().sqrt();
-                let x = (d - LAMP_NEAR).max(0.0) / l.range.max(1.0);
-                // `rt_lamp`, but never quite nothing.
-                let fall = (1.0 - x * x).max(0.0).powi(2) / (1.0 + 25.0 * x * x) + 1e-4 / (1.0 + x * x);
-                ((l.color[0] + l.color[1] + l.color[2]) * fall, i, l)
-            })
-            .collect();
+        // By how much light they give around the camera: at the camera, and
+        // (less) at points around it in the room, every way alike, so a
+        // small lamp lighting the far end of a hall the camera looks down
+        // still gets a place. Never where the camera looks: turning it
+        // changes nothing. `SOR_RT_LAMP_PICK=eye`: at the camera only.
+        let probes = self.probes(eye);
+        let room = room_lights().saturating_sub(v.len());
+        let power = |l: &Lamp| l.color[0] + l.color[1] + l.color[2];
+        let mut near: Vec<(f32, usize, &Lamp)> = (self.lamps.iter().chain(more).enumerate()).map(|(i, l)| (power(l) * lamp_at(l, eye), i, l)).collect();
         near.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let room = FRAME_LIGHTS - v.len().min(FRAME_LIGHTS);
+        // The places left after the ones lighting the camera's own spot
+        // go by the light around it.
+        let own = if probes.len() > 1 { room * 5 / 8 } else { near.len() };
+        if near.len() > own {
+            let (_, rest) = near.split_at_mut(own);
+            for e in rest.iter_mut() {
+                e.0 = power(e.2) * probes.iter().map(|&(p, w)| w * lamp_at(e.2, p)).fold(0.0f32, f32::max);
+            }
+            rest.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
         let cut = near.get(room).map_or(0.0, |l| l.0);
-        for &(s, i, l) in near.iter().take(room) {
+        for (n, &(s, i, l)) in near.iter().take(room).enumerate() {
             // Those hardly stronger than the first one left out fade.
-            let fade = if cut > 0.0 { ((s / cut - 1.0) / 0.5).clamp(0.0, 1.0) } else { 1.0 };
+            let fade = if n < own && own < room { 1.0 } else if cut > 0.0 { ((s / cut - 1.0) / 0.5).clamp(0.0, 1.0) } else { 1.0 };
             let (k, wob) = if l.fire { flicker(i as u32) } else { (1.0, [0.0; 3]) };
             // Embers glow redder when the flame drops.
             let ember = (1.0 - k).max(0.0) * 0.6;
@@ -394,6 +441,26 @@ impl AreaLight {
                 kind: RtLightKind::Point { position: std::array::from_fn(|a| l.pos[a] + wob[a]), range: l.range, radius: l.radius },
                 color: [c[0], c[1] * (1.0 - ember * 0.5), c[2] * (1.0 - ember)],
             });
+        }
+        v
+    }
+
+    /// Where [`Self::lights`] weighs the lamps (place, weight): the camera,
+    /// then points 1500 and 3000 units from it along the level's axes,
+    /// kept inside the area's box.
+    fn probes(&self, eye: [f32; 3]) -> Vec<([f32; 3], f32)> {
+        let mut v = vec![(eye, 1.0)];
+        if lamp_pick_eye() {
+            return v;
+        }
+        for (r, w) in [(1500.0f32, 0.5f32), (3000.0, 0.25)] {
+            for (dx, dz) in [(1.0f32, 0.0f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let p = [eye[0] + dx * r, eye[1], eye[2] + dz * r];
+                let inside = (0..3).all(|k| p[k] >= self.lo[k].min(self.hi[k]) && p[k] <= self.hi[k].max(self.lo[k]));
+                if inside || self.lo == self.hi {
+                    v.push((p, w));
+                }
+            }
         }
         v
     }
@@ -411,6 +478,26 @@ impl AreaLight {
             ambient: [self.ambient[0] * t.amb, self.ambient[1] * t.amb, self.ambient[2] * t.amb, 0.0],
         }
     }
+}
+
+/// A lamp's light at `p`, as `rt_lamp` falls off (never quite nothing).
+fn lamp_at(l: &Lamp, p: [f32; 3]) -> f32 {
+    let d = (0..3).map(|k| (l.pos[k] - p[k]).powi(2)).sum::<f32>().sqrt();
+    let x = (d - LAMP_NEAR).max(0.0) / l.range.max(1.0);
+    (1.0 - x * x).max(0.0).powi(2) / (1.0 + 25.0 * x * x) + 1e-4 / (1.0 + x * x)
+}
+
+/// Most lights a relit room gives a frame. `SOR_RT_ROOM_LIGHTS=16` with
+/// `SOR_RT_LAMP_PICK=eye` is how it was before, to time the difference.
+fn room_lights() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_ROOM_LIGHTS").ok().and_then(|v| v.trim().parse().ok()).map_or(FRAME_LIGHTS, |n: usize| n.min(FRAME_LIGHTS)))
+}
+
+/// `SOR_RT_LAMP_PICK=eye`: lamps weighed at the camera only, as before.
+fn lamp_pick_eye() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_LAMP_PICK").is_ok_and(|v| v.trim() == "eye"))
 }
 
 /// The end of `RtFrame` (`rt_common.wgsl`); all zero: no real lights here.
@@ -454,6 +541,14 @@ mod tests {
         assert_eq!((l[0].area, l[0].name, l[0].hi, l[0].lamps.len()), (0xe9, "Library", [4.0, 5.0, 6.0], 1));
         assert_eq!((l[1].area, l[1].lamps), (0xee, l[0].lamps));
         assert_eq!((l[2].area, l[2].windows.len()), (0x78, find(0x70).unwrap().windows.len()));
+    }
+
+    #[test]
+    fn lamps_under_a_mirror_floor_are_left_out() {
+        let l = parse("area ef\nlamp 0 100 0 800 30 1 1 1\nmirror 189 4e5dc2aa65908b25 1f\nlamp 0 188 0 800 30 1 1 1\nfire 0 300 0 800 30 1 1 1\narea e9\nlamp 0 5 0 800 30 1 1 1\n");
+        assert_eq!(l[0].floors, [0x4e5d_c2aa_6590_8b25, 0x1f]);
+        assert_eq!(l[0].lamps.iter().map(|a| a.pos[1]).collect::<Vec<_>>(), [300.0]);
+        assert_eq!((l[1].floors.len(), l[1].lamps.len()), (0, 1));
     }
 
     #[test]

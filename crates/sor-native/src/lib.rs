@@ -36,13 +36,16 @@ pub mod lights;
 pub mod ownership;
 pub mod cloth;
 pub mod crowd;
+pub mod street;
 pub mod foliage;
+pub mod candles;
 pub mod cluster;
 pub mod decal;
 pub mod smoke;
 pub mod declared;
 pub mod parallax;
 pub mod relief;
+pub mod seams;
 pub mod pbr;
 pub mod pool;
 pub mod reference;
@@ -55,6 +58,14 @@ pub mod textab;
 pub mod upscale;
 pub mod warm;
 pub mod water;
+
+/// Whether the slow-frame lines (`SOR_PERF_SLOW_MS`) are only kept for a bug
+/// report, not printed: the app sets `SOR_SLOW_KEEP=1` when the player did
+/// not ask for them.
+pub fn slow_quiet() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_SLOW_KEEP").is_ok_and(|v| v == "1"))
+}
 
 pub use frame::{Anchor, NativeFrame};
 pub use items::Item;

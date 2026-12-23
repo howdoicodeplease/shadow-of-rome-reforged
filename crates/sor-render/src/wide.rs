@@ -336,31 +336,61 @@ pub fn scene_layer(d: &Draw) -> bool {
     d.path != 1 && t.zte() && t.ztst() >= 2 && v0.z < 0x00ff_0000 && d.vertices.iter().all(|v| v.z == v0.z)
 }
 
-/// A [`scene_layer`] spanning much of the picture's width `w` (the sand
-/// haze in the arenas, fog): what the PC "haze" option leaves out.
+/// A [`scene_layer`] spanning much of the picture's width `w` (fog and dust
+/// layers): what the PC "haze" option leaves out, with the drifting sand
+/// ([`without_haze`]).
 pub fn is_haze(d: &Draw, w: f32) -> bool {
-    if !d.state.tme || !d.state.abe {
+    if !d.state.tme || !d.state.abe || !scene_layer(d) {
         return false;
     }
     let (x0, x1) = d
         .vertices
         .iter()
         .fold((f32::MAX, f32::MIN), |a, v| (a.0.min(v.x), a.1.max(v.x)));
-    if scene_layer(d) {
-        return x1 - x0 >= 0.4 * w;
-    }
-    haze_sheet(d) && x1 - x0 >= w
+    x1 - x0 >= 0.4 * w
 }
 
-/// The arena's sand haze as the game's CPU code draws it: big 3D sheets of
-/// palettised (8- or 4-bit) dust texture, blended `(Cs - Cd) * As + Cd`
-/// over the scene with the alpha channel kept, wider than the screen.
-fn haze_sheet(d: &Draw) -> bool {
+/// Draw `d` with the "haze" option off: without its haze, `None` if that
+/// was all of it. `effect`: a draw of the game's effect list, where a wide
+/// flat draw is a splash or puff near the camera rather than a layer.
+///
+/// The sand drifting through the arenas is told by its look, triangle by
+/// triangle ([`is_sand`]). Its draw's width must not matter: the game's
+/// effects reach us merged by texture and state, so foam, splashes and
+/// blood spray spread over the picture make as wide a draw as the sand
+/// does, and dropping those made them blink as the camera turned.
+pub fn without_haze(d: &Draw, w: f32, effect: bool) -> Option<std::borrow::Cow<'_, Draw>> {
+    use std::borrow::Cow;
+    if !effect && is_haze(d, w) {
+        return None;
+    }
+    if !sand_state(d) || !d.vertices.chunks_exact(3).any(is_sand) {
+        return Some(Cow::Borrowed(d));
+    }
+    let vertices: Vec<_> = d.vertices.chunks_exact(3).filter(|t| !is_sand(t)).flatten().copied().collect();
+    (!vertices.is_empty()).then(|| Cow::Owned(Draw { vertices, ..d.clone() }))
+}
+
+/// A triangle of the arena's drifting sand: a faint film (alpha 34 of 128
+/// at most) in the sand's own colour (133, 119, 95 and darker shades of
+/// it). Kicked up dust is redder and denser, foam and smoke are grey.
+fn is_sand(t: &[sor_gs::draw::Vertex]) -> bool {
+    t.iter().all(|v| {
+        let [r, g, b, a] = v.rgba.map(u32::from);
+        a <= 40 && r >= g && 100 * g >= 85 * r && 100 * b >= 65 * r && 100 * b <= 80 * r
+    })
+}
+
+/// How the game's CPU code draws the sand (and most of its effects):
+/// palettised (8- or 4-bit) texture, blended `(Cs - Cd) * As + Cd` over the
+/// scene with the alpha channel kept.
+fn sand_state(d: &Draw) -> bool {
     let st = &d.state;
     let a = st.alpha;
-    d.path == 2
-        && d.kind == sor_gs::draw::DrawKind::Triangles
-        && is_world(d)
+    st.tme
+        && st.abe
+        && d.path == 2
+        && d.kind == DrawKind::Triangles
         && matches!(st.tex0.psm(), 0x13 | 0x14)
         && st.frame.fbmsk() == 0xff00_0000
         && (a.a(), a.b(), a.c(), a.d()) == (0, 1, 0, 1)
@@ -934,6 +964,58 @@ pub fn apply(d: &Draw, maps: &[Map]) -> Draw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quads of the game's effects as they reach the renderer: palettised,
+    /// alpha blended, one quad per (x, width, colour).
+    fn effect_draw(quads: &[(f32, f32, [u8; 4])]) -> Draw {
+        let mut d = sprite(true, 512.0);
+        d.kind = DrawKind::Triangles;
+        d.state.abe = true;
+        d.state.tex0 = sor_gs::regs::Tex0(0x13 << 20);
+        d.state.frame = sor_gs::regs::Frame(0xff00_0000 << 32);
+        d.state.alpha = sor_gs::regs::Alpha(0x44);
+        let v0 = d.vertices[0];
+        d.vertices = quads
+            .iter()
+            .flat_map(|&(x, w, rgba)| {
+                let at = move |x: f32, y: f32, z: u32| sor_gs::draw::Vertex { x, y, z, rgba, ..v0 };
+                [at(x, 0.0, 9000), at(x + w, 0.0, 9100), at(x, 40.0, 9200), at(x + w, 0.0, 9100), at(x, 40.0, 9200), at(x + w, 40.0, 9300)]
+            })
+            .collect();
+        d
+    }
+
+    #[test]
+    fn haze_off_keeps_foam_and_blood_however_wide() {
+        let foam = [78, 79, 79, 47];
+        for d in [
+            effect_draw(&[(0.0, 100.0, foam)]),
+            effect_draw(&[(-200.0, 300.0, foam), (500.0, 400.0, foam)]),
+            effect_draw(&[(-700.0, 2000.0, foam)]),
+            effect_draw(&[(-50.0, 60.0, [127, 0, 0, 127]), (500.0, 60.0, [127, 0, 0, 20])]),
+            effect_draw(&[(-50.0, 60.0, [166, 139, 113, 118]), (500.0, 60.0, [116, 97, 79, 7])]),
+        ] {
+            assert_eq!(without_haze(&d, 512.0, true).as_deref(), Some(&d));
+            assert_eq!(without_haze(&d, 512.0, false).as_deref(), Some(&d));
+        }
+    }
+
+    #[test]
+    fn haze_off_takes_the_sand_out_of_a_shared_draw() {
+        let (sand, blood) = ([133, 119, 95, 34], [127, 0, 0, 127]);
+        let mixed = effect_draw(&[(10.0, 90.0, sand), (100.0, 50.0, blood), (300.0, 600.0, [71, 61, 50, 13])]);
+        assert_eq!(without_haze(&mixed, 512.0, true).as_deref(), Some(&effect_draw(&[(100.0, 50.0, blood)])));
+        assert!(without_haze(&effect_draw(&[(10.0, 20.0, sand)]), 512.0, true).is_none());
+    }
+
+    #[test]
+    fn haze_off_drops_a_flat_layer_but_not_a_near_splash() {
+        let mut d = effect_draw(&[(0.0, 400.0, [90, 99, 98, 79])]);
+        d.state.test = sor_gs::regs::Test(1 << 16 | 2 << 17);
+        d.vertices.iter_mut().for_each(|v| v.z = 9000);
+        assert!(without_haze(&d, 512.0, false).is_none());
+        assert_eq!(without_haze(&d, 512.0, true).as_deref(), Some(&d));
+    }
 
     #[test]
     fn hud_size_scales_about_the_corner() {

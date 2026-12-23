@@ -237,9 +237,8 @@ enum Draw {
     Shadow(Box<shadow::ShadowDraw>),
 }
 
-/// The D3D12 native scene renderer.
-pub struct Dx12Native {
-    ctx: Arc<Context>,
+/// What the model and level pipelines are made from.
+struct Parts {
     shaders: [Shader; 4],
     /// `fs_material` (model.wgsl + shaders/model_material.wgsl).
     material_fs: Shader,
@@ -247,17 +246,96 @@ pub struct Dx12Native {
     stage_material_fs: Shader,
     /// Model `fs_mv`, stage `fs_mv`, model and stage `fs_material_mv`
     /// (motion-vector targets), made on first use.
-    mv_fs: Option<[Shader; 4]>,
+    mv_fs: std::sync::OnceLock<[Shader; 4]>,
     /// Group 2 of material draws: constants, normal map, rmas map, sampler.
     mat_set: SetLayout,
+    model_set: SetLayout,
+    stage_set: SetLayout,
+    tex_set: SetLayout,
+}
+
+impl Parts {
+    fn make(&self, ctx: &Arc<Context>, key: PipeKey) -> rhi_dx12::Result<Pipeline> {
+        if key.motion && self.mv_fs.get().is_none() {
+            // Two threads here at once: the first one's are kept.
+            let _ = self.mv_fs.set([
+                Shader::from_wgsl(ctx, &model_src(crate::vk::persist_on()), Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, crate::STAGE_WGSL, Stage::Fragment, "fs_mv")?,
+                Shader::from_wgsl(ctx, &model_src_material(crate::vk::persist_on()), Stage::Fragment, "fs_material_mv")?,
+                Shader::from_wgsl(ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
+            ]);
+        }
+        let mv = self.mv_fs.get().filter(|_| key.motion);
+        let (vs, fs, set) = match (key.kind, mv) {
+            (Kind::Model, Some(m)) => (&self.shaders[0], if key.material { &m[2] } else { &m[0] }, &self.model_set),
+            (Kind::Stage, Some(m)) => (&self.shaders[2], if key.material { &m[3] } else { &m[1] }, &self.stage_set),
+            (Kind::Model, None) if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
+            (Kind::Model, None) => (&self.shaders[0], &self.shaders[1], &self.model_set),
+            (Kind::Stage, None) if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
+            (Kind::Stage, None) => (&self.shaders[2], &self.shaders[3], &self.stage_set),
+        };
+        let sets3 = [set, &self.tex_set, &self.mat_set];
+        let sets: &[&SetLayout] = if key.material { &sets3 } else { &sets3[..2] };
+        use rhi_dx12::pipeline as p;
+        let blend = |src, dst, op| {
+            Some(p::Blend { src, dst, op, src_alpha: D3D12_BLEND_ONE, dst_alpha: D3D12_BLEND_ZERO, op_alpha: D3D12_BLEND_OP_ADD })
+        };
+        let blend = match key.blend {
+            Blend::Opaque => None,
+            Blend::Alpha => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD),
+            Blend::Add => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
+            Blend::Subtract => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_REV_SUBTRACT),
+            // FIX is applied in the shader (misc.w).
+            Blend::AddFix(_) => blend(D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
+            Blend::AddDst => blend(D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
+            // Cs * FIX in the shader, Cd * (1 - FIX) by the blend factor.
+            Blend::AlphaFix(_) => blend(D3D12_BLEND_ONE, D3D12_BLEND_INV_BLEND_FACTOR, D3D12_BLEND_OP_ADD),
+        };
+        let color = [
+            p::ColorTarget { format: COLOR_FORMAT, blend, write: if key.rgb_only { p::WRITE_ALL & 7 } else { p::WRITE_ALL } },
+            p::ColorTarget { format: MOTION_FORMAT, blend: None, write: p::WRITE_ALL },
+        ];
+        let color = &color[..1 + key.motion as usize];
+        let depth = key.depth.map(|(test, write)| p::Depth {
+            format: DEPTH_FORMAT,
+            test: true,
+            write,
+            compare: match test {
+                DepthTest::Always => D3D12_COMPARISON_FUNC_ALWAYS,
+                DepthTest::GreaterEqual => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+                DepthTest::Greater => D3D12_COMPARISON_FUNC_GREATER,
+                DepthTest::Never => D3D12_COMPARISON_FUNC_NEVER,
+            },
+        });
+        Pipeline::graphics(
+            ctx,
+            &p::GraphicsDesc {
+                vertex: vs,
+                fragment: Some(fs),
+                buffers: &[],
+                topology: p::Topology::TriangleList,
+                cull: p::Cull::None,
+                front_ccw: true,
+                color,
+                depth,
+                sets,
+                push: 0,
+            },
+        )
+    }
+}
+
+/// The D3D12 native scene renderer.
+pub struct Dx12Native {
+    ctx: Arc<Context>,
     /// Material maps by native texture key: (normal, rmas).
     materials: HashMap<u64, (Image, Image)>,
     /// Texture-pack textures kept BC7-compressed (`crate::packtex`).
     pack: crate::packtex::PackTex,
-    model_set: SetLayout,
-    stage_set: SetLayout,
-    tex_set: SetLayout,
+    parts: Arc<Parts>,
     pipes: HashMap<PipeKey, Pipeline>,
+    /// Made on a thread before they are drawn with, by `PipeKey::motion`.
+    ahead: [Option<crate::pipe_ahead::Ahead<Pipeline>>; 2],
     meshes: HashMap<MeshKey, Mesh>,
     stage_meshes: HashMap<MeshKey, Mesh>,
     textures: HashMap<u64, Image>,
@@ -404,19 +482,22 @@ impl Dx12Native {
         let frames = Frames::new(&ctx, LISTS)?;
         // SAFETY: valid device.
         let ext_fence: ID3D12Fence = unsafe { ctx.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|e| rhi_dx12::Error::Dx("CreateFence", e.to_string()))?;
-        Ok(Dx12Native {
+        let mut me = Dx12Native {
             ctx,
-            shaders,
-            material_fs,
-            stage_material_fs,
-            mv_fs: None,
-            mat_set,
             materials: HashMap::new(),
             pack: Default::default(),
-            model_set,
-            stage_set,
-            tex_set,
+            parts: Arc::new(Parts {
+                shaders,
+                material_fs,
+                stage_material_fs,
+                mv_fs: Default::default(),
+                mat_set,
+                model_set,
+                stage_set,
+                tex_set,
+            }),
             pipes: HashMap::new(),
+            ahead: [None, None],
             meshes: HashMap::new(),
             stage_meshes: HashMap::new(),
             textures: HashMap::new(),
@@ -438,7 +519,10 @@ impl Dx12Native {
             fs: None,
             persist: persist.then(Persist::default),
             _device: device,
-        })
+        };
+        // With motion vectors: the usual setting (TAA, the upscalers).
+        me.make_ahead(true);
+        Ok(me)
     }
 
     fn device_buffer(&mut self, data: &[u8], name: &str) -> Buffer {
@@ -781,10 +865,10 @@ impl Dx12Native {
     fn keep_set(&mut self, which: u8) -> DescriptorSet {
         let ctx = self.ctx.clone();
         let layout = match which {
-            0 => &self.model_set,
-            1 => &self.stage_set,
-            8 => &self.mat_set,
-            _ => &self.tex_set,
+            0 => &self.parts.model_set,
+            1 => &self.parts.stage_set,
+            8 => &self.parts.mat_set,
+            _ => &self.parts.tex_set,
         };
         let p = self.persist.as_mut().expect("persistent path");
         if let Some(s) = p.pools.last().and_then(|pool| pool.alloc(layout).ok()) {
@@ -839,16 +923,16 @@ impl Dx12Native {
     fn alloc_set(&mut self, which: u8) -> DescriptorSet {
         let ctx = self.ctx.clone();
         let layout = match which {
-            0 => &self.model_set,
-            1 => &self.stage_set,
+            0 => &self.parts.model_set,
+            1 => &self.parts.stage_set,
             3 => &self.fx.as_ref().expect("fx made before its sets").set,
             4 => self.shadow.as_ref().expect("shadows made before their sets").set(),
             5 => self.shadow.as_ref().expect("shadows made before their sets").set_multiply(),
             6 => &self.gs.as_ref().expect("gs made before its sets").uset,
             7 => &self.gs.as_ref().expect("gs made before its sets").tset,
-            8 => &self.mat_set,
+            8 => &self.parts.mat_set,
             9 => &self.fx.as_ref().expect("fx made before its sets").decal_set,
-            _ => &self.tex_set,
+            _ => &self.parts.tex_set,
         };
         alloc_in(&ctx, &mut self.slots[self.cur], layout)
     }
@@ -857,74 +941,26 @@ impl Dx12Native {
         if self.pipes.contains_key(&key) {
             return Ok(());
         }
-        if key.motion && self.mv_fs.is_none() {
-            let ctx = &self.ctx;
-            self.mv_fs = Some([
-                Shader::from_wgsl(ctx, &model_src(crate::vk::persist_on()), Stage::Fragment, "fs_mv")?,
-                Shader::from_wgsl(ctx, crate::STAGE_WGSL, Stage::Fragment, "fs_mv")?,
-                Shader::from_wgsl(ctx, &model_src_material(crate::vk::persist_on()), Stage::Fragment, "fs_material_mv")?,
-                Shader::from_wgsl(ctx, &crate::stage_material_wgsl(), Stage::Fragment, "fs_material_mv")?,
-            ]);
-        }
-        let mv = self.mv_fs.as_ref().filter(|_| key.motion);
-        let (vs, fs, set) = match (key.kind, mv) {
-            (Kind::Model, Some(m)) => (&self.shaders[0], if key.material { &m[2] } else { &m[0] }, &self.model_set),
-            (Kind::Stage, Some(m)) => (&self.shaders[2], if key.material { &m[3] } else { &m[1] }, &self.stage_set),
-            (Kind::Model, None) if key.material => (&self.shaders[0], &self.material_fs, &self.model_set),
-            (Kind::Model, None) => (&self.shaders[0], &self.shaders[1], &self.model_set),
-            (Kind::Stage, None) if key.material => (&self.shaders[2], &self.stage_material_fs, &self.stage_set),
-            (Kind::Stage, None) => (&self.shaders[2], &self.shaders[3], &self.stage_set),
+        self.make_ahead(key.motion);
+        let made = self.ahead[usize::from(key.motion)].as_ref().and_then(|a| a.take(&key));
+        let pipe = match made {
+            Some(p) => p,
+            None => {
+                crate::pipe_ahead::note_late(&key);
+                self.parts.make(&self.ctx, key)?
+            }
         };
-        let sets3 = [set, &self.tex_set, &self.mat_set];
-        let sets: &[&SetLayout] = if key.material { &sets3 } else { &sets3[..2] };
-        use rhi_dx12::pipeline as p;
-        let blend = |src, dst, op| {
-            Some(p::Blend { src, dst, op, src_alpha: D3D12_BLEND_ONE, dst_alpha: D3D12_BLEND_ZERO, op_alpha: D3D12_BLEND_OP_ADD })
-        };
-        let blend = match key.blend {
-            Blend::Opaque => None,
-            Blend::Alpha => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD),
-            Blend::Add => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
-            Blend::Subtract => blend(D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_REV_SUBTRACT),
-            // FIX is applied in the shader (misc.w).
-            Blend::AddFix(_) => blend(D3D12_BLEND_ONE, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
-            Blend::AddDst => blend(D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD),
-            // Cs * FIX in the shader, Cd * (1 - FIX) by the blend factor.
-            Blend::AlphaFix(_) => blend(D3D12_BLEND_ONE, D3D12_BLEND_INV_BLEND_FACTOR, D3D12_BLEND_OP_ADD),
-        };
-        let color = [
-            p::ColorTarget { format: COLOR_FORMAT, blend, write: if key.rgb_only { p::WRITE_ALL & 7 } else { p::WRITE_ALL } },
-            p::ColorTarget { format: MOTION_FORMAT, blend: None, write: p::WRITE_ALL },
-        ];
-        let color = &color[..1 + key.motion as usize];
-        let depth = key.depth.map(|(test, write)| p::Depth {
-            format: DEPTH_FORMAT,
-            test: true,
-            write,
-            compare: match test {
-                DepthTest::Always => D3D12_COMPARISON_FUNC_ALWAYS,
-                DepthTest::GreaterEqual => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
-                DepthTest::Greater => D3D12_COMPARISON_FUNC_GREATER,
-                DepthTest::Never => D3D12_COMPARISON_FUNC_NEVER,
-            },
-        });
-        let pipe = Pipeline::graphics(
-            &self.ctx,
-            &p::GraphicsDesc {
-                vertex: vs,
-                fragment: Some(fs),
-                buffers: &[],
-                topology: p::Topology::TriangleList,
-                cull: p::Cull::None,
-                front_ccw: true,
-                color,
-                depth,
-                sets,
-                push: 0,
-            },
-        )?;
         self.pipes.insert(key, pipe);
         Ok(())
+    }
+
+    /// Starts making the pipelines on a thread (once; `crate::pipe_ahead`).
+    fn make_ahead(&mut self, motion: bool) {
+        let a = &mut self.ahead[usize::from(motion)];
+        if a.is_none() && crate::pipe_ahead::on() {
+            let (parts, ctx) = (Arc::clone(&self.parts), Arc::clone(&self.ctx));
+            *a = Some(crate::pipe_ahead::Ahead::start(crate::pipe_ahead::keys(motion), move |k| parts.make(&ctx, k).ok()));
+        }
     }
 
     /// Wraps (once) a wgpu colour texture of `format` for a render target

@@ -540,6 +540,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     sor_machine::native::cloth::set_enabled(display.cloth);
     sor_machine::native::lights::set_enabled(display.fire_lights_read());
     sor_machine::native::crowd::set_enabled(display.crowd);
+    sor_machine::native::street::set_enabled(display.street_crowd);
     sor_render::set_foliage(display.foliage);
     sor_render::set_relief(display.relief);
     sor_machine::pctext::set_full_font(display.full_font);
@@ -547,7 +548,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         // The detailed crowd's spectators come from the installed game's
         // IMAGE0 (read once, on a thread, the first time a crowd shows).
         let game = crate::launcher::data_dir();
-        sor_machine::native::crowd::set_loader(move || sor_extract::crowd::load(&game));
+        let same = game.clone();
+        sor_machine::native::crowd::set_loader(move || sor_extract::crowd::load(&same));
+        sor_machine::native::street::set_loader(move || sor_extract::street::load(&game));
     }
     display.apply_world();
     // Language and refresh mode come from display.ini unless given on the
@@ -645,6 +648,8 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // Parrying (F1 > Extras > Combat): does nothing while Off.
     if let Some(m) = boot.machine() {
         sor_machine::parry::install(m, sor_machine::parry::global().clone());
+        // Guard sight (F1 > Game > Story): does nothing while Original.
+        sor_machine::guard_sight::install(m, sor_machine::guard_sight::global().clone());
         // VR physical sword and grab-and-throw: idle unless the VR thread
         // feeds hands with the F1 options on.
         sor_machine::vr_physical::install(m, sor_machine::vr_physical::global().clone());
@@ -1280,6 +1285,7 @@ impl Game {
             sub_back: d.modern.sub_back,
             cull: self.cull_now,
             card_messages: d.saves.card_messages,
+            guard_sight: d.guard_sight as u8,
         }
     }
 
@@ -1306,6 +1312,7 @@ impl Game {
         d.modern.sub_size = s.sub_size;
         d.modern.sub_back = s.sub_back;
         d.saves.card_messages = s.card_messages;
+        d.guard_sight = sor_machine::guard_sight::Level::ALL[(s.guard_sight as usize).min(2)];
         self.controls.circle_back = s.circle_back;
         self.display.apply_octavian();
         self.display.modern.apply(&self.modern.shake);
@@ -1581,7 +1588,15 @@ impl Game {
         }
         self.online_title();
         if starting {
-            self.online_starting();
+            // Handing a running game over again: it waits with everyone
+            // else until it is known who is there and who reaches whom.
+            let settled = self.online.as_mut().is_none_or(|o| o.settled());
+            if !settled && self.online.as_ref().is_some_and(|o| o.regroup) {
+                return true;
+            }
+            if settled {
+                self.online_starting();
+            }
         }
         if arrived {
             self.online_load();
@@ -1624,7 +1639,7 @@ impl Game {
         if o.host && o.playing() {
             // Nothing kept to go back to (hosted from a running game):
             // this game's own title, once its menu is up.
-            let there = title && (self.online_home.is_ok() || self.coop_menu.as_ref().is_some_and(|c| c.at_title));
+            let there = title && (self.online_home.is_ok() || self.online_back.is_some() || self.coop_menu.as_ref().is_some_and(|c| c.at_title));
             if !title {
                 self.online_past_title = true;
             } else if there && self.online_past_title {
@@ -1640,7 +1655,8 @@ impl Game {
         self.online_tries = 0;
         sor_machine::parry::global().set_session(None);
         self.sound_out.set_discard(false);
-        let kept = if host { self.online_home.as_ref().ok() } else { self.online_back.as_ref() }.cloned();
+        // (A friend who took the game over goes back to their own.)
+        let kept = if host { self.online_home.as_ref().ok().or(self.online_back.as_ref()) } else { self.online_back.as_ref() }.cloned();
         if let Some((title, own)) = kept {
             match crate::snapshots::decode(&title) {
                 Ok((game, fe)) => {
@@ -2021,6 +2037,11 @@ impl Game {
                 // A perf test's play figures (from the snapshot load).
                 if let Some(r) = self.timing.record.as_ref() {
                     l.extend(r.summary());
+                }
+                let slow = self.timing.slow.lines(std::time::Instant::now());
+                if !slow.is_empty() {
+                    l.push(format!("game frames that took long, newest last ({}):", slow.len()));
+                    l.extend(slow);
                 }
                 l
             },
@@ -2666,6 +2687,12 @@ impl Game {
                 let ask = self.coop_menu.as_ref().map_or(0, |c| c.trial_ask);
                 if let Some(t) = self.online_test.as_mut().filter(|_| ask == 0) {
                     pad = t.pad(pad);
+                    if let Some(b) = t.quit_pad().filter(|_| self.online.as_ref().is_some_and(|o| o.host)) {
+                        pad.buttons = b;
+                        pad.sticks = [0x80; 4];
+                        // (Held Start also skips a movie, as offline.)
+                        m.skip_event = b & btn::START != 0;
+                    }
                 }
                 net_input = Some(sor_net::NetInput { ask, ..sor_net::NetInput::pad(&pad).with_host(m) });
             } else {
@@ -2930,8 +2957,9 @@ impl Game {
             // down when they fall).
             let revives = self.coop_menu.as_ref().map_or(true, |c| !matches!(c.mode(), sor_machine::coop_modes::Mode::Versus | sor_machine::coop_modes::Mode::Teams));
             // The game over screens keep the area's last state in memory:
-            // nothing of the play HUD belongs over them.
-            let in_play = sor_machine::transition::travel(m).in_area;
+            // nothing of the play HUD belongs over them, nor over the last
+            // picture while it is held through an area change or restart.
+            let in_play = sor_machine::transition::travel(m).in_area && !self.travel.hiding();
             self.p2_bar = if in_play && self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m, revives) } else { None };
             // Co-op name tags over the players.
             let want = self.coop_menu.as_ref().map(|c| c.tags()).unwrap_or_default();
@@ -2968,7 +2996,7 @@ impl Game {
             if self.minimap.is_some() {
                 let key = sor_machine::minimap::level_key(&m.ram.main);
                 if self.minimap_level.as_ref().map(|l| l.0) != Some(key) {
-                    self.minimap_level = Some(std::sync::Arc::new((key, sor_machine::minimap::level(&m.ram.main))));
+                    self.minimap_level = Some(std::sync::Arc::new((key, sor_machine::minimap::level(&m.ram.main), sor_machine::minimap::sight_walls(&m.ram.main))));
                 }
             }
             self.marker = if in_play && self.controls.lockon_marker && !self.menus.active(tick) {
@@ -2985,6 +3013,12 @@ impl Game {
         // A menu (pause, options, title) gives the pointer back.
         if self.controls.captured && self.menus.active(tick) {
             self.set_capture(false);
+        }
+        // Online test (SOR_ONLINE_TEST_BLIND=1): several copies on one PC
+        // without a graphics card play at full speed, drawing nothing.
+        if online && crate::online_test::blind() {
+            self.drop_frame(out, false);
+            return;
         }
         for l in &out.log {
             print!("[game] {l}");
@@ -3048,7 +3082,13 @@ impl Game {
         // The front end hands frames back `keep` ticks later: whether each
         // is shown goes with it (deciding it when it came out showed the
         // last black frames of an area change).
-        self.hide_fifo.push_back(self.travel.hiding() || cover_hold);
+        // A restart after a lose screen is hidden from its very first tick
+        // (black, and it would be the picture held).
+        let restart = self.display.seamless_travel && self.online.is_none() && self.travel.restart && self.boot.machine().is_some_and(|m| {
+            let t = sor_machine::transition::travel(m);
+            t.game && !t.movie
+        });
+        self.hide_fifo.push_back(self.travel.hiding() || cover_hold || restart);
         self.travel.ticked();
         // Local co-op split screen: a view per player (empty = one shared
         // picture). Never online: each PC shows its own picture there.
@@ -5930,6 +5970,9 @@ impl Game {
         let Some(t) = self.online_test.as_ref() else { return };
         let waited = t.since.elapsed().as_secs_f64();
         let ready = self.gpu.is_some() && self.boot.state == RunState::Running;
+        if let (0, Ok(n)) = (t.phase, std::env::var("SOR_ONLINE_TEST_NAME")) {
+            self.controls.online_name = n;
+        }
         match t.phase {
             0 if t.host && waited >= 10.0 && ready => {
                 let path = std::path::PathBuf::from(&t.target);
@@ -5977,9 +6020,9 @@ impl Game {
                 t.since = std::time::Instant::now();
             }
             1 => {
-                let full = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= 2);
+                let full = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= crate::online_test::players_wanted());
                 if full {
-                    println!("online test: a friend is in the lobby: begin");
+                    println!("online test: everyone is in the lobby: begin");
                     self.lobby_act(crate::online_lobby::Act::Begin);
                 }
                 if self.online.as_ref().is_some_and(|o| o.playing()) {
@@ -5994,6 +6037,12 @@ impl Game {
             }
             2 => {
                 let print = t.last_print.elapsed().as_secs_f64() >= 5.0;
+                // Back in the lobby after `SOR_ONLINE_TEST_QUIT`: again.
+                if t.since.elapsed().as_secs_f64() > 1.0 && self.online.as_ref().is_some_and(|o| o.host && !o.lobby.starting && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= crate::online_test::players_wanted()) {
+                    println!("online test: {waited:.0} s: back in the lobby: begin again");
+                    self.lobby_act(crate::online_lobby::Act::Begin);
+                    return;
+                }
                 // SOR_ONLINE_TEST_LEAVE=S: this side leaves after S seconds
                 // (host migration check).
                 let leave = std::env::var("SOR_ONLINE_TEST_LEAVE").ok().and_then(|v| v.parse::<f64>().ok());
@@ -6082,6 +6131,11 @@ struct Travel {
     active: bool,
     /// The fade has fully covered the screen since it began.
     seen_cover: bool,
+    /// A lose screen was up and the restart has not played yet: the load
+    /// after it is hidden like an area change.
+    restart: bool,
+    /// What is hidden now is such a restart.
+    restarting: bool,
     /// Ticks run since it began.
     ticks: u32,
     /// The new area plays: ticks still to run hidden.
@@ -6181,23 +6235,29 @@ impl Travel {
     /// Whether to run the next tick hidden, given the game's area-change
     /// state now; starts and ends `active`.
     fn step(&mut self, on: bool, t: sor_machine::transition::Travel) -> bool {
+        self.restart = t.lose_screen || (self.restart && t.game && !t.in_area);
         if !self.active {
-            if !(on && t.leaving && !t.movie) {
+            // The lose screen itself is always seen; the restart after it
+            // begins once the game's own task is back.
+            let begins = t.leaving || (self.restart && t.game);
+            if !(on && begins && !t.movie) {
                 if t.movie {
                     self.drop_tail();
                 }
                 return false;
             }
-            *self = Travel { active: true, ..Default::default() };
+            *self = Travel { active: true, restart: self.restart, restarting: self.restart, ..Default::default() };
         }
         self.seen_cover |= t.covered;
         // Revealing again: the next area's own fade in runs on (hidden),
         // anything else is shown (or back in an area with no fade at all:
         // a snapshot was loaded).
         let revealed = (self.seen_cover || t.in_area) && !t.darkening && !(t.in_area && t.fading);
-        if t.movie || revealed || self.ticks >= TRAVEL_MAX {
+        // A restart that goes elsewhere (the title) is not hidden.
+        let elsewhere = self.restarting && !t.game;
+        if t.movie || revealed || elsewhere || self.ticks >= TRAVEL_MAX {
             self.active = false;
-            if t.in_area && self.seen_cover && !t.movie && self.ticks < TRAVEL_MAX && crate::area_ahead::new_changes() {
+            if t.in_area && (self.seen_cover || self.restarting) && !t.movie && self.ticks < TRAVEL_MAX && crate::area_ahead::new_changes() {
                 self.tail = TRAVEL_TAIL;
                 self.settling = Some((Instant::now(), false));
             }
@@ -6238,8 +6298,45 @@ mod travel_tests {
             covered: attr & 7 == 7,
             darkening: attr & 4 != 0,
             fading: attr & 1 != 0,
-            movie: false,
+            game: r0 == 1,
+            ..T::default()
         }
+    }
+
+    /// Octavianus fails: "You Failed!" stays in view, then his restart is
+    /// hidden until it plays. (Before, `leaving` was said of a loss too:
+    /// nothing covers that screen, so all of it ran hidden.)
+    #[test]
+    fn the_lose_screen_is_seen_and_the_restart_is_not() {
+        let up = |attr| T { lose_screen: true, ..t(0, 0, attr) };
+        let lost = T { leaving: false, ..t(1, 2, 0) };
+        let mut tr = Travel::default();
+        let mut run = |x: T, n: usize| (0..n).map(|_| tr.step(true, x)).collect::<Vec<_>>();
+        assert!(run(t(1, 1, 0), 3).iter().all(|h| !h));
+        assert!(run(lost, 40).iter().all(|h| !h));
+        assert!(run(up(0), 180).iter().all(|h| !h));
+        assert!(run(up(13), 4).iter().all(|h| !h));
+        assert!(run(t(1, 0, 15), 5).iter().all(|&h| h));
+        assert!(run(t(1, 1, 9), 4).iter().all(|&h| h));
+        assert!(run(t(1, 1, 0), 3).iter().all(|h| !h));
+        assert!(!tr.restart);
+        // Agrippa's Continue: no fade over the load.
+        let mut tr = Travel::default();
+        assert!(!tr.step(true, up(0)));
+        assert!(tr.step(true, t(1, 0, 0)));
+        assert!(tr.step(true, t(1, 1, 9)));
+        assert!(!tr.step(true, t(1, 1, 0)));
+        assert_eq!(tr.tail, TRAVEL_TAIL);
+        // A restart with nothing to go back to ends at the title: shown.
+        let mut tr = Travel::default();
+        tr.step(true, up(0));
+        assert!(tr.step(true, t(1, 0, 0)));
+        assert!(!tr.step(true, t(0, 0, 0)));
+        // Quit to the title instead: nothing left over for a new game.
+        let mut tr = Travel::default();
+        tr.step(true, up(0));
+        assert!(!tr.step(true, t(0, 0, 15)));
+        assert!(!tr.step(true, t(1, 0, 15)));
     }
 
     /// The tutorial cell's warp to the arena, tick by tick (game step,

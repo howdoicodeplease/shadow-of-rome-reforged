@@ -331,6 +331,8 @@ pub(crate) enum Item {
     Cloth,
     /// Detailed crowd on/off (`Display::crowd`).
     DetailedCrowd,
+    /// 3D people in street and square crowds on/off (`Display::street_crowd`).
+    StreetCrowd,
     /// Crowd in ray tracing: full / instanced / off (`Display::crowd_rt`).
     CrowdRt,
     /// Foliage wind and grass on/off (`Display::foliage`).
@@ -418,6 +420,8 @@ pub(crate) enum Item {
     OctCutscenes,
     OctRecap,
     OctCoins,
+    /// How far and wide the stealth guards see (`Display::guard_sight`).
+    GuardSight,
     /// The area travel map: pop-up menu or original (`Display::travel_map`).
     TravelMap,
     /// The travel map anywhere outdoors in the hub (`Display::travel_anywhere`).
@@ -652,7 +656,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
             DynamicLights | DynShadows | FireFlicker | FireEmbers | FireArea | LampBrightness => "Fire and lights",
             PathTracing | RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | BounceRays | SkinScattering => "Path tracing",
             Parallax | Relief | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
-            HdModels | AgrippaLook | OctavianusLook | CharacterLook(_) | Cloth | DetailedCrowd | CrowdRt | Bodies => "Characters",
+            HdModels | AgrippaLook | OctavianusLook | CharacterLook(_) | Cloth | DetailedCrowd | StreetCrowd | CrowdRt | Bodies => "Characters",
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
             Fog | Sky | VolumetricLight | CloudShadows | DriftingMist => "Atmosphere",
             MotionBlur3d | LensDof | LensFocus | LensGlare | Chromatic | Vignette => "Camera",
@@ -663,7 +667,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
         }),
         3 => Some(match item {
             SetupPreset => "Quick setup",
-            Skip | Octavianus | OctCutscenes | OctRecap | OctCoins => "Story",
+            Skip | Octavianus | OctCutscenes | OctRecap | OctCoins | GuardSight => "Story",
             TravelMap | TravelHub | MiniMap | MiniMapSize | MiniMapRange => "Maps",
             SeamlessTravel | InstantFades | FastTransitions | FastDecompress | PackLoading | SkipLogos | SkipIntro | LoadingFacts => "Loading",
             Language | Hz | Delta => "Region and speed",
@@ -949,6 +953,7 @@ fn setup_keeps(item: Item) -> bool {
             | OctCutscenes
             | OctRecap
             | OctCoins
+            | GuardSight
             | MiniMapSize
             | MiniMapRange
             | SkipIntro
@@ -1049,6 +1054,7 @@ fn gfx_preset_sets(item: Item) -> bool {
             | HdModels
             | Cloth
             | DetailedCrowd
+            | StreetCrowd
             | Bodies
             | ToneMapping
             | AutoExposure
@@ -1185,6 +1191,10 @@ fn base_items_all(tab: usize) -> Vec<Item> {
             if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
                 v.insert(i + 1, CrowdRt);
             }
+            // 3D street crowds, after Detailed crowd (own lines).
+            if let Some(i) = v.iter().position(|x| matches!(x, DetailedCrowd)) {
+                v.insert(i + 1, StreetCrowd);
+            }
             // Real 3D walls and ground, after Parallax (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, Parallax)) {
                 v.insert(i + 1, Relief);
@@ -1271,6 +1281,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
             OctCutscenes,
             OctRecap,
             OctCoins,
+            GuardSight,
             TravelMap,
             TravelHub,
             MiniMap,
@@ -2280,6 +2291,12 @@ impl SettingsMenu {
                 d.octavian_coins = !d.octavian_coins;
                 d.apply_octavian();
             }
+            Item::GuardSight => {
+                use sor_machine::guard_sight::Level;
+                let i = Level::ALL.iter().position(|l| *l == d.guard_sight).unwrap_or(0);
+                d.guard_sight = Level::ALL[cycle(i, Level::ALL.len())];
+                d.apply_octavian();
+            }
             Item::TravelMap => {
                 use sor_machine::travel::Mode;
                 d.travel_map = if d.travel_map == Mode::Menu { Mode::Original } else { Mode::Menu };
@@ -2318,6 +2335,10 @@ impl SettingsMenu {
             Item::DetailedCrowd => {
                 d.crowd = !d.crowd;
                 sor_machine::native::crowd::set_enabled(d.crowd);
+            }
+            Item::StreetCrowd => {
+                d.street_crowd = !d.street_crowd;
+                sor_machine::native::street::set_enabled(d.street_crowd);
             }
             Item::CrowdRt => {
                 d.crowd_rt = cycle(d.crowd_rt.min(2) as usize, crate::display::CROWD_RT_NAMES.len()) as u8;
@@ -2736,6 +2757,7 @@ impl SettingsMenu {
                 d.apply_preset(P::CHOICES[j]);
                 sor_machine::native::cloth::set_enabled(d.cloth);
                 sor_machine::native::crowd::set_enabled(d.crowd);
+                sor_machine::native::street::set_enabled(d.street_crowd);
                 sor_machine::native::lights::set_enabled(d.fire_lights_read());
                 sor_render::set_foliage(d.foliage);
                 sor_render::set_relief(d.relief);
@@ -4500,6 +4522,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Bodies
         | Item::Cloth
         | Item::DetailedCrowd
+        | Item::StreetCrowd
         | Item::CrowdRt
         | Item::Foliage
         | Item::Relief
@@ -4508,6 +4531,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::OctCutscenes
         | Item::OctRecap
         | Item::OctCoins
+        | Item::GuardSight
         | Item::TravelMap
         | Item::TravelHub
         | Item::MiniMap
@@ -4660,6 +4684,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Bodies => "Persistent bodies".into(),
         Item::Cloth => "Cloth physics".into(),
         Item::DetailedCrowd => "Detailed crowd".into(),
+        Item::StreetCrowd => "Street crowds".into(),
         Item::CrowdRt => "Crowd in ray tracing".into(),
         Item::Foliage => "Foliage wind and grass".into(),
         Item::Relief => "3D walls and ground".into(),
@@ -4727,6 +4752,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::OctCutscenes => "  Skipped: cutscenes".into(),
         Item::OctRecap => "  Skipped: recap card".into(),
         Item::OctCoins => "  Skipped: Fortune Coins".into(),
+        Item::GuardSight => "Guard sight".into(),
         Item::Language => "Language".into(),
         Item::Hz => "Game speed (PAL/NTSC)".into(),
         Item::Delta => "Delta time".into(),
@@ -4962,6 +4988,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::MusicTiming => if crate::audio::options().rt_music { "Real time" } else { "Game frames" }.into(),
         Item::BloodPools => if d.blood_pools <= 64 { "Original (64)".into() } else { format!("Keep {}", d.blood_pools) },
         Item::Cloth => if d.cloth { "On" } else { "Off" }.into(),
+        Item::StreetCrowd => if d.street_crowd { "3D" } else { "Flat" }.into(),
         Item::DetailedCrowd => if d.crowd { "On" } else { "Off" }.into(),
         Item::CrowdRt => ["Full", "Instanced", "Off"][d.crowd_rt.min(2) as usize].into(),
         Item::Foliage => if d.foliage { "On" } else { "Off" }.into(),
@@ -5039,6 +5066,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::OctCutscenes => if d.octavian_cutscenes { "Watch" } else { "Skip" }.into(),
         Item::OctRecap => on_off(d.octavian_recap),
         Item::OctCoins => if d.octavian_coins { "Add" } else { "Lose" }.into(),
+        Item::GuardSight => d.guard_sight.label().into(),
         Item::TravelMap => if d.travel_map == sor_machine::travel::Mode::Menu { "In game" } else { "Original" }.into(),
         Item::TravelHub => if d.travel_anywhere { "On" } else { "Off" }.into(),
         Item::MiniMap => d.minimap.label().into(),
@@ -5135,12 +5163,13 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::DrawDistance => "Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.".into(),
         Item::Sky => "Physical redraws the sky as real air would light it: blue overhead, pale at the horizon, warm near a low sun, with a sun disk and slowly drifting clouds. Blend keeps the game's painted clouds over the new sky. Both are matched to each stage's own sky brightness, so dusk and night stay dark. Original is the game's sky; the Original effects preset sets it back. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (for now made with the developer tool Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN), made by the launcher's Generate enhanced textures extra. Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
-        Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, Enhanced/Remastered textures that repeat (sand floors, walls) are joined back up where each copy meets the next, and the rest blend their outermost texels back to the game's own colour so neighbouring textures line up again. Only a texture's border changes. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs exactly as they are; the Original effects preset sets it back.".into(),
+        Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, Enhanced/Remastered textures that repeat (sand floors, walls) are joined back up where each copy meets the next, and the rest blend their outermost texels back to the game's own colour so neighbouring textures line up again. In the forest, pieces of ground that met in a straight cut line (pebbles, soil, leaves, moss) grow into each other stone by stone. Only borders change. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs and the forest ground exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
         Item::FullFont => "Where the game's messages are reworded for the PC (save folder instead of memory card, keyboard keys instead of PS2 buttons), the new words may use every letter of the game's font. List only uses just the letters that message list already contains, so some messages keep their PS2 wording (how the port worked before). Applies to messages loaded after the change.".into(),
         Item::Relief => "Joints between stones, planks and cobbles become real shapes instead of a trick of the texture: they stand out at edges and corners and catch light and shadow, with ray tracing too. Replaces Parallax surfaces where it draws. Only the picture changes: walking and hits stay the same. A trial: so far only the city arena and the cells under it. Costs memory and some speed.".into(),
         Item::Foliage => "Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.".into(),
         Item::CrowdRt => "How the detailed crowd's spectators take part in ray tracing and path tracing (their shadows, bounce light and reflections). Full traces every spectator in their exact pose, rebuilt every frame: the most exact, and very heavy on the processor with a full arena. Instanced traces each spectator as the nearest of a few shared canned poses, placed like a copy: far faster, and only their shadows can be a beat behind their movement. Off leaves the crowd out of the rays. The crowd you see on screen is the same in all three.".into(),
+        Item::StreetCrowd => "The crowds in streets and squares, such as the Forum at night. 3D: real people stand where the game has flat cut-outs and crude folded figures. They are the game's own townspeople and legionaries, in the same clothes as the people in front of them; they shift their weight and look around, and are lit like everyone else, with ray tracing too. Only the picture changes: the game plays exactly as before. Costs some graphics card time in a full square. Flat: the crowd as the game draws it; the Original effects preset picks this.".into(),
         Item::DetailedCrowd => "The arena stands fill with animated 3D spectators (the game's own townsfolk) in place of the flat crowd pictures on screen: they sway, look around and cheer, pump their fists or clap as the crowd meter fills. Only the picture changes: the game plays exactly as before. Native renderer only; heavier on the graphics card (about a million extra triangles in a full arena). Off draws the crowd exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Cloth => "Kilts, tunic hems, skirts and robes swing and sway with the character's movement and a light breeze instead of moving stiffly with the hips. Only the picture changes: the game's animation, hits and saves are exactly as before. Native renderer only. Off draws them exactly as the game does; the Original effects preset turns it off.".into(),
         Item::Bodies => "Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.".into(),
@@ -5252,6 +5281,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Octavianus => "Play: the original game. Skip: Octavianus's stealth missions are skipped; the three rows below choose whether their cutscenes still play, whether a recap card tells what he learns, and whether the Fortune Coins they hold are added. Progress, saves and chapters stay as if the mission was played.".into(),
         Item::OctCutscenes => "Watch: a skipped mission's opening, middle and closing cutscenes still play, only the sneaking is skipped. Skip: straight to the end of the mission.".into(),
         Item::OctRecap => "After a skipped mission, a 16:9 card sums up what Octavianus saw and learned. Press Enter, Space or Cross to go on.".into(),
+        Item::GuardSight => "How far and how wide the guards in Octavianus's stealth missions see you. Original: as the game has it. Reduced: three quarters as far and a little narrower. Short: half as far and narrower. A guard still notices you right beside it, and walls block its view as before. Takes effect at once; the mini map's cones follow. Other enemies are not changed.".into(),
         Item::OctCoins => "Add: the Fortune Coins a skipped mission holds (on the ground, in breakable objects and on guards) go into Octavianus's purse, as if he had picked them all up. Lose: no coins, like an unplayed mission.".into(),
         Item::TravelMap => "In game: the game's own map of Rome is drawn over the scene, with no map screen or fade; pick a place, or press Back, Start or Esc to stay where you are. Original: the game's own map screen.".into(),
         Item::MiniMap => "A round map in the top right corner with you in the middle, the guards around you and what each guard can see, worked out from the game's own guard AI: its view cone, the half circle right in front of it where it notices you even from the side, and (faint ring) how far it hears. Pale = calm, orange = getting suspicious, red = alert; up is where the camera looks. Walls also block a guard's view, which the map does not show. Stealth missions: only where guards follow the stealth rules (Octavianus's missions). Always: whenever you play. Off: the original game.".into(),
@@ -5282,7 +5312,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         }
         Item::GfxPreset => "Original: the PS2 picture, every enhancement off. Full Remake: every enhancement on: remastered textures, the PC renderer and HUD, ray tracing and fire lights, materials and detailed models, the 3D crowd, cloth, foliage, embers, the PC title screen and HD movies. Changing any row they set makes it Custom.".into(),
         Item::GfxQuality => "How much of the costly work the Full Remake does. Low: no ray tracing. Medium: ray-traced shadows, fog, fire lights. High: full ray tracing, longer draw distance, more bodies and blood. Very High: path tracing and the longest draw distance. Picking one turns the Full Remake on.".into(),
-        Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some. Remake: the Full Remake's look, none of the game's old full-screen filters (the remake's own tone mapping, glare, fog and motion blur replace them), only heat shimmer and water ripples kept.".into(),
+        Item::FxPreset => "Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some. Remake: the Full Remake's look, none of the game's old full-screen filters (the remake's own tone mapping, glare, fog and motion blur replace them), only heat shimmer kept.".into(),
         Item::PadRow(id) => pad::row(id).help.into(),
         Item::ExRow(id) => crate::modern::row(id).help.into(),
         Item::CheatRow(id) => crate::cheats::Cheats::help(id),

@@ -402,10 +402,10 @@ mod win {
         }
         let blob: ID3DBlob = blob.ok_or_else(|| Error::Dx("D3D12SerializeRootSignature", "no blob".into()))?;
         // SAFETY: the blob is a serialized root signature of that size.
-        let root: ID3D12RootSignature = unsafe {
-            ctx.device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()))
-        }
-        .ctx("CreateRootSignature")?;
+        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+        // SAFETY: as above.
+        let root: ID3D12RootSignature = unsafe { ctx.device.CreateRootSignature(0, bytes) }.ctx("CreateRootSignature")?;
+        crate::pso_cache::note_root(&root, bytes);
         Ok(RootLayout { root, sampler_param, group_params })
     }
 
@@ -866,7 +866,7 @@ mod tests {
             ),
             (
                 format!("{PBR}\n{}", b("pt_game.wgsl")),
-                vec![(Stage::Vertex, "vs_pt"), (Stage::Fragment, "fs_pt"), (Stage::Vertex, "vs_pt_full"), (Stage::Fragment, "fs_pt_comp")],
+                vec![(Stage::Vertex, "vs_pt"), (Stage::Fragment, "fs_pt"), (Stage::Fragment, "fs_pt_solid"), (Stage::Fragment, "fs_pt_blend"), (Stage::Vertex, "vs_pt_full"), (Stage::Fragment, "fs_pt_comp")],
                 false,
             ),
         ];

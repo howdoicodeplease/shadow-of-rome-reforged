@@ -62,6 +62,11 @@ pub fn set_foliage(on: bool) {
 pub fn set_relief(on: bool) {
     native_scene::relief::set_enabled(on);
 }
+/// Natural ground without hard joins (part of F1 "Texture edges"; any
+/// thread; env `SOR_SEAMS` wins).
+pub fn set_ground_joins(hidden: bool) {
+    native_scene::seams::set_enabled(hidden);
+}
 mod native_rt;
 pub use native_rt::{RT_LEVELS, RT_STYLES};
 /// `SOR_PERF_SLOW_MS`: the slowest render frame since the last call, with
@@ -2025,13 +2030,22 @@ impl Renderer {
                     if !hud.get(i).copied().unwrap_or(false) {
                         self.fixture_note(d);
                     }
-                    if (self.settings.effects != effects::Effects::ALL_ON
-                        && effects::classify(d).is_some_and(|e| !self.settings.effects.on(e)))
-                        || (!self.settings.effects.on(effects::Effect::Haze) && wide::is_haze(d, self.display.0 as f32))
+                    if self.settings.effects != effects::Effects::ALL_ON
+                        && effects::classify(d).is_some_and(|e| !self.settings.effects.on(e))
                     {
                         self.vertex_shift = None;
                         continue;
                     }
+                    let hazeless;
+                    let d = if self.settings.effects.on(effects::Effect::Haze) {
+                        d
+                    } else if let Some(x) = wide::without_haze(d, self.display.0 as f32, self.efx.idx.contains(&i)) {
+                        hazeless = x;
+                        &*hazeless
+                    } else {
+                        self.vertex_shift = None;
+                        continue;
+                    };
                     self.ui.route = hud.get(i).copied().unwrap_or(false);
                     let strong;
                     let d = match effects::classify(d) {
@@ -2131,6 +2145,7 @@ impl Renderer {
                         self.gmark(&mut enc, "sky");
                         self.world_fx_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "world fx");
+                        self.candles_run(&mut enc, &mut b, ctx, mem);
                         self.embers_run(&mut enc, &mut b, ctx, mem);
                         self.atmos_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "atmosphere");

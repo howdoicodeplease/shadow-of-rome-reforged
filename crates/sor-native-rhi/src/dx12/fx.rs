@@ -293,7 +293,7 @@ impl Dx12Native {
             }
             {
                 let fx = self.fx.as_mut().expect("made above");
-                if fx.pipeline(&ctx, &self.tex_set, r.key).is_none() {
+                if fx.pipeline(&ctx, &self.parts.tex_set, r.key).is_none() {
                     continue;
                 }
             }
@@ -329,7 +329,7 @@ impl Dx12Native {
         // Realistic blood and smoke, after the item's other draws.
         let Some(depth) = depth else { return };
         for r in &prepared.decals {
-            if !self.fx.as_mut().expect("made above").decal_pipeline(&ctx, &self.tex_set, r.kind) {
+            if !self.fx.as_mut().expect("made above").decal_pipeline(&ctx, &self.parts.tex_set, r.kind) {
                 continue;
             }
             if let Tex::Native(k) = r.tex {

@@ -196,6 +196,20 @@ pub struct ColorTarget {
     pub write_alpha: bool,
 }
 
+/// What a raster pipeline does to one target's old value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetWrite {
+    /// Red, green, blue and alpha replaced.
+    All,
+    /// Red, green and blue replaced.
+    Rgb,
+    /// Nothing written.
+    Keep,
+    /// Laid over by the shader's alpha, the target's alpha going to 1 as
+    /// what covers it does.
+    Blend,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthState {
     pub format: Format,
@@ -203,7 +217,8 @@ pub struct DepthState {
     pub write: bool,
 }
 
-/// A raster pipeline: triangle list, no culling, no blending.
+/// A raster pipeline: triangle list, no culling, no blending (but see
+/// [`RtGpu::raster_pipeline_writes`]).
 pub struct RasterDesc<'a> {
     pub label: &'a str,
     pub wgsl: &'a str,
@@ -320,7 +335,13 @@ pub trait RtGpu {
     fn try_compute_pipeline(&mut self, label: &str, wgsl: &str, entry: &str) -> Result<Pipeline, String> {
         Ok(self.compute_pipeline(label, wgsl, entry))
     }
-    fn raster_pipeline(&mut self, desc: &RasterDesc) -> Pipeline;
+    fn raster_pipeline(&mut self, desc: &RasterDesc) -> Pipeline {
+        let writes: Vec<TargetWrite> = desc.targets.iter().map(|t| if t.write_alpha { TargetWrite::All } else { TargetWrite::Rgb }).collect();
+        self.raster_pipeline_writes(desc, &writes)
+    }
+    /// [`Self::raster_pipeline`] with each target's `writes` in place of
+    /// [`ColorTarget::write_alpha`].
+    fn raster_pipeline_writes(&mut self, desc: &RasterDesc, writes: &[TargetWrite]) -> Pipeline;
     /// Starts the CPU side of these pipelines' shaders (parsing, SPIR-V or
     /// DXIL) on a worker thread, so a later [`RtGpu::compute_pipeline`] /
     /// [`RtGpu::raster_pipeline`] with the same source and entry points only
@@ -363,7 +384,13 @@ pub trait RtGpu {
     fn dispatch(&mut self, pipeline: Pipeline, binds: &[Bind], groups: [u32; 3]);
     /// One render pass with one raster pipeline over the whole first
     /// attachment (viewport = its size).
-    fn render(&mut self, pipeline: Pipeline, colors: &[Attachment], depth: Option<DepthAttachment>, draws: &[Draw]);
+    fn render(&mut self, pipeline: Pipeline, colors: &[Attachment], depth: Option<DepthAttachment>, draws: &[Draw]) {
+        self.render_steps(colors, depth, &[(pipeline, draws)]);
+    }
+    /// One render pass whose draws change pipeline: each step's draws with
+    /// its raster pipeline, in order. The pipelines' targets and depth
+    /// format match the attachments, and either all test depth or none.
+    fn render_steps(&mut self, colors: &[Attachment], depth: Option<DepthAttachment>, steps: &[(Pipeline, &[Draw])]);
     /// Copies the whole of `src` to `dst` (same size and format).
     fn copy_image(&mut self, src: Image, dst: Image);
 

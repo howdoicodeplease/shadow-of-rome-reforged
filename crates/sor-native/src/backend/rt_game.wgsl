@@ -32,13 +32,15 @@ struct PreDraw {
     // roughness, metallic, kind (0.5 = character/object, 1 = level), shiny.
     params: vec4<f32>,
     // Texture-pack maps: slot (-1 none), bits (1 normal, 2 roughness,
-    // 4 metal, 8 ao).
+    // 4 metal, 8 ao), 1 when the texture clamps to its edge.
     maps: vec4<f32>,
     // The path tracer's two vectors (`pt_game.wgsl`).
     pt0: vec4<f32>,
     pt1: vec4<f32>,
     // Alpha test: x albedo layer, y cut-off in its alpha (0: none).
     cut: vec4<f32>,
+    // Natural ground (pbr.wgsl `seam_uv`); its height is in layer w.
+    seam: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> pf: PreFrame;
@@ -69,8 +71,17 @@ fn vs_pre_lit(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2)
 }
 
 @vertex
-fn vs_pre(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>) -> PreOut {
-    return pre_vertex(p, n, uv);
+fn vs_pre(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) color: vec4<f32>) -> PreOut {
+    var o = pre_vertex(p, n, uv);
+    o.color = color;
+    return o;
+}
+
+// Where the draw's texture is read: textures that clamp to their edge stay
+// inside (the layers' sampler repeats: hair whose ends run past the edge
+// showed the other end of the texture, dark holes on the crown).
+fn pre_uv(uv: vec2<f32>) -> vec2<f32> {
+    return select(uv, clamp(uv, vec2<f32>(0.5 / 256.0), vec2<f32>(1.0 - 0.5 / 256.0)), pd.maps.z > 0.5);
 }
 
 @fragment
@@ -80,7 +91,7 @@ fn fs_pre(i: PreOut) -> PreTargets {
 
 fn pre_vertex(p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> PreOut {
     let w = (pd.model * vec4<f32>(p, 1.0)).xyz;
-    let h = pf.pixel_from_world * vec4<f32>(w, 1.0);
+    let h = pf.pixel_from_world * vec4<f32>(seam_lift(pd.seam, w, pf.eye.xyz), 1.0);
     var o: PreOut;
     o.pos = vec4<f32>(h.x * 2.0 / pf.size.x - h.w, h.w - h.y * 2.0 / pf.size.y, h.z, h.w);
     o.normal = (pd.model * vec4<f32>(n, 0.0)).xyz;
@@ -144,9 +155,17 @@ fn pre_targets(i: PreOut) -> PreTargets {
     // Texture-pack maps. Derivatives first (uniform control flow).
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
+    var uv = pre_uv(i.uv);
+    if pd.seam.x > 0.0 {
+        let g = seam_uv(albedo_layers, pack_samp, i32(pd.seam.w), pd.seam, uv, du1, du2);
+        if (u32(pd.seam.x) & 4u) != 0u && !seam_covers(i.color.a, g.z) {
+            discard;
+        }
+        uv = g.xy;
+    }
     // See-through texels of alpha-tested draws (foliage, tassels): no
     // surface here, as the game drew none.
-    let cut_a = textureSampleGrad(albedo_layers, pack_samp, i.uv, i32(max(pd.cut.x, 0.0)), du1, du2).a;
+    let cut_a = textureSampleGrad(albedo_layers, pack_samp, uv, i32(max(pd.cut.x, 0.0)), du1, du2).a;
     if pd.cut.y > 0.0 && cut_a < pd.cut.y {
         discard;
     }
@@ -161,7 +180,7 @@ fn pre_targets(i: PreOut) -> PreTargets {
         let layer = i32(pd.maps.x) * 2;
         let bits = u32(pd.maps.y);
         if (bits & 1u) != 0u {
-            let t = textureSampleGrad(pack_maps, pack_samp, i.uv, layer, du1, du2).xyz * 2.0 - 1.0;
+            let t = textureSampleGrad(pack_maps, pack_samp, uv, layer, du1, du2).xyz * 2.0 - 1.0;
             // Tangent frame from screen derivatives (no tangents needed).
             let dp2perp = cross(dp2, n);
             let dp1perp = cross(n, dp1);
@@ -180,7 +199,7 @@ fn pre_targets(i: PreOut) -> PreTargets {
                 n = nm;
             }
         }
-        let orm = textureSampleGrad(pack_maps, pack_samp, i.uv, layer + 1, du1, du2);
+        let orm = textureSampleGrad(pack_maps, pack_samp, uv, layer + 1, du1, du2);
         if (bits & 2u) != 0u {
             rough = orm.r;
         }
@@ -197,7 +216,8 @@ fn pre_targets(i: PreOut) -> PreTargets {
     }
     var o: PreTargets;
     rough = mix(rough, 0.05, wet);
-    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
+    // Metal -1: a painted figure, matte (`PBR_MATTE`).
+    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, select(metal, -1.0, pd.cut.z > 0.0));
     // y: skin amount, z: the pack's ambient occlusion, w: bump shading / 2.
     // A level part that glows by itself (a window pane, 1) and water (0.5)
     // say so in y.
@@ -342,6 +362,12 @@ fn layers_at(p: vec2<i32>, pd: f32) -> Layers {
     return Layers(vis / wsum, irr / wsum);
 }
 
+// The game's surface (depth `gd`) is the prepass's (`traced`, 0: none) or lies
+// behind it, within `k` times the tolerance.
+fn same_surface(gd: f32, traced: f32, k: f32) -> bool {
+    return traced > 0.0 && gd - traced <= max(c.misc.y, traced * c.misc.x) * k;
+}
+
 @fragment
 fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
@@ -352,7 +378,20 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // The game's picture shows the prepass surface, or something drawn on
     // it without writing depth (sand and decal layers, blood, see-through
     // parts): not where the game has a nearer surface the prepass lacks.
-    let matched = pd > 0.0 && gd - pd <= max(c.misc.y, pd * c.misc.x);
+    var matched = same_surface(gd, pd, 1.0);
+    if !matched && same_surface(gd, pd, 8.0) {
+        // A lone texel just in front of what was traced: the edge of a hair
+        // layer or fringe, where the two passes' alpha tests disagree by a
+        // hair's breadth. It is lit like its neighbours, or it stands out as
+        // a bright dot.
+        let last = vec2<i32>(textureDimensions(pre_depth)) - vec2<i32>(1);
+        var n = 0;
+        for (var k = 0; k < 9; k++) {
+            let t = clamp(p + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), last);
+            n += select(0, 1, same_surface(textureLoad(game_depth, t, 0), textureLoad(pre_depth, t, 0), 1.0));
+        }
+        matched = n >= 5;
+    }
     if u32(c.eye.w) == 8u {
         // Debug: where the prepass and the game's depth agree.
         if matched {
@@ -375,7 +414,9 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // even on a part the game gives a shine pass.
     let skin = select(0.0, clamp(info.y, 0.0, 1.0), (u32(c.misc.w) & 16u) != 0u && !level);
     let roughness = mix(nr.z, max(nr.z, 0.6), skin);
-    let metallic = nr.w * (1.0 - skin);
+    // Below 0: a matte figure (`fs_pre`).
+    let matte = nr.w < -0.5;
+    let metallic = max(nr.w, 0.0) * (1.0 - skin);
     let h = c.world_from_pixel * vec4<f32>(vec2<f32>(p) + 0.5, pd, 1.0);
     let world = h.xyz / h.w;
     let v = normalize(c.eye.xyz - world);
@@ -422,7 +463,7 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             light += ROOM_FIGURE_FILL * info.z;
         }
         var shine = vec3<f32>(0.0);
-        let sf0 = mix(pbr_f0(bare, metallic), vec3<f32>(0.028), skin);
+        let sf0 = select(mix(pbr_f0(bare, metallic), vec3<f32>(0.028), skin), PBR_MATTE, matte);
         if lights > 0u {
             let sun = c.light_col[0].rgb * vis_ao.r;
             light = light + sun * max(dot(n, c.light_dir[0].xyz), 0.0);

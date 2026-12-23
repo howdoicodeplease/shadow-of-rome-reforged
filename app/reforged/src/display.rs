@@ -48,7 +48,7 @@ pub enum FxPreset {
     /// made for a blurry 480i TV and smear a sharp picture). The remake's
     /// own replacements do those jobs: TAA, tone mapping and auto
     /// exposure, lens glare, fog and light shafts, motion blur. Only the
-    /// local distortions stay: heat shimmer over fires and water ripples.
+    /// local distortion stays: heat shimmer over fires.
     Remake,
     Custom,
 }
@@ -104,16 +104,17 @@ impl FxPreset {
     }
 }
 
-/// The game's own screen effects the Remake preset keeps: local
-/// distortions with no remake replacement, not whole-picture filters.
-const REMAKE_GAME_FX: [&str; 2] = ["heat_shimmer", "water_ripples"];
+/// The game's own screen effects the Remake preset keeps: a local
+/// distortion with no remake replacement, not a whole-picture filter.
+/// The game's water effect has no row: it is the water itself in some
+/// places (the forest stream), not a filter over it.
+const REMAKE_GAME_FX: [&str; 1] = ["heat_shimmer"];
 
-pub const GAME_FX: [GameFx; 7] = {
+pub const GAME_FX: [GameFx; 6] = {
     use sor_machine::screen_fx::Kind as K;
     [
         GameFx { key: "focus_blur", label: "Focus blur", help: "The blur around the edges that pulls your eye to one spot, in some scenes and places.", kinds: &[K::Focus] },
         GameFx { key: "heat_shimmer", label: "Heat shimmer", help: "The wavy shimmer over fires and hot air.", kinds: &[K::HeatHaze] },
-        GameFx { key: "water_ripples", label: "Water ripples", help: "The ripples drawn over the picture by water.", kinds: &[K::Water] },
         GameFx { key: "glare", label: "Glare", help: "The bright streaks and star points around lights and shiny surfaces.", kinds: &[K::StarGlare, K::BloomGlare, K::LightGlare] },
         GameFx { key: "bright_glow", label: "Bright glow", help: "The strong glow some places put around their brightest parts.", kinds: &[K::BloomGlow] },
         GameFx { key: "mist", label: "Mist", help: "The drifting mist laid over the picture in some places.", kinds: &[K::ProceduralMist] },
@@ -538,6 +539,10 @@ pub struct Display {
     /// with the crowd meter on the arena stands' near cards
     /// (`sor_machine::native::crowd`). Render side only.
     pub crowd: bool,
+    /// Street crowds (`street_crowds = 3d|flat`): 3D people in place of the
+    /// flat ones in streets and squares (`sor_machine::native::street`).
+    /// Render side only.
+    pub street_crowd: bool,
     /// Foliage wind and grass (`foliage = on|off`): trees and bushes sway,
     /// grass tufts grow on grass patches (`sor_render::set_foliage`).
     pub foliage: bool,
@@ -576,7 +581,8 @@ pub struct Display {
     /// Texture edge repair (`texture_edges = smooth|original`): pack
     /// material maps lose the ridge along their borders and upscaled
     /// colours meet their neighbours like the game's own
-    /// (`sor_mod::texpack::EDGE_FIX`, `sor_mod::edges`).
+    /// (`sor_mod::texpack::EDGE_FIX`, `sor_mod::edges`), and forest ground
+    /// has no hard joins (`sor_render::set_ground_joins`).
     pub texture_edges: bool,
     /// Physical sky (`sky`): 0 off (the game's), 1 physical with clouds,
     /// 2 physical keeping the game's clouds (`sor_render::SKY_MODES`).
@@ -653,6 +659,9 @@ pub struct Display {
     pub minimap: crate::minimap::Mode,
     pub minimap_size: u8,
     pub minimap_range: u8,
+    /// How far and wide the stealth guards see (`guard_sight`): original,
+    /// reduced or short (`sor_machine::guard_sight`).
+    pub guard_sight: sor_machine::guard_sight::Level,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -960,6 +969,7 @@ impl Display {
             bodies: 0,
             cloth: true,
             crowd: true,
+            street_crowd: true,
             foliage: true,
             relief: false,
             full_font: true,
@@ -972,6 +982,7 @@ impl Display {
             minimap: crate::minimap::Mode::Off,
             minimap_size: 1,
             minimap_range: 1,
+            guard_sight: sor_machine::guard_sight::Level::Original,
             draw_distance: 200,
             shadow_merge: true,
             meshlets: true,
@@ -1171,6 +1182,10 @@ impl Display {
                     Some(i) => self.minimap_size = i as u8,
                     None => eprintln!("display.ini: minimap_size {v} is not small, medium or large"),
                 },
+                "guard_sight" => match sor_machine::guard_sight::Level::parse(v) {
+                    Some(l) => self.guard_sight = l,
+                    None => eprintln!("display.ini: guard_sight {v} is not original, reduced or short"),
+                },
                 "minimap_range" => match crate::minimap::RANGES.iter().position(|s| s.0.eq_ignore_ascii_case(v.trim())) {
                     Some(i) => self.minimap_range = i as u8,
                     None => eprintln!("display.ini: minimap_range {v} is not near, normal or far"),
@@ -1198,6 +1213,11 @@ impl Display {
                     "on" | "yes" | "true" | "1" => self.relief = true,
                     "off" | "no" | "false" | "0" => self.relief = false,
                     v => eprintln!("display.ini: relief {v} is not on or off"),
+                },
+                "street_crowds" => match v.trim().to_ascii_lowercase().as_str() {
+                    "3d" | "on" => self.street_crowd = true,
+                    "flat" | "off" => self.street_crowd = false,
+                    v => eprintln!("display.ini: street_crowds {v} is not 3d or flat"),
                 },
                 "detailed_crowd" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.crowd = true,
@@ -1649,6 +1669,7 @@ impl Display {
         // Detailed crowd (its own lines, so other rows' edits merge).
         if p == FxPreset::Original {
             self.crowd = false;
+            self.street_crowd = false;
         }
         // Foliage wind and grass (its own lines).
         if p == FxPreset::Original {
@@ -1860,6 +1881,8 @@ impl Display {
              cloth_physics = {}\n\
              # detailed crowd: animated 3D spectators on the arena stands (on/off; native renderer only)\n\
              detailed_crowd = {}\n\
+             # street crowds: 3d (real people) or flat (the game's cut-outs) in streets and squares (native renderer only)\n\
+             street_crowds = {}\n\
              # foliage wind and grass: trees and bushes sway, grass tufts on grass patches (on/off; native renderer only)\n\
              foliage = {}\n\
              # 3D walls and ground: joints, stones and planks are real shapes (on/off; native renderer only; so far the city arena and the cells under it)\n\
@@ -1884,6 +1907,9 @@ impl Display {
              minimap = {}\n\
              minimap_size = {}\n\
              minimap_range = {}\n\
+             # guard sight in Octavianus's stealth missions: original, reduced (3/4 as far,\n\
+             # a bit narrower) or short (half as far, narrower); the mini map follows\n\
+             guard_sight = {}\n\
              # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
              # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
              draw_distance = {}\n\
@@ -1911,7 +1937,8 @@ impl Display {
              # (mods\\remastered-textures from Enhance.bat; missing ones fall back to enhanced)\n\
              textures = {}\n\
              # texture_edges: smooth (no lit ridge along the edges of texture packs' material\n\
-             # maps; upscaled textures meet their neighbours like the game's own) or original\n\
+             # maps; upscaled textures meet their neighbours like the game's own; forest ground\n\
+             # grows together where two pieces meet) or original\n\
              texture_edges = {}\n\
              # sky (Vulkan or DX12): off (the game's), physical (sun, scattering and moving clouds)\n\
              # or blend (physical sky keeping the game's painted clouds)\n\
@@ -2053,6 +2080,7 @@ impl Display {
             if self.bodies == 0 { "off".to_string() } else { self.bodies.to_string() },
             if self.cloth { "on" } else { "off" },
             if self.crowd { "on" } else { "off" },
+            if self.street_crowd { "3d" } else { "flat" },
             if self.foliage { "on" } else { "off" },
             if self.relief { "on" } else { "off" },
             if self.full_font { "font" } else { "list" },
@@ -2065,6 +2093,7 @@ impl Display {
             self.minimap.as_str(),
             crate::minimap::SIZES[(self.minimap_size as usize).min(2)].0,
             crate::minimap::RANGES[(self.minimap_range as usize).min(2)].0,
+            self.guard_sight.as_str(),
             draw_distance_name(self.draw_distance),
             if self.shadow_merge { "merge" } else { "original" },
             if self.meshlets { "on" } else { "off" },
@@ -2295,6 +2324,9 @@ mod tests {
         assert!(!f.travel_anywhere);
         assert_eq!(f.minimap, crate::minimap::Mode::Off);
         f.parse("minimap = stealth\nminimap_size = large\nminimap_range = near\n");
+        assert_eq!(f.guard_sight, sor_machine::guard_sight::Level::Original);
+        f.parse("guard_sight = short\n");
+        assert_eq!(f.guard_sight, sor_machine::guard_sight::Level::Short);
         assert_eq!((f.minimap, f.minimap_size, f.minimap_range), (crate::minimap::Mode::Stealth, 2, 0));
     }
 
@@ -2378,6 +2410,21 @@ ambient_occlusion = ray-traced
         assert!(!h.is_off(Kind::ProceduralMist) && !h.is_off(Kind::DepthOfField));
     }
 
+    /// Every preset, and an old file with the row switched off, leaves the
+    /// game's water in.
+    #[test]
+    fn no_setup_removes_the_water() {
+        let h = sor_machine::screen_fx::Handle::new();
+        for p in [FxPreset::Clean, FxPreset::Original, FxPreset::Modern, FxPreset::Remake] {
+            let mut d = Display::load(Path::new("no-such-folder-water"));
+            d.apply_preset(p);
+            d.parse(&format!("effects_format = 2\neffects_preset = {}\nwater_ripples = off\n", p.name()));
+            d.apply_game_fx(&h);
+            assert!(!h.is_off(sor_machine::screen_fx::Kind::Water), "{p:?}");
+            assert_eq!(d.preset(), p);
+        }
+    }
+
     #[test]
     fn presets_set_every_switch() {
         let mut d = Display::load(Path::new("no-such-folder-presets"));
@@ -2392,14 +2439,14 @@ ambient_occlusion = ray-traced
         d.set_effect(Effect::FilmGrain, EffectMode::Off);
         assert_eq!(d.preset(), FxPreset::Custom);
         // Remake: none of the game's full-screen filters, only its local
-        // distortions (heat shimmer, water ripples).
+        // distortion (heat shimmer).
         d.apply_preset(FxPreset::Remake);
         assert_eq!(d.preset(), FxPreset::Remake);
         assert!(d.effects.iter().all(|&m| m == EffectMode::Off));
         let on: Vec<&str> = GAME_FX.iter().zip(d.game_fx).filter(|x| x.1).map(|x| x.0.key).collect();
-        assert_eq!(on, ["heat_shimmer", "water_ripples"]);
+        assert_eq!(on, ["heat_shimmer"]);
         let mut back = Display::load(Path::new("no-such-folder-presets"));
-        back.parse("effects_format = 2\neffects_preset = remake\nheat_shimmer = on\nwater_ripples = on\n");
+        back.parse("effects_format = 2\neffects_preset = remake\nheat_shimmer = on\n");
         assert_eq!(back.preset(), FxPreset::Remake);
         // Old files: every effect off and the game switches on = Clean.
         let mut d = Display::load(Path::new("no-such-folder-presets"));
@@ -2521,6 +2568,7 @@ ambient_occlusion = ray-traced
             bodies: 0,
             cloth: true,
             crowd: true,
+            street_crowd: true,
             foliage: true,
             relief: false,
             full_font: true,
@@ -2533,6 +2581,7 @@ ambient_occlusion = ray-traced
             minimap: crate::minimap::Mode::Off,
             minimap_size: 1,
             minimap_range: 1,
+            guard_sight: sor_machine::guard_sight::Level::Original,
             draw_distance: 100,
             shadow_merge: false,
             meshlets: true,
@@ -2675,6 +2724,7 @@ impl Display {
         sor_native::rt::game::dynlights::set_dyn_shadows_full(self.dyn_shadows_full);
         sor_mod::texpack::COLOUR_SET.store(self.textures.min(2), Relaxed);
         sor_mod::texpack::EDGE_FIX.store(self.texture_edges, Relaxed);
+        sor_render::set_ground_joins(self.texture_edges);
         sor_mod::texpack::LOOKS.store(self.looks(), Relaxed);
     }
 
@@ -2705,6 +2755,7 @@ impl Display {
     /// Hands every Octavianus switch to the hook (F1 changes take effect
     /// at once).
     pub fn apply_octavian(&self) {
+        sor_machine::guard_sight::global().set(self.guard_sight);
         sor_machine::octavian::set_mode(self.octavian_mode());
         sor_machine::octavian::set_recap(self.octavian_recap);
         sor_machine::octavian::set_coins(self.octavian_coins);

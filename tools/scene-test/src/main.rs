@@ -460,7 +460,9 @@ fn main() {
     // Detailed crowd (SOR_CROWD=1): its models come from an installed
     // game's IMAGE0 (`--game`, else SOR_CROWD_GAME).
     if let Some(game) = a.game.clone().or_else(|| std::env::var_os("SOR_CROWD_GAME").map(PathBuf::from)) {
-        sor_machine::native::crowd::set_loader(move || sor_extract::crowd::load(&game));
+        let same = game.clone();
+        sor_machine::native::crowd::set_loader(move || sor_extract::crowd::load(&same));
+        sor_machine::native::street::set_loader(move || sor_extract::street::load(&game));
     }
     let suite_file = a.suite.clone().unwrap_or_else(|| PathBuf::from("tests/scenes/scenes.ini"));
     let suite = Suite::load(&suite_file).unwrap_or_else(|e| die(&e));

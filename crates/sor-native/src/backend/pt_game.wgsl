@@ -14,7 +14,7 @@ struct PtPreFrame {
     // Target size in texels (xy); z: wet ground level (0..3), w: +1 / -1,
     // the sign of world y that points up.
     size: vec4<f32>,
-    // Eye position (xyz).
+    // Eye position (xyz), w: 1 = strand hair.
     eye: vec4<f32>,
     // Direction to the key light (xyz), w = 1 when there is one.
     key_light: vec4<f32>,
@@ -33,7 +33,7 @@ struct PtPreDraw {
     // roughness, metallic, kind (0.5 = character/object, 1 = level), shiny.
     params: vec4<f32>,
     // Texture-pack maps: slot (-1 none), bits (1 normal, 2 roughness,
-    // 4 metal, 8 ao).
+    // 4 metal, 8 ao), 1 when the texture clamps to its edge.
     maps: vec4<f32>,
     // x: albedo layer (-1: none, use `base`), y: 1 = level (vertex colour
     // is baked light), 0.5 = character (vertex colour is the game's light).
@@ -42,6 +42,8 @@ struct PtPreDraw {
     base: vec4<f32>,
     // Alpha test: x albedo layer, y cut-off in its alpha (0: none).
     cut: vec4<f32>,
+    // Natural ground (pbr.wgsl `seam_uv`); its height is in layer w.
+    seam: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> pf: PtPreFrame;
@@ -63,7 +65,7 @@ struct PtPreOut {
 @vertex
 fn vs_pt(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) prev: vec3<f32>, @location(4) color: vec4<f32>) -> PtPreOut {
     let w = (pd.model * vec4<f32>(p, 1.0)).xyz;
-    let h = pf.pixel_from_world * vec4<f32>(w, 1.0);
+    let h = pf.pixel_from_world * vec4<f32>(seam_lift(pd.seam, w, pf.eye.xyz), 1.0);
     var o: PtPreOut;
     o.pos = vec4<f32>(h.x * 2.0 / pf.size.x - h.w, h.w - h.y * 2.0 / pf.size.y, h.z, h.w);
     o.normal = (pd.model * vec4<f32>(n, 0.0)).xyz;
@@ -72,6 +74,13 @@ fn vs_pt(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: 
     o.prev_world = (pd.model * vec4<f32>(prev, 1.0)).xyz;
     o.color = color;
     return o;
+}
+
+// Where the draw's texture is read: textures that clamp to their edge stay
+// inside (the layers' sampler repeats: hair whose ends run past the edge
+// showed the other end of the texture, dark holes on the crown).
+fn pt_uv(uv: vec2<f32>) -> vec2<f32> {
+    return select(uv, clamp(uv, vec2<f32>(0.5 / 256.0), vec2<f32>(1.0 - 0.5 / 256.0)), pd.maps.z > 0.5);
 }
 
 struct PtPreTargets {
@@ -104,8 +113,102 @@ fn relief_normal(n: vec3<f32>, v: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> ve
     return r;
 }
 
+struct PtHair {
+    // 0: no hair here.
+    amount: f32,
+    // This strand's shade and lean, 0..1 (0.5: too far away to tell).
+    strand: f32,
+    lean: f32,
+    // The way the strand runs, in texture space.
+    along: vec2<f32>,
+}
+
+// Strand hair, as the raster pass finds it (model_material.wgsl): sor-matgen
+// stores the way the painted hair runs in the normal map's alpha, 255
+// everywhere else.
+fn pt_hair(uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> PtHair {
+    var h = PtHair(0.0, 0.5, 0.5, vec2<f32>(1.0, 0.0));
+    if pf.eye.w < 0.5 || pd.maps.x < 0.0 || pd.params.z > 0.75 || (u32(pd.maps.y) & 1u) == 0u {
+        return h;
+    }
+    let a = textureSampleGrad(pack_maps, pack_samp, pt_uv(uv), i32(pd.maps.x) * 2, du1, du2).a;
+    if a >= 0.998 {
+        return h;
+    }
+    h.amount = 1.0 - smoothstep(0.97, 0.998, a);
+    let phi = a * (255.0 / 254.0) * 3.14159265;
+    h.along = vec2<f32>(cos(phi), sin(phi));
+    // Thin across, long along, in texels of a 512 wide map.
+    let across = vec2<f32>(-h.along.y, h.along.x) * 512.0 * 2.5;
+    let q = vec2<f32>(dot(uv, across), dot(uv, h.along) * 512.0 * 0.12);
+    // Faded out where the strands would shimmer (far away).
+    let fade = 1.0 - smoothstep(0.6, 1.6, abs(dot(du1, across)) + abs(dot(du2, across)));
+    h.strand = mix(0.5, rt_wet_noise(q) * 0.7 + rt_wet_noise(q * vec2<f32>(2.3, 1.7) + vec2<f32>(3.1, 7.7)) * 0.3, fade);
+    h.lean = mix(0.5, rt_wet_noise(q + vec2<f32>(17.3, 5.9)), fade);
+    return h;
+}
+
+// The texture's alpha, 1 = solid.
+fn pt_alpha(uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> f32 {
+    return textureSampleGrad(albedo_layers, pack_samp, pt_uv(uv), i32(max(pd.pt.x, 0.0)), du1, du2).a;
+}
+
+// The surface's linear colour, before wetness (`uv`: where its texture is read).
+fn pt_albedo(i: PtPreOut, uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>, hair: PtHair) -> vec3<f32> {
+    var albedo = pd.base.rgb;
+    if pd.pt.x >= 0.0 {
+        let t = textureSampleGrad(albedo_layers, pack_samp, uv, i32(pd.pt.x), du1, du2).rgb;
+        albedo = pow(max(t * (1.0 + (hair.strand - 0.5) * 0.55 * hair.amount), vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+    if pf.room_lo.w > 0.5 && pd.params.z <= 0.75 {
+        albedo = min(albedo * select(pf.room_lo.w, pd.cut.z, pd.cut.z > 0.0), vec3<f32>(0.9));
+    }
+    if pf.room_lo.w > 0.5 && pf.room_hi.w > 0.5 && pd.params.z > 0.75 {
+        // This level's stored light is paint too: its hue stays.
+        albedo = albedo * pow(i.color.rgb / max(max(i.color.r, max(i.color.g, i.color.b)), 1e-3), vec3<f32>(2.2));
+    }
+    return albedo;
+}
+
+// Alpha-blended parts (hair, fringes) in the game's two passes. First
+// `fs_pt_solid`: texels the alpha test keeps are a surface, their colour laid
+// over what is behind by their alpha. Then this one: the colour alone of the
+// thinner texels, which leave the surface behind them in place.
+@fragment
+fn fs_pt_blend(i: PtPreOut) -> PtPreTargets {
+    let du1 = dpdx(i.uv);
+    let du2 = dpdy(i.uv);
+    if pf.room_lo.w > 0.5 && (any(i.world < pf.room_lo.xyz) || any(i.world > pf.room_hi.xyz)) {
+        discard;
+    }
+    let a = pt_alpha(i.uv, du1, du2);
+    if pd.cut.y <= 0.0 || a >= pd.cut.y {
+        discard;
+    }
+    let c = pt_albedo(i, pt_uv(i.uv), du1, du2, pt_hair(i.uv, du1, du2));
+    var o: PtPreTargets;
+    // Only the colour is written; the rest is masked off.
+    o.normal_rough = vec4<f32>(0.0);
+    o.info = vec4<f32>(0.0);
+    o.albedo = vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), a);
+    o.bake = vec4<f32>(0.0);
+    o.motion = vec4<f32>(0.0);
+    return o;
+}
+
 @fragment
 fn fs_pt(i: PtPreOut) -> PtPreTargets {
+    return pt_surface(i);
+}
+
+@fragment
+fn fs_pt_solid(i: PtPreOut) -> PtPreTargets {
+    var o = pt_surface(i);
+    o.albedo.a = pt_alpha(i.uv, dpdx(i.uv), dpdy(i.uv));
+    return o;
+}
+
+fn pt_surface(i: PtPreOut) -> PtPreTargets {
     let dp1 = dpdx(i.world);
     let dp2 = dpdy(i.world);
     var n = i.normal;
@@ -123,8 +226,16 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     }
     let du1 = dpdx(i.uv);
     let du2 = dpdy(i.uv);
+    var uv = pt_uv(i.uv);
+    if pd.seam.x > 0.0 {
+        let g = seam_uv(albedo_layers, pack_samp, i32(pd.seam.w), pd.seam, uv, du1, du2);
+        if (u32(pd.seam.x) & 4u) != 0u && !seam_covers(i.color.a, g.z) {
+            discard;
+        }
+        uv = g.xy;
+    }
     // See-through texels of alpha-tested draws: no surface here.
-    let cut_a = textureSampleGrad(albedo_layers, pack_samp, i.uv, i32(max(pd.cut.x, 0.0)), du1, du2).a;
+    let cut_a = textureSampleGrad(albedo_layers, pack_samp, uv, i32(max(pd.cut.x, 0.0)), du1, du2).a;
     if pd.cut.y > 0.0 && cut_a < pd.cut.y {
         discard;
     }
@@ -138,11 +249,12 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     var ao = 1.0;
     var bump = 1.0;
     var sss = 0.0;
+    let hair = pt_hair(i.uv, du1, du2);
     if pd.maps.x >= 0.0 {
         let layer = i32(pd.maps.x) * 2;
         let bits = u32(pd.maps.y);
         if (bits & 1u) != 0u {
-            let t = textureSampleGrad(pack_maps, pack_samp, i.uv, layer, du1, du2).xyz * 2.0 - 1.0;
+            let t = textureSampleGrad(pack_maps, pack_samp, uv, layer, du1, du2).xyz * 2.0 - 1.0;
             let dp2perp = cross(dp2, n);
             let dp1perp = cross(n, dp1);
             let tt = dp2perp * du1.x + dp1perp * du2.x;
@@ -150,13 +262,26 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
             let m = max(dot(tt, tt), dot(bb, bb));
             if m > 1e-30 {
                 let k = inverseSqrt(m);
+                let g = n;
                 n = normalize(tt * (k * t.x) + bb * (k * t.y) + n * max(t.z, 0.05));
+                if hair.amount > 0.0 {
+                    // Each strand is a thin cylinder: its normals fan out
+                    // across it, so together they catch the light as a broken
+                    // band over the hair, not as one smooth cap.
+                    let along = (tt * hair.along.x + bb * hair.along.y) * k;
+                    let across = cross(g, along);
+                    let w = across * (hair.strand - 0.5) * 1.1 + along * (hair.lean - 0.5) * 0.4;
+                    n = normalize(n + w * hair.amount);
+                    // Never away from the eye (seen edge-on).
+                    let e = normalize(pf.eye.xyz - i.world);
+                    n = normalize(n + e * max(0.05 - dot(n, e), 0.0));
+                }
                 if relief {
                     n = relief_normal(n, pf.eye.xyz - i.world, dp1, dp2);
                 }
             }
         }
-        let orm = textureSampleGrad(pack_maps, pack_samp, i.uv, layer + 1, du1, du2);
+        let orm = textureSampleGrad(pack_maps, pack_samp, uv, layer + 1, du1, du2);
         if (bits & 2u) != 0u {
             rough = orm.r;
         }
@@ -170,19 +295,11 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
         if (bits & 16u) != 0u && pd.params.z <= 0.75 {
             sss = orm.a;
         }
+        // Hair is never metal, and shines softly.
+        metal = metal * (1.0 - hair.amount);
+        rough = mix(rough, clamp(rough, 0.45, 0.6), hair.amount);
     }
-    var albedo = pd.base.rgb;
-    if pd.pt.x >= 0.0 {
-        let t = textureSampleGrad(albedo_layers, pack_samp, i.uv, i32(pd.pt.x), du1, du2).rgb;
-        albedo = pow(max(t, vec3<f32>(0.0)), vec3<f32>(2.2));
-    }
-    if pf.room_lo.w > 0.5 && pd.params.z <= 0.75 {
-        albedo = min(albedo * select(pf.room_lo.w, pd.cut.z, pd.cut.z > 0.0), vec3<f32>(0.9));
-    }
-    if pf.room_lo.w > 0.5 && pf.room_hi.w > 0.5 && pd.params.z > 0.75 {
-        // This level's stored light is paint too: its hue stays.
-        albedo = albedo * pow(i.color.rgb / max(max(i.color.r, max(i.color.g, i.color.b)), 1e-3), vec3<f32>(2.2));
-    }
+    var albedo = pt_albedo(i, uv, du1, du2, hair);
     albedo = albedo * mix(1.0, 0.55, wet);
     var mv = vec2<f32>(0.0);
     let c = pf.pixel_from_world * vec4<f32>(i.world, 1.0);
@@ -192,7 +309,8 @@ fn fs_pt(i: PtPreOut) -> PtPreTargets {
     }
     var o: PtPreTargets;
     rough = mix(rough, 0.05, wet);
-    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, metal);
+    // Metal -1: a painted figure, matte (`PBR_MATTE`).
+    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, select(metal, -1.0, pd.cut.z > 0.0));
     o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
     // a: 1 - skin amount (1 = no subsurface scattering).
     o.albedo = vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 - sss);
@@ -245,6 +363,12 @@ fn pt_tonemap(x: vec3<f32>) -> vec3<f32> {
     return select(max(x, vec3<f32>(0.0)), s, x > vec3<f32>(k));
 }
 
+// The game's surface (depth `gd`) is the prepass's (`traced`, 0: none) or lies
+// behind it, within `k` times the tolerance.
+fn same_surface(gd: f32, traced: f32, k: f32) -> bool {
+    return traced > 0.0 && gd - traced <= max(pc.misc.y, traced * pc.misc.x) * k;
+}
+
 @fragment
 fn fs_pt_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
@@ -254,7 +378,20 @@ fn fs_pt_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let pdp = textureLoad(pre_depth, p, 0);
     let gd = textureLoad(game_depth, p, 0);
-    let matched = pdp > 0.0 && gd - pdp <= max(pc.misc.y, pdp * pc.misc.x);
+    var matched = same_surface(gd, pdp, 1.0);
+    if !matched && same_surface(gd, pdp, 8.0) {
+        // A lone texel just in front of what was traced: the edge of a hair
+        // layer or fringe, where the two passes' alpha tests disagree by a
+        // hair's breadth. It takes the traced colour too, or it stands out
+        // as a bright dot.
+        let last = vec2<i32>(textureDimensions(pre_depth)) - vec2<i32>(1);
+        var n = 0;
+        for (var k = 0; k < 9; k++) {
+            let t = clamp(p + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), last);
+            n += select(0, 1, same_surface(textureLoad(game_depth, t, 0), textureLoad(pre_depth, t, 0), 1.0));
+        }
+        matched = n >= 5;
+    }
     let view = u32(pc.misc.w);
     if view == 4u {
         return vec4<f32>(select(1.0, 0.0, matched), select(0.0, 1.0, matched), 0.0, 1.0);

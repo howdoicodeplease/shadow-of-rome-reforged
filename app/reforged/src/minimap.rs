@@ -138,9 +138,47 @@ pub struct Plan {
     /// strongest wall under it, so a zoomed-out map keeps every wall a
     /// full pixel wide (no broken, dashed lines).
     wall_mips: Vec<(usize, usize, Vec<u8>)>,
+    /// The triangles the guards' wall test uses (`sor_machine::minimap::
+    /// sight_walls`), each with its ground box (x0, z0, x1, z1).
+    sight: Vec<(Tri, [f32; 4])>,
     /// Each guard's ray fan from the last paint, by where it stands and
-    /// looks: a guard that keeps still is not marched again every frame.
-    fans: std::sync::Mutex<std::collections::HashMap<[i32; 5], std::sync::Arc<Vec<f32>>>>,
+    /// looks: a guard that keeps still is not worked out again every frame.
+    fans: std::sync::Mutex<std::collections::HashMap<[i32; 9], std::sync::Arc<Fan>>>,
+}
+
+use sor_machine::minimap::Tri;
+
+/// Where a guard's view is blocked, ray by ray: `RAYS` rays from `a0`
+/// (radians, game convention) in steps of `da`, each a sorted list of
+/// blocked stretches (game units along the ground from the guard's feet).
+/// Worked out the way the game tests sight (`target_check_sight`
+/// 0x173c50 + `Obstruct_check` 0x276c40): the player at ground distance
+/// d is seen only if the line from the guard's eyes to the player's aimed
+/// joint crosses no wall, the up/down angle from feet to feet is within
+/// the guard's limit, and eyes-to-feet is within its sight reach.
+pub struct Fan {
+    a0: f32,
+    da: f32,
+    rays: Vec<Vec<(f32, f32)>>,
+}
+
+impl Fan {
+    /// Signed distance (game units, along the ray) from ground distance
+    /// `d` on ray angle `a` to the edge of what is seen: negative inside
+    /// the seen part, positive where blocked.
+    #[inline]
+    fn edge(&self, a: f32, d: f32) -> f32 {
+        let f = ((a - self.a0) / self.da).round();
+        let i = (f.max(0.0) as usize).min(self.rays.len() - 1);
+        let mut best = f32::MAX;
+        for &(lo, hi) in &self.rays[i] {
+            if d >= lo && d <= hi {
+                return (d - lo).min(hi - d);
+            }
+            best = best.min((lo - d).abs()).min((d - hi).abs());
+        }
+        -best
+    }
 }
 
 /// Floors count as "this floor" from this far below to this far above the
@@ -151,12 +189,12 @@ const FLOOR_ABOVE: f32 = 120.0;
 const WALL_CUT: f32 = 90.0;
 /// Re-cut the plan once the player is this far up or down from its cut.
 pub const RECUT: f32 = 110.0;
-/// Guards further up or down than this are on another floor: a dim dot,
-/// no cone.
+/// Guards further up or down than this are on another floor: a dim dot
+/// (their cone still shows where they see onto the player's floor).
 const OTHER_FLOOR: f32 = 250.0;
 
 impl Plan {
-    pub fn bake(tris: &[sor_machine::minimap::Tri], key: u64, y: f32) -> Plan {
+    pub fn bake(tris: &[Tri], sight: &[Tri], key: u64, y: f32) -> Plan {
         let (mut x0, mut z0, mut x1, mut z1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for t in tris {
             for v in &t.v {
@@ -167,7 +205,7 @@ impl Plan {
             }
         }
         if tris.is_empty() || !(x1 > x0 && z1 > z0) {
-            return Plan { key, y, x0: 0.0, z0: 0.0, s: 1.0, w: 0, h: 0, floor: vec![], wall: vec![], wall_mips: vec![], fans: Default::default() };
+            return Plan { key, y, x0: 0.0, z0: 0.0, s: 1.0, w: 0, h: 0, floor: vec![], wall: vec![], wall_mips: vec![], sight: boxed(sight), fans: Default::default() };
         }
         let s = ((x1 - x0).max(z1 - z0) / 3072.0).max(8.0);
         let (w, h) = (((x1 - x0) / s) as usize + 3, ((z1 - z0) / s) as usize + 3);
@@ -244,7 +282,7 @@ impl Plan {
             wall_mips.push((nw, nh, n.clone()));
             (mw, mh, g) = (nw, nh, n);
         }
-        Plan { key, y, x0, z0, s, w, h, floor, wall, wall_mips, fans: Default::default() }
+        Plan { key, y, x0, z0, s, w, h, floor, wall, wall_mips, sight: boxed(sight), fans: Default::default() }
     }
 
     /// Floor and wall cover (0..1) at world (x, z), bilinear.
@@ -285,29 +323,29 @@ impl Plan {
     }
 
 
-    /// Whether a wall stands in the cell at world (x, z).
-    #[inline]
-    fn blocked(&self, x: f32, z: f32) -> bool {
-        let (fx, fz) = ((x - self.x0) / self.s, (z - self.z0) / self.s);
-        if fx < 0.0 || fz < 0.0 {
-            return false;
-        }
-        let (ix, iz) = (fx as usize, fz as usize);
-        ix < self.w && iz < self.h && self.wall[iz * self.w + ix] > 100
-    }
-
-    /// How far a guard at `p` sees along each of `n` rays from
-    /// `a0` (radians, game convention) in steps of `da`, up to `reach`:
-    /// the first wall on the plan stops a ray.
-    /// [`Plan::rays`] for a guard's whole view (`RAYS` rays over `span`
-    /// either side of `look`), kept for the next paint.
-    fn fan(&self, p: [f32; 2], look: f32, span: f32, reach: f32) -> std::sync::Arc<Vec<f32>> {
-        let id = [p[0].round() as i32, p[1].round() as i32, (look * 2000.0).round() as i32, (span * 2000.0).round() as i32, reach.round() as i32];
+    /// A guard's [`Fan`] (`span` either side of where it looks), kept for
+    /// the next paint. `floor` is the player's feet height (the map shows
+    /// where the player could stand on their own floor), `blockers` the
+    /// objects in the way this frame.
+    fn fan(&self, g: &Guard, span: f32, floor: f32, blockers: &[Tri], bkey: u64) -> std::sync::Arc<Fan> {
+        let q = |v: f32, s: f32| (v * s).round() as i32;
+        let id = [q(g.pos[0], 1.0), q(g.pos[1], 1.0), q(g.look, 2000.0), q(span, 2000.0), q(g.sight, 1.0), q(g.eye, 0.5), q(g.aim, 0.5), q(floor, 0.5), bkey as i32 ^ (bkey >> 32) as i32 ^ q(g.pitch, 1000.0) ^ ((g.walls as i32) << 30)];
         let mut fans = self.fans.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = fans.get(&id) {
             return f.clone();
         }
-        let f = std::sync::Arc::new(self.rays(p, look - span, 2.0 * span / (RAYS - 1) as f32, RAYS, reach));
+        let near: Vec<&Tri> = if g.walls {
+            let r = g.sight;
+            self.sight
+                .iter()
+                .filter(|(_, b)| b[0] < g.pos[0] + r && b[2] > g.pos[0] - r && b[1] < g.pos[1] + r && b[3] > g.pos[1] - r)
+                .map(|(t, _)| t)
+                .chain(blockers.iter())
+                .collect()
+        } else {
+            vec![]
+        };
+        let f = std::sync::Arc::new(fan(g, span, floor, &near));
         // Old fans of guards that moved on: dropped now and then.
         if fans.len() > 256 {
             fans.clear();
@@ -315,25 +353,137 @@ impl Plan {
         fans.insert(id, f.clone());
         f
     }
+}
 
-    fn rays(&self, p: [f32; 2], a0: f32, da: f32, n: usize, reach: f32) -> Vec<f32> {
-        let step = self.s * 0.5;
-        (0..n)
-            .map(|i| {
-                let (sx, cz) = (a0 + da * i as f32).sin_cos();
-                // Start a little out so a guard against a wall still sees
-                // along it.
-                let mut d = step * 2.0;
-                while d < reach {
-                    if self.blocked(p[0] + sx * d, p[1] + cz * d) {
-                        return d;
-                    }
-                    d += step;
-                }
-                reach
-            })
-            .collect()
+fn boxed(tris: &[Tri]) -> Vec<(Tri, [f32; 4])> {
+    tris.iter()
+        .map(|t| {
+            let (xs, zs) = (t.v.map(|v| v[0]), t.v.map(|v| v[2]));
+            let b = [xs[0].min(xs[1]).min(xs[2]), zs[0].min(zs[1]).min(zs[2]), xs[0].max(xs[1]).max(xs[2]), zs[0].max(zs[1]).max(zs[2])];
+            (*t, b)
+        })
+        .collect()
+}
+
+/// Works out a guard's [`Fan`] against the triangles `tris`.
+fn fan(g: &Guard, span: f32, floor: f32, tris: &[&Tri]) -> Fan {
+    let a0 = g.look - span;
+    let da = 2.0 * span / (RAYS - 1) as f32;
+    let mut rays: Vec<Vec<(f32, f32)>> = vec![Vec::new(); RAYS];
+    let e = g.eye;
+    let mut t = g.aim;
+    if (t - e).abs() < 0.01 {
+        t = e - 0.01;
     }
+    let (ylo, yhi) = (e.min(t), e.max(t));
+    // Reach: eyes to feet within the sight reach (3D).
+    let dh = e - floor;
+    let reach = (g.sight * g.sight - dh * dh).max(0.0).sqrt();
+    // Up/down limit from the guard's feet to the player's feet.
+    let rise = (floor - g.y).abs();
+    let close = if g.pitch >= 0.0 { if g.pitch >= std::f32::consts::FRAC_PI_2 - 1e-3 { 0.0 } else { rise / g.pitch.tan() } } else { 0.0 };
+    for r in rays.iter_mut() {
+        if close > 0.0 {
+            r.push((0.0, close));
+        }
+        r.push((reach, f32::MAX));
+    }
+    let wrap = |a: f32| (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    for tri in tris {
+        // Which rays the triangle can touch.
+        let rel = tri.v.map(|v| wrap((v[0] - g.pos[0]).atan2(v[2] - g.pos[1]) - g.look));
+        let (lo, hi) = (rel[0].min(rel[1]).min(rel[2]), rel[0].max(rel[1]).max(rel[2]));
+        let (i0, i1) = if hi - lo > std::f32::consts::PI {
+            (0, RAYS - 1)
+        } else {
+            let i0 = ((lo + span) / da).floor();
+            let i1 = ((hi + span) / da).ceil();
+            if i1 < 0.0 || i0 > (RAYS - 1) as f32 {
+                continue;
+            }
+            (i0.max(0.0) as usize, (i1 as usize).min(RAYS - 1))
+        };
+        for (i, r) in rays.iter_mut().enumerate().take(i1 + 1).skip(i0) {
+            let (sx, cz) = (a0 + da * i as f32).sin_cos();
+            // The triangle cut by the upright plane through the ray: a
+            // segment in (along, height).
+            let w = tri.v.map(|v| (v[0] - g.pos[0]) * cz - (v[2] - g.pos[1]) * sx);
+            let al = tri.v.map(|v| (v[0] - g.pos[0]) * sx + (v[2] - g.pos[1]) * cz);
+            let mut pts: [(f32, f32); 3] = [(0.0, 0.0); 3];
+            let mut n = 0;
+            for k in 0..3 {
+                let j = (k + 1) % 3;
+                let (wa, wb) = (w[k], w[j]);
+                if (wa <= 0.0 && wb >= 0.0) || (wa >= 0.0 && wb <= 0.0) {
+                    let u = if (wa - wb).abs() < 1e-9 { 0.0 } else { wa / (wa - wb) };
+                    if n < 3 {
+                        pts[n] = (al[k] + (al[j] - al[k]) * u, tri.v[k][1] + (tri.v[j][1] - tri.v[k][1]) * u);
+                        n += 1;
+                    }
+                }
+            }
+            if n < 2 {
+                continue;
+            }
+            let (mut p, mut q) = (pts[0], pts[1]);
+            if n == 3 {
+                // A corner on the plane: take the two farthest apart.
+                let d = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() + (a.1 - b.1).abs();
+                if d(pts[0], pts[2]) > d(p, q) {
+                    q = pts[2];
+                }
+                if d(pts[1], pts[2]) > d(p, q) {
+                    p = pts[1];
+                    q = pts[2];
+                }
+            }
+            // In front of the guard only.
+            let clip_s = |p: (f32, f32), q: (f32, f32)| -> Option<((f32, f32), (f32, f32))> {
+                if p.0 < 0.0 && q.0 < 0.0 {
+                    return None;
+                }
+                let cut = |a: (f32, f32), b: (f32, f32)| {
+                    let u = a.0 / (a.0 - b.0);
+                    (0.0, a.1 + (b.1 - a.1) * u)
+                };
+                Some(if p.0 < 0.0 { (cut(p, q), q) } else if q.0 < 0.0 { (p, cut(q, p)) } else { (p, q) })
+            };
+            let Some((p, q)) = clip_s(p, q) else { continue };
+            // Only the part between the eyes' and the aimed joint's height
+            // can cross the line of sight.
+            let clip_y = |p: (f32, f32), q: (f32, f32)| -> Option<((f32, f32), (f32, f32))> {
+                let (mut p, mut q) = (p, q);
+                if p.1 > q.1 {
+                    std::mem::swap(&mut p, &mut q);
+                }
+                if q.1 < ylo || p.1 > yhi {
+                    return None;
+                }
+                let at = |a: (f32, f32), b: (f32, f32), y: f32| if (b.1 - a.1).abs() < 1e-9 { a } else { (a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1), y) };
+                let np = if p.1 < ylo { at(p, q, ylo) } else { p };
+                let nq = if q.1 > yhi { at(p, q, yhi) } else { q };
+                Some((np, nq))
+            };
+            let Some((p, q)) = clip_y(p, q) else { continue };
+            // Seen from the eyes, the segment hides the ground stretch
+            // whose sight lines pass through it.
+            let proj = |(s, y): (f32, f32)| if (y - e).abs() < 1e-3 { f32::MAX } else { (s * (t - e) / (y - e)).max(s) };
+            let (d1, d2) = (proj(p), proj(q));
+            r.push((d1.min(d2), d1.max(d2)));
+        }
+    }
+    for r in rays.iter_mut() {
+        r.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut m: Vec<(f32, f32)> = Vec::with_capacity(r.len());
+        for &(lo, hi) in r.iter() {
+            match m.last_mut() {
+                Some(l) if lo <= l.1 => l.1 = l.1.max(hi),
+                _ => m.push((lo, hi)),
+            }
+        }
+        *r = m;
+    }
+    Fan { a0, da, rays }
 }
 
 /// One guard's cone ready to paint: map pixel position, look direction,
@@ -345,14 +495,15 @@ struct Cone {
     sin: f32,
     cos: f32,
     reach: f32,
+    /// The "right next to it" radius (map pixels).
+    near: f32,
     level: usize,
     guard: Guard,
-    /// Ray limits in map pixels from `-span` to `span` about the look.
-    rays: Vec<f32>,
-    span: f32,
+    /// Where walls and the up/down limit block the view.
+    fan: Option<std::sync::Arc<Fan>>,
 }
 
-const RAYS: usize = 240;
+const RAYS: usize = 720;
 
 /// Paints the map on a `side` square canvas, `range` game units to the
 /// rim, over the level plan when there is one.
@@ -367,20 +518,26 @@ pub fn paint(side: u32, v: &View, range: f32, stealth_only: bool, plan: Option<&
     // The cones that show: on this floor, inside the map, and (in stealth
     // missions) only the guards that follow the stealth rules.
     let mut cones: Vec<Cone> = Vec::new();
-    for g in &v.guards {
-        let reach = g.sight * k;
+    let bkey = v.blockers.iter().flat_map(|t| t.v.iter().flatten()).fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x0100_0000_01b3));
+    // A hiding player is seen by no one (`Pl_stealth_check`).
+    for g in v.guards.iter().filter(|_| !v.hidden) {
+        // The game measures from the eyes to the player's feet (3D).
+        let dh = g.eye - py;
+        let ground = |r: f32| (r * r - dh * dh).max(0.0).sqrt();
+        let reach = ground(g.sight) * k;
         let (mx, my) = v.to_map(g.pos);
         let (gx, gy) = (cx + mx * k, cy - my * k);
-        if reach <= 0.0 || (stealth_only && !g.stealth) || (g.y - py).abs() > OTHER_FLOOR || len((gx - cx), gy - cy) - reach > rim {
+        if reach <= 0.0 || (stealth_only && !g.stealth) || len((gx - cx), gy - cy) - reach > rim {
             continue;
         }
         let span = g.half.max(NEAR_HALF).min(std::f32::consts::PI);
-        let rays = match plan {
-            Some(p) if p.w > 1 => p.fan(g.pos, g.look, span, g.sight).iter().map(|d| d * k).collect(),
-            _ => vec![reach; RAYS],
+        let fan = match plan {
+            Some(p) => p.fan(g, span, py, &v.blockers, bkey),
+            None => std::sync::Arc::new(fan(g, span, py, &v.blockers.iter().collect::<Vec<_>>())),
         };
         let phi = v.map_angle(g.look);
-        cones.push(Cone { gx, gy, phi, sin: phi.sin(), cos: phi.cos(), reach, level: g.awareness as usize, guard: *g, rays, span });
+        let near = ground(NEAR_RAD.min(g.sight)) * k;
+        cones.push(Cone { gx, gy, phi, sin: phi.sin(), cos: phi.cos(), reach, near, level: g.awareness as usize, guard: *g, fan: Some(fan) });
     }
     let bg = [0.06, 0.05, 0.04];
     let floor_c = [0.27, 0.25, 0.22];
@@ -395,7 +552,7 @@ pub fn paint(side: u32, v: &View, range: f32, stealth_only: bool, plan: Option<&
     let gw = (s / CELL) as usize + 2;
     let mut field = vec![[f32::MAX; 3]; gw * gw];
     for q in &cones {
-        let near_r = NEAR_RAD.min(q.guard.sight) * k;
+        let near_r = q.near;
         let lo = |c: f32| (((c - q.reach - 2.0) / CELL).floor().max(0.0) as usize).min(gw - 1);
         let hi = |c: f32| (((c + q.reach + 2.0) / CELL).ceil().max(0.0) as usize).min(gw - 1);
         for j in lo(q.gy)..=hi(q.gy) {
@@ -406,12 +563,11 @@ pub fn paint(side: u32, v: &View, range: f32, stealth_only: bool, plan: Option<&
                 let side = dx * q.cos - up * q.sin;
                 let mut d = pie(side, fwd, q.guard.half, q.reach).min(pie(side, fwd, NEAR_HALF, near_r));
                 if d < CELL * 2.0 + 2.0 {
-                    // Walls: past the ray's limit is hidden.
-                    let a = side.atan2(fwd);
-                    let f = ((a + q.span) / (2.0 * q.span) * (RAYS - 1) as f32).clamp(0.0, (RAYS - 1) as f32);
-                    let n = (f as usize).min(RAYS - 2);
-                    let lim = q.rays[n] + (q.rays[n + 1] - q.rays[n]) * (f - n as f32);
-                    d = d.max(len(side, fwd) - lim);
+                    // Walls, and the up/down limit: what the game's test
+                    // would not see is cut away.
+                    if let Some(f) = &q.fan {
+                        d = d.max(f.edge(q.guard.look + side.atan2(fwd), len(side, fwd) / k) * k);
+                    }
                 }
                 let e = &mut field[j * gw + i];
                 e[0] = e[0].min(d);
@@ -566,7 +722,9 @@ pub struct Job<T> {
 type Tag = (Vec<i32>, u32, u32);
 
 /// A stage's collision triangles with their fingerprint.
-pub type Level = std::sync::Arc<(u64, Vec<sor_machine::minimap::Tri>)>;
+/// The stage's collision: fingerprint, triangles to draw, and the wall
+/// triangles the guards' sight test uses.
+pub type Level = std::sync::Arc<(u64, Vec<Tri>, Vec<Tri>)>;
 
 #[derive(Default)]
 struct Slot {
@@ -600,7 +758,7 @@ impl Painter {
                     Some(l) => {
                         let y = job.view.player[1];
                         if plan.as_ref().map_or(true, |p| p.key != l.0 || (p.y - y).abs() > RECUT) {
-                            plan = Some(Plan::bake(&l.1, l.0, y));
+                            plan = Some(Plan::bake(&l.1, &l.2, l.0, y));
                         }
                     }
                     None => plan = None,
@@ -688,7 +846,7 @@ pub fn parse_log(text: &str) -> Option<View> {
     let first = lines.next()?;
     let p = num(&first[first.find("player (")?..]);
     // player x y z, facing, fwd x z, right x z
-    let mut v = View { player: [p[0], p[1], p[2]], facing: p[3].to_radians(), fwd: [p[4], p[5]], right: [p[6], p[7]], guards: vec![] };
+    let mut v = View { player: [p[0], p[1], p[2]], facing: p[3].to_radians(), fwd: [p[4], p[5]], right: [p[6], p[7]], guards: vec![], blockers: vec![], hidden: false };
     for l in lines {
         let n = num(&l[l.find("guard at")?..]);
         let aw = if l.contains("Alert") {
@@ -708,6 +866,10 @@ pub fn parse_log(text: &str) -> Option<View> {
             awareness: aw,
             stealth: l.contains("stealth"),
             down: l.contains(" down"),
+            eye: v.player[1] + 160.0,
+            pitch: -1.0,
+            walls: true,
+            aim: v.player[1] + 88.0,
         });
     }
     Some(v)
@@ -728,6 +890,10 @@ mod tests {
             awareness: a,
             stealth: true,
             down: false,
+            eye: 160.0,
+            pitch: -1.0,
+            walls: true,
+            aim: 88.0,
         };
         View {
             player: [0.0, 0.0, 0.0],
@@ -740,6 +906,8 @@ mod tests {
                 g(300.0, -700.0, 0.0, Awareness::Alert),
                 g(5000.0, 0.0, 0.0, Awareness::Alert),
             ],
+            blockers: vec![],
+            hidden: false,
         }
     }
 
@@ -802,6 +970,94 @@ mod tests {
         }
     }
 
+    /// Segment p-q crosses triangle t (Moller-Trumbore).
+    fn crosses(p: [f32; 3], q: [f32; 3], t: &Tri) -> bool {
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let d = sub(q, p);
+        let (e1, e2) = (sub(t.v[1], t.v[0]), sub(t.v[2], t.v[0]));
+        let h = cross(d, e2);
+        let a = dot(e1, h);
+        if a.abs() < 1e-9 {
+            return false;
+        }
+        let f = 1.0 / a;
+        let s = sub(p, t.v[0]);
+        let u = f * dot(s, h);
+        if !(0.0..=1.0).contains(&u) {
+            return false;
+        }
+        let qq = cross(s, e1);
+        let v = f * dot(d, qq);
+        if v < 0.0 || u + v > 1.0 {
+            return false;
+        }
+        let tt = f * dot(e2, qq);
+        (0.0..=1.0).contains(&tt)
+    }
+
+    /// The fans against a brute-force 3D test of the game's rules on a
+    /// grid of points round each guard: `SOR_MINIMAP_RAM=a.bin,b.bin
+    /// cargo test -p reforged minimap_fan_matches -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn minimap_fan_matches_3d() {
+        let Ok(rams) = std::env::var("SOR_MINIMAP_RAM") else { return };
+        for path in rams.split(',') {
+            let ram = std::fs::read(path).unwrap();
+            let v = sor_machine::minimap::read_ram(&ram).expect("view");
+            let sight = sor_machine::minimap::sight_walls(&ram);
+            let py = v.player[1];
+            let (mut agree, mut differ, mut edge) = (0, 0, 0);
+            for g in v.guards.iter().filter(|g| g.sight > 0.0) {
+                let span = g.half.max(NEAR_HALF).min(std::f32::consts::PI);
+                let f = fan(g, span, py, &sight.iter().collect::<Vec<_>>());
+                let eye = [g.pos[0], g.eye, g.pos[1]];
+                let n = 120;
+                for i in 0..n {
+                    for j in 0..n {
+                        let x = g.pos[0] + (i as f32 / n as f32 * 2.0 - 1.0) * g.sight;
+                        let z = g.pos[1] + (j as f32 / n as f32 * 2.0 - 1.0) * g.sight;
+                        let (dx, dz) = (x - g.pos[0], z - g.pos[1]);
+                        let d = dx.hypot(dz);
+                        if d < 1.0 {
+                            continue;
+                        }
+                        let a = dx.atan2(dz);
+                        let rel = (a - g.look + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                        let d3 = (d * d + (g.eye - py).powi(2)).sqrt();
+                        let ang = if d3 < NEAR_RAD { NEAR_HALF } else { g.half };
+                        let pitch_ok = g.pitch < 0.0 || (py - g.y).abs().atan2(d) < g.pitch;
+                        let blocked = sight.iter().any(|t| crosses(eye, [x, g.aim, z], t));
+                        let exact = rel.abs() < ang && d3 < g.sight && pitch_ok && !blocked;
+                        if rel.abs() > span {
+                            continue;
+                        }
+                        let e = f.edge(a, d);
+                        let ours = e < 0.0 && rel.abs() < ang && d3 < g.sight;
+                        // Points within a ray step of an edge may go either way.
+                        let step = d * f.da;
+                        // Or beside a shadow's side edge: the next ray over
+                        // says otherwise.
+                        let side = (f.edge(a - f.da, d) < 0.0) != (e < 0.0) || (f.edge(a + f.da, d) < 0.0) != (e < 0.0);
+                        if e.abs() < 4.0 || side || (rel.abs() - ang).abs() * d < 4.0 + step {
+                            edge += 1;
+                        } else if ours == exact {
+                            agree += 1;
+                        } else {
+                            differ += 1;
+                            // Slivers narrower than a ray (between two
+                            // pillars, past a corner) are the rest.
+                        }
+                    }
+                }
+            }
+            println!("{path}: {agree} agree, {differ} differ, {edge} on an edge");
+            assert!(differ * 100 <= agree, "{differ} of {agree} points differ");
+        }
+    }
+
     /// A map from a RAM dump (`sor-boot --dump-ram`), with the level plan:
     /// `SOR_MENU_SHOTS=dir SOR_MINIMAP_RAM=a.bin[,b.bin] [SOR_MINIMAP_SIDE=605]
     /// cargo test --release -p reforged minimap_ram_shot -- --ignored --nocapture`
@@ -816,9 +1072,10 @@ mod tests {
             let v = sor_machine::minimap::read_ram(&ram).expect("view");
             let t0 = std::time::Instant::now();
             let tris = sor_machine::minimap::level(&ram);
+            let sight = sor_machine::minimap::sight_walls(&ram);
             let key = sor_machine::minimap::level_key(&ram);
             let t1 = std::time::Instant::now();
-            let plan = Plan::bake(&tris, key, v.player[1]);
+            let plan = Plan::bake(&tris, &sight, key, v.player[1]);
             let t2 = std::time::Instant::now();
             print!("{}", sor_machine::minimap::describe(&v));
             let stem = std::path::Path::new(path).file_stem().unwrap().to_string_lossy().to_string();

@@ -1275,8 +1275,9 @@ impl RtGpu for RtVk {
         Ok(self.add_pipeline(label, pipe, sets, groups, 0))
     }
 
-    fn raster_pipeline(&mut self, d: &g::RasterDesc) -> g::Pipeline {
+    fn raster_pipeline_writes(&mut self, d: &g::RasterDesc, writes: &[g::TargetWrite]) -> g::Pipeline {
         let label = d.label;
+        assert_eq!(d.targets.len(), writes.len(), "rt_vk: {label}: one write per target");
         let c = compiled(d.wgsl, &[(naga::ShaderStage::Vertex, d.vs), (naga::ShaderStage::Fragment, d.fs)])
             .unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
         let vs = Shader::from_spirv(&self.ctx, &c.words[0], Stage::Vertex, d.vs).unwrap_or_else(|e| panic!("rt_vk: {label}: {e}"));
@@ -1295,13 +1296,14 @@ impl RtGpu for RtVk {
         let color: Vec<VkColorTarget> = d
             .targets
             .iter()
-            .map(|t| VkColorTarget {
+            .zip(writes)
+            .map(|(t, w)| VkColorTarget {
                 format: vk_format(t.format),
-                blend: None,
-                write: if t.write_alpha {
-                    vk::ColorComponentFlags::RGBA
-                } else {
-                    vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+                blend: (*w == g::TargetWrite::Blend).then_some(rhi_vk::pipeline::Blend::ALPHA),
+                write: match w {
+                    g::TargetWrite::All | g::TargetWrite::Blend => vk::ColorComponentFlags::RGBA,
+                    g::TargetWrite::Rgb => vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B,
+                    g::TargetWrite::Keep => vk::ColorComponentFlags::empty(),
                 },
             })
             .collect();
@@ -1598,11 +1600,9 @@ impl RtGpu for RtVk {
         unsafe { self.ctx.device.cmd_dispatch(cb, groups[0], groups[1], groups[2]) };
     }
 
-    fn render(&mut self, pipeline: g::Pipeline, colors: &[g::Attachment], depth: Option<g::DepthAttachment>, draws: &[g::Draw]) {
-        let pipe = self.pipelines[pipeline.0 as usize].info.clone();
-        assert_eq!(pipe.bind_point, vk::PipelineBindPoint::GRAPHICS, "rt_vk: render with compute pipeline {}", pipe.label);
+    fn render_steps(&mut self, colors: &[g::Attachment], depth: Option<g::DepthAttachment>, steps: &[(g::Pipeline, &[g::Draw])]) {
         let mut images: Vec<g::Image> = colors.iter().map(|c| c.image).chain(depth.map(|d| d.image)).collect();
-        for d in draws {
+        for d in steps.iter().flat_map(|s| s.1) {
             Self::images_of(d.binds, &mut images);
         }
         self.barrier(&images);
@@ -1656,26 +1656,31 @@ impl RtGpu for RtVk {
             );
             self.ctx.device.cmd_set_scissor(cb, 0, &[area]);
             self.ctx.device.cmd_set_blend_constants(cb, &[0.0; 4]);
-            self.ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe.raw);
         }
-        let mut bound = vec![None; pipe.groups.len()];
-        for d in draws {
-            self.bind_groups(&pipe, d.binds, &mut bound);
-            if pipe.vertex_stride > 0 {
-                let (b, off) = d.vertices.unwrap_or_else(|| panic!("rt_vk: {}: draw without vertices", pipe.label));
-                // SAFETY: `cb` is recording inside the render pass; the buffer is live.
-                unsafe { self.ctx.device.cmd_bind_vertex_buffers(cb, 0, &[self.buffer(b).buf.raw], &[off]) };
-            }
-            match d.indices {
-                Some((b, off)) => {
-                    // SAFETY: as above; every set and the vertex buffer are bound.
-                    unsafe {
-                        self.ctx.device.cmd_bind_index_buffer(cb, self.buffer(b).buf.raw, off, vk::IndexType::UINT32);
-                        self.ctx.device.cmd_draw_indexed(cb, d.count, 1, 0, 0, 0);
-                    }
+        for &(pipeline, draws) in steps {
+            let pipe = self.pipelines[pipeline.0 as usize].info.clone();
+            assert_eq!(pipe.bind_point, vk::PipelineBindPoint::GRAPHICS, "rt_vk: render with compute pipeline {}", pipe.label);
+            // SAFETY: `cb` is recording inside the render pass.
+            unsafe { self.ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe.raw) };
+            let mut bound = vec![None; pipe.groups.len()];
+            for d in draws {
+                self.bind_groups(&pipe, d.binds, &mut bound);
+                if pipe.vertex_stride > 0 {
+                    let (b, off) = d.vertices.unwrap_or_else(|| panic!("rt_vk: {}: draw without vertices", pipe.label));
+                    // SAFETY: `cb` is recording inside the render pass; the buffer is live.
+                    unsafe { self.ctx.device.cmd_bind_vertex_buffers(cb, 0, &[self.buffer(b).buf.raw], &[off]) };
                 }
-                // SAFETY: as above.
-                None => unsafe { self.ctx.device.cmd_draw(cb, d.count, 1, 0, 0) },
+                match d.indices {
+                    Some((b, off)) => {
+                        // SAFETY: as above; every set and the vertex buffer are bound.
+                        unsafe {
+                            self.ctx.device.cmd_bind_index_buffer(cb, self.buffer(b).buf.raw, off, vk::IndexType::UINT32);
+                            self.ctx.device.cmd_draw_indexed(cb, d.count, 1, 0, 0, 0);
+                        }
+                    }
+                    // SAFETY: as above.
+                    None => unsafe { self.ctx.device.cmd_draw(cb, d.count, 1, 0, 0) },
+                }
             }
         }
         // SAFETY: matches the begin above.

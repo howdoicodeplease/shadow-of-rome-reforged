@@ -12,5 +12,12 @@ stores in it.
 Try a list without building: `SOR_RT_RELIGHT_FILE=list.txt`. `fire` lines are
 flames from the game's own light list. `lamp` lines are placed by the solver
 where the stored light needs a source, or by hand (`MORE` in `list.py`).
+At night outdoors `MOON` in `list.py` replaces the solver's sky and sun with a
+moon (`moon` line: as `sun`, with softer shadows) and a bluish sky.
 All of it brighter or darker: `BRIGHTNESS` in `rt/relight.rs`; one area: its
 `gain` line.
+
+`mirror` lines (`MIRROR` in `list.py`) name polished floors. The game has no
+reflections: under such a floor it keeps an upside-down copy of the room and
+draws the stone half see-through over it. With ray tracing on that stone is
+solid, and lamps under it (they lit only the copy) are left out.

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use sor_gs::draw::NativeCtx;
 use sor_gs::LocalMemory;
 use sor_native::backend::{Backend, TargetViews};
-use sor_native::items::{Camera, Item, Mat4, Material, MeshKey, ModelMesh, ModelSet, PlanarShadows, StageMesh, StageSet, TexRef};
+use sor_native::items::{Blend, Camera, Item, Mat4, Material, MeshKey, ModelMesh, ModelSet, PlanarShadows, StageMesh, StageSet, TexRef};
 
 use crate::{Batch, Renderer};
 
@@ -191,10 +191,14 @@ pub(crate) mod efx;
 pub(crate) mod smoke;
 #[path = "native_water.rs"]
 mod water;
+#[path = "native_candles.rs"]
+pub(crate) mod candles;
 #[path = "native_foliage.rs"]
 pub(crate) mod foliage;
 #[path = "native_relief.rs"]
 pub(crate) mod relief;
+#[path = "native_seams.rs"]
+pub(crate) mod seams;
 
 /// The native host's state inside the renderer.
 #[derive(Default)]
@@ -244,7 +248,7 @@ pub(crate) struct NativeScene {
     /// Realistic blood on the ground (`set_blood_decals`).
     blood_decals: bool,
     /// Strand hair shading (`set_strand_hair`).
-    hair: bool,
+    pub(crate) hair: bool,
     /// Meshes a mod has a detailed version or a look of, so the switches
     /// can swap them back and forth.
     hd: HashMap<MeshKey, HdEntry>,
@@ -255,8 +259,12 @@ pub(crate) struct NativeScene {
     pub(crate) held: HashMap<u64, std::sync::Arc<sor_native::crowd::Texture>>,
     /// Foliage wind and grass (`foliage`).
     foliage: foliage::Foliage,
+    /// Wall candles with a real shape (`native_candles.rs`).
+    pub(crate) candles: candles::Candles,
     /// Real 3D walls and ground (`relief`).
     pub(crate) relief: relief::ReliefMeshes,
+    /// Natural ground without hard joins (`texture_edges`).
+    pub(crate) seams: seams::Seams,
     /// The texture table of the native frame being drawn
     /// (`sor_native::textab`: the game's textures loaded once from its
     /// files); `None` with it off.
@@ -438,12 +446,14 @@ impl Renderer {
             be.forget_meshes(keys);
         }
         self.ground_forget(keys);
+        self.candles_forget(keys);
         self.scene.pending.retain(|(k, _)| !keys.contains(k));
         self.scene.pending_stage.retain(|(k, _)| !keys.contains(k));
         // A detailed mesh still being read for a forgotten key is dropped.
         for k in keys {
             self.scene.hd_loader.forget(k);
             self.scene.relief.forget(k);
+            self.scene.seams.forget(k);
         }
         static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *TRACE.get_or_init(|| std::env::var_os("SOR_MESH_FORGET_TRACE").is_some()) {
@@ -454,9 +464,12 @@ impl Renderer {
 
     /// Level meshes a native frame sends with it (each once).
     pub(crate) fn native_stage_uploads(&mut self, uploads: &mut Vec<(MeshKey, StageMesh)>) {
+        let keys: Vec<MeshKey> = uploads.iter().map(|u| u.0).collect();
+        self.candles_forget(&keys);
         for (k, m) in uploads.iter() {
             self.scene.foliage.note(*k, m);
             self.scene.relief.forget(k);
+            self.scene.seams.forget(k);
         }
         if let Some(r) = self.scene.rhi.as_mut() {
             for (k, m) in uploads.iter() {
@@ -527,6 +540,7 @@ impl Renderer {
         self.hd_take_finished();
         self.scene.tex_prep.pump(frame);
         self.scene.relief_end_frame(frame);
+        self.scene.seams_end_frame();
         if std::env::var_os("SOR_RENDER_STATS").is_some() {
             if let Some(line) = self.scene.loads.stats_line() {
                 eprintln!("{line}, texture prep waiting {}", self.scene.tex_prep.busy());
@@ -875,7 +889,11 @@ impl Renderer {
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
-            d.material.depth_write = !p.zmsk;
+            // The see-through share of a soft edge (`alpha_fail`) keeps the
+            // depth behind it: written there, whatever lay under the empty
+            // end of a hair layer was lost to ray tracing and to anything
+            // drawn later.
+            d.material.depth_write = !p.zmsk && !d.material.alpha_fail;
             let tex0 = match d.material.texture {
                 Some(TexRef::Gs { tex0, .. }) => Some(tex0),
                 _ => None,
@@ -985,22 +1003,36 @@ impl Renderer {
         let wgpu_too = !rhi;
         let foliage_on = foliage::enabled();
         let relief_on = self.relief_on();
+        let seams_on = self.seams_on();
+        // The game's textures of a part's groups, before a pack's.
+        let mut ids: Vec<Option<u64>> = Vec::new();
+        let game_id = |m: &Material| if let Some(TexRef::Native(id)) = m.texture { Some(id) } else { None };
         let mut heights: Vec<Option<Option<std::sync::Arc<sor_native::relief::Relief>>>> = Vec::new();
         crate::prof::step("level: ask packs");
         self.prefetch_packs(set.draws.iter().flat_map(|d| d.groups.iter()), ctx, mem);
+        // Wall candles: groups drawn as meshes of their own (index, content
+        // id, the group's texture as the game has it).
+        let mut holders: Vec<(usize, u64, Option<TexRef>)> = Vec::new();
+        let mut candles: Vec<sor_native::items::StageDraw> = Vec::new();
         for d in &set.draws {
             let mut d = d.clone();
+            let game_camera = d.camera;
             p.view(&mut d.camera);
             if d.part.part & sor_native::items::STAGE_UNSEEN != 0 {
                 if self.rt_enabled() {
                     heights.clear();
+                    ids.clear();
                     for m in &mut d.groups {
                         let tex0 = if let Some(TexRef::Gs { tex0, .. }) = m.texture { Some(tex0) } else { None };
                         self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
+                        ids.push(game_id(m));
                         heights.push(match (relief_on, tex0) {
                             (true, Some(tex0)) => self.relief_height(m, tex0, ctx, mem),
                             _ => Some(None),
                         });
+                    }
+                    if seams_on {
+                        self.scene.seams_meet(&d, &ids, frame, false);
                     }
                     let mut none = Vec::new();
                     if !relief_on || !self.scene.relief_apply(&d, &heights, [p.tw as f32, p.th as f32], frame, wgpu_too, &mut none, &mut unseen) {
@@ -1010,10 +1042,13 @@ impl Renderer {
                 continue;
             }
             heights.clear();
+            ids.clear();
             let in_relief = relief_on && self.scene.relief.live(&d.mesh);
-            for m in &mut d.groups {
+            holders.clear();
+            for (g, m) in d.groups.iter_mut().enumerate() {
                 heights.push(Some(None));
-                m.depth_write = !p.zmsk;
+                ids.push(None);
+                m.depth_write = !p.zmsk && !m.alpha_fail;
                 // FOGCOL as the GS has it at the mark (the model's
                 // first-trans block comes before its parts).
                 if m.fog.is_some() {
@@ -1034,17 +1069,38 @@ impl Renderer {
                 let game = m.texture;
                 crate::prof::step("level: game texture");
                 let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
+                *ids.last_mut().expect("just pushed") = game_id(m);
                 // A shadow the game paints on the level, where ray tracing
                 // casts the real one: left out like an unresolved group.
                 if matches!(m.texture, Some(TexRef::Native(id)) if sor_native::rt::relight::painted_shadow(id)) {
                     m.texture = game;
                     continue;
                 }
+                // A polished floor the game draws see-through over an
+                // upside-down copy of the room: solid stone where rays
+                // reflect in it. Its second pass (alpha test failed) would
+                // only draw it again.
+                if !matches!(m.blend, Blend::Opaque) && matches!(m.texture, Some(TexRef::Native(id)) if sor_native::rt::relight::solid_floor(id)) {
+                    if m.alpha_fail {
+                        m.texture = game;
+                        continue;
+                    }
+                    m.blend = Blend::Opaque;
+                    m.alpha_ref = None;
+                    m.depth_write = true;
+                }
                 if let (true, Some(tex0)) = (relief_on, tex0) {
                     crate::prof::step("level: 3D wall heights");
                     let h = self.relief_height(m, tex0, ctx, mem);
                     *heights.last_mut().expect("just pushed") = h;
                 }
+                let holder = match m.texture {
+                    Some(TexRef::Native(id)) if drawn && self.scene.hd_on && sor_native::candles::holder(id).is_some() => {
+                        holders.push((g, id, game));
+                        true
+                    }
+                    _ => false,
+                };
                 if let (true, Some(tex0)) = (drawn, tex0) {
                     crate::prof::step("level: ray tracing maps");
                     self.rt_pack_maps(tex0, ctx, mem);
@@ -1059,7 +1115,7 @@ impl Renderer {
                         Some((t.width, t.height, t.texels.to_vec()))
                     });
                 }
-                if drawn && depth > 0.0 && !(in_relief && relief::takes_relief(m)) {
+                if drawn && !holder && depth > 0.0 && !(in_relief && relief::takes_relief(m)) {
                     if let Some(tex0) = tex0 {
                         crate::prof::step("level: parallax");
                         self.parallax_for(m, tex0, ctx, mem, frame, wgpu_too, depth);
@@ -1073,19 +1129,34 @@ impl Renderer {
                 }
             }
             crate::prof::step("level: rest");
+            for (g, id, game) in holders.drain(..) {
+                if let Some(c) = self.scene.candle_draw(&d, g, id, &game_camera, wgpu_too) {
+                    candles.push(c);
+                    d.groups[g].texture = game;
+                }
+            }
             if d.groups.iter().all(|m| matches!(m.texture, Some(TexRef::Gs { .. }))) {
                 continue;
             }
             parts.push((d.part, d.camera.ws));
+            if seams_on {
+                self.scene.seams_meet(&d, &ids, frame, true);
+            }
             if relief_on {
                 let to = if self.rt_enabled() { &mut unseen } else { &mut Vec::new() };
                 if self.scene.relief_apply(&d, &heights, [p.tw as f32, p.th as f32], frame, wgpu_too, &mut out.draws, to) {
                     continue;
                 }
             }
+            let over = if seams_on { self.scene.seams_over(&d) } else { None };
             out.draws.push(d);
+            out.draws.extend(over);
         }
-        if !out.draws.is_empty() {
+        if seams_on {
+            crate::prof::step("level: ground joins");
+            self.scene.seams_pump(frame);
+        }
+        if !out.draws.is_empty() || !candles.is_empty() {
             if let Some((j, cut)) = self.taa_frame_parts(&parts) {
                 self.scene.backend_begin_frame(j, cut);
             }
@@ -1099,6 +1170,7 @@ impl Renderer {
                 crate::prof::step("level: foliage");
                 self.scene.foliage_apply(&mut out, frame, wgpu_too);
             }
+            out.draws.append(&mut candles);
             let cam = out.draws.first().map(|d| d.camera);
             self.photo_note(p.key, p.zkey, cam.as_ref(), None);
             crate::prof::step("level: record");

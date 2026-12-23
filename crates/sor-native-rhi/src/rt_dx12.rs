@@ -86,14 +86,14 @@ use sor_native::rt::gpu::*;
 pub(crate) fn compute_pso(ctx: &Context, p: &crate::pipe_memo::dx::Prepared) -> Result<(ID3D12PipelineState, dxr::RootLayout), String> {
     let rl = dxr::root_signature(ctx, &p.groups, false).map_err(|e| e.to_string())?;
     let cs = &p.code[0];
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(rl.root.clone())),
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() },
         ..Default::default()
     };
     // SAFETY: `desc` and the bytecode live through the call; the device is
     // free-threaded (ID3D12Device methods may be called from any thread).
-    let pso: rhi_dx12::windows::core::Result<ID3D12PipelineState> = unsafe { ctx.device.CreateComputePipelineState(&desc) };
+    let pso: rhi_dx12::windows::core::Result<ID3D12PipelineState> = unsafe { rhi_dx12::pso_cache::compute(&ctx.device, &mut desc) };
     // The description held one reference to the root signature.
     drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
     let pso = pso.map_err(|e| format!("CreateComputePipelineState: {e}"))?;
@@ -1343,8 +1343,9 @@ impl RtGpu for RtDx12 {
         Ok(self.add_pipe(label, pso, rl, groups, true, 0, None))
     }
 
-    fn raster_pipeline(&mut self, d: &RasterDesc) -> Pipeline {
+    fn raster_pipeline_writes(&mut self, d: &RasterDesc, writes: &[TargetWrite]) -> Pipeline {
         let label = d.label;
+        assert_eq!(d.targets.len(), writes.len(), "rt_dx12: {label}: one write per target");
         let p = crate::pipe_memo::dx::prepare(d.wgsl, &[(Stage::Vertex, d.vs), (Stage::Fragment, d.fs)], self.ctx.info.shader_model_minor)
             .unwrap_or_else(|e| panic!("rt_dx12: {label}: {e}"));
         let groups = p.groups.clone();
@@ -1370,20 +1371,20 @@ impl RtGpu for RtDx12 {
         let mut blend = D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: true.into(), ..Default::default() };
         let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
         assert!(d.targets.len() <= 8, "rt_dx12: {label}: more than 8 colour targets");
-        for (i, t) in d.targets.iter().enumerate() {
+        for (i, (t, w)) in d.targets.iter().zip(writes).enumerate() {
             let rt = &mut blend.RenderTarget[i];
-            rt.BlendEnable = false.into();
+            let over = *w == TargetWrite::Blend;
+            rt.BlendEnable = over.into();
             rt.LogicOp = D3D12_LOGIC_OP_NOOP;
-            rt.SrcBlend = D3D12_BLEND_ONE;
-            rt.DestBlend = D3D12_BLEND_ZERO;
+            (rt.SrcBlend, rt.DestBlend) = if over { (D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA) } else { (D3D12_BLEND_ONE, D3D12_BLEND_ZERO) };
             rt.BlendOp = D3D12_BLEND_OP_ADD;
             rt.SrcBlendAlpha = D3D12_BLEND_ONE;
-            rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+            rt.DestBlendAlpha = if over { D3D12_BLEND_INV_SRC_ALPHA } else { D3D12_BLEND_ZERO };
             rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-            rt.RenderTargetWriteMask = if t.write_alpha {
-                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8
-            } else {
-                (D3D12_COLOR_WRITE_ENABLE_RED.0 | D3D12_COLOR_WRITE_ENABLE_GREEN.0 | D3D12_COLOR_WRITE_ENABLE_BLUE.0) as u8
+            rt.RenderTargetWriteMask = match w {
+                TargetWrite::All | TargetWrite::Blend => D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                TargetWrite::Rgb => (D3D12_COLOR_WRITE_ENABLE_RED.0 | D3D12_COLOR_WRITE_ENABLE_GREEN.0 | D3D12_COLOR_WRITE_ENABLE_BLUE.0) as u8,
+                TargetWrite::Keep => 0,
             };
             rtv_formats[i] = dxgi(t.format);
         }
@@ -1412,7 +1413,7 @@ impl RtGpu for RtDx12 {
             }
             None => D3D12_DEPTH_STENCIL_DESC::default(),
         };
-        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(rl.root.clone())),
             VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr() as *const _, BytecodeLength: vs.len() },
             PS: D3D12_SHADER_BYTECODE { pShaderBytecode: fs.as_ptr() as *const _, BytecodeLength: fs.len() },
@@ -1432,7 +1433,7 @@ impl RtGpu for RtDx12 {
             ..Default::default()
         };
         // SAFETY: every struct, array and bytecode above lives through the call.
-        let pso: rhi_dx12::windows::core::Result<ID3D12PipelineState> = unsafe { self.ctx.device.CreateGraphicsPipelineState(&desc) };
+        let pso: rhi_dx12::windows::core::Result<ID3D12PipelineState> = unsafe { rhi_dx12::pso_cache::graphics(&self.ctx.device, &mut desc) };
         drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
         let pso = pso.unwrap_or_else(|e| panic!("rt_dx12: {label}: CreateGraphicsPipelineState: {e}"));
         self.add_pipe(label, pso, rl, groups, false, d.vertex_stride, d.depth)
@@ -1557,35 +1558,40 @@ impl RtGpu for RtDx12 {
         unsafe { list.Dispatch(groups[0], groups[1], groups[2]) };
     }
 
-    fn render(&mut self, pipeline: Pipeline, colors: &[Attachment], depth: Option<DepthAttachment>, draws: &[Draw]) {
+    fn render_steps(&mut self, colors: &[Attachment], depth: Option<DepthAttachment>, steps: &[(Pipeline, &[Draw])]) {
         let list = self.must_record("render");
-        let pi = pipeline.0 as usize;
-        let (label, compute, pdepth, stride) = {
-            let p = &self.pipes[pi];
-            (p.label.clone(), p.compute, p.depth, p.vertex_stride)
-        };
-        assert!(!compute, "rt_dx12: {label} is not a raster pipeline");
+        let Some(&(first, _)) = steps.first() else { return };
+        let label = self.pipes[first.0 as usize].label.clone();
         let mut needs = Needs::default();
         for c in colors {
             needs.add(Key::Img(c.image.0), D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
-        let depth = match (pdepth, depth) {
-            (Some(z), Some(d)) => {
-                needs.add(Key::Img(d.image.0), if z.write { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { D3D12_RESOURCE_STATE_DEPTH_READ });
-                Some(d)
-            }
-            (Some(_), None) => panic!("rt_dx12: {label} tests depth but the pass has no depth attachment"),
-            (None, _) => None,
-        };
-        for d in draws {
-            self.bind_needs(&self.pipes[pi], d.binds, &mut needs);
-            if let (true, Some((b, _))) = (stride > 0, d.vertices) {
-                needs.add(Key::Buf(b.0), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-            }
-            if let Some((b, _)) = d.indices {
-                needs.add(Key::Buf(b.0), D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        // Depth is writable when any step writes it; a step that only tests
+        // it may do so in that state too.
+        let (mut tests, mut writes) = (false, false);
+        for &(pipeline, draws) in steps {
+            let p = &self.pipes[pipeline.0 as usize];
+            assert!(!p.compute, "rt_dx12: {} is not a raster pipeline", p.label);
+            tests |= p.depth.is_some();
+            writes |= p.depth.is_some_and(|z| z.write);
+            for d in draws {
+                self.bind_needs(p, d.binds, &mut needs);
+                if let (true, Some((b, _))) = (p.vertex_stride > 0, d.vertices) {
+                    needs.add(Key::Buf(b.0), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+                }
+                if let Some((b, _)) = d.indices {
+                    needs.add(Key::Buf(b.0), D3D12_RESOURCE_STATE_INDEX_BUFFER);
+                }
             }
         }
+        let depth = match (tests, depth) {
+            (true, Some(d)) => {
+                needs.add(Key::Img(d.image.0), if writes { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { D3D12_RESOURCE_STATE_DEPTH_READ });
+                Some(d)
+            }
+            (true, None) => panic!("rt_dx12: {label} tests depth but the pass has no depth attachment"),
+            (false, _) => None,
+        };
         self.barriers(&list, &needs);
 
         let rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = colors
@@ -1615,56 +1621,60 @@ impl RtGpu for RtDx12 {
             list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: size[0] as f32, Height: size[1] as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         }
-        // Pipeline, heaps and root signature once; per draw only the groups
-        // whose binds changed get a new table (most draws of a pass share
-        // all but their per-object group). SOR_RT_DX12_TABLES=draw: every
-        // group every draw (the old way).
-        self.bind_pipeline(&list, pi, &[]);
-        let groups = std::mem::take(&mut self.pipes[pi].groups);
-        let mut last: Vec<Option<(usize, D3D12_GPU_DESCRIPTOR_HANDLE)>> = vec![None; groups.len()];
-        let every = tables_every_draw();
-        for (di, d) in draws.iter().enumerate() {
-            for (gi, (g, param)) in groups.iter().enumerate() {
-                let same = !every
-                    && last[gi].is_some_and(|(pd, _)| {
-                        let mine = d.binds.iter().filter(|b| b.group == g.group);
-                        let theirs = draws[pd].binds.iter().filter(|b| b.group == g.group);
-                        mine.eq(theirs)
-                    });
-                if same {
-                    continue;
-                }
-                let t = self.write_group(&label, g, d.binds);
-                // SAFETY: recording list with this pipeline's root
-                // signature bound; the table is in the bound heap.
-                unsafe { list.SetGraphicsRootDescriptorTable(*param, t) };
-                last[gi] = Some((di, t));
-            }
-            // SAFETY: recording list with the raster pipeline, its tables
-            // and targets bound; buffers live and in their states.
-            unsafe {
-                if let (true, Some((b, off))) = (stride > 0, d.vertices) {
-                    let buf = self.buffers.get(b.0);
-                    list.IASetVertexBuffers(
-                        0,
-                        Some(&[D3D12_VERTEX_BUFFER_VIEW { BufferLocation: buf.res.address() + off, SizeInBytes: (buf.size - off) as u32, StrideInBytes: stride }]),
-                    );
-                }
-                match d.indices {
-                    Some((b, off)) => {
-                        let buf = self.buffers.get(b.0);
-                        list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
-                            BufferLocation: buf.res.address() + off,
-                            SizeInBytes: (buf.size - off) as u32,
-                            Format: DXGI_FORMAT_R32_UINT,
-                        }));
-                        list.DrawIndexedInstanced(d.count, 1, 0, 0, 0);
+        for &(pipeline, draws) in steps {
+            let pi = pipeline.0 as usize;
+            let (label, stride) = (self.pipes[pi].label.clone(), self.pipes[pi].vertex_stride);
+            // Pipeline, heaps and root signature once; per draw only the groups
+            // whose binds changed get a new table (most draws of a pass share
+            // all but their per-object group). SOR_RT_DX12_TABLES=draw: every
+            // group every draw (the old way).
+            self.bind_pipeline(&list, pi, &[]);
+            let groups = std::mem::take(&mut self.pipes[pi].groups);
+            let mut last: Vec<Option<(usize, D3D12_GPU_DESCRIPTOR_HANDLE)>> = vec![None; groups.len()];
+            let every = tables_every_draw();
+            for (di, d) in draws.iter().enumerate() {
+                for (gi, (g, param)) in groups.iter().enumerate() {
+                    let same = !every
+                        && last[gi].is_some_and(|(pd, _)| {
+                            let mine = d.binds.iter().filter(|b| b.group == g.group);
+                            let theirs = draws[pd].binds.iter().filter(|b| b.group == g.group);
+                            mine.eq(theirs)
+                        });
+                    if same {
+                        continue;
                     }
-                    None => list.DrawInstanced(d.count, 1, 0, 0),
+                    let t = self.write_group(&label, g, d.binds);
+                    // SAFETY: recording list with this pipeline's root
+                    // signature bound; the table is in the bound heap.
+                    unsafe { list.SetGraphicsRootDescriptorTable(*param, t) };
+                    last[gi] = Some((di, t));
+                }
+                // SAFETY: recording list with the raster pipeline, its tables
+                // and targets bound; buffers live and in their states.
+                unsafe {
+                    if let (true, Some((b, off))) = (stride > 0, d.vertices) {
+                        let buf = self.buffers.get(b.0);
+                        list.IASetVertexBuffers(
+                            0,
+                            Some(&[D3D12_VERTEX_BUFFER_VIEW { BufferLocation: buf.res.address() + off, SizeInBytes: (buf.size - off) as u32, StrideInBytes: stride }]),
+                        );
+                    }
+                    match d.indices {
+                        Some((b, off)) => {
+                            let buf = self.buffers.get(b.0);
+                            list.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                                BufferLocation: buf.res.address() + off,
+                                SizeInBytes: (buf.size - off) as u32,
+                                Format: DXGI_FORMAT_R32_UINT,
+                            }));
+                            list.DrawIndexedInstanced(d.count, 1, 0, 0, 0);
+                        }
+                        None => list.DrawInstanced(d.count, 1, 0, 0),
+                    }
                 }
             }
+            self.pipes[pi].groups = groups;
         }
-        self.pipes[pi].groups = groups;
     }
 
     fn copy_image(&mut self, src: Image, dst: Image) {

@@ -232,6 +232,17 @@ impl ModeHooks {
     }
 }
 
+/// Fight Each Other: whether the round is over, and who won it (`None`:
+/// both fell at once). Those who dropped out of an online game (`away`, a
+/// bit each) do not count: they take no damage, so the round would never
+/// end. Alone, nobody fights.
+fn round_over(down: &[bool], away: u8) -> Option<Option<u8>> {
+    let here = (0..down.len()).filter(|&k| away & 1 << k == 0);
+    let mut standing = here.clone().filter(|&k| !down[k]);
+    let first = standing.next();
+    (here.count() > 1 && standing.next().is_none()).then_some(first.map(|k| k as u8))
+}
+
 impl ModeHooks {
     /// Fight Each Other, once a frame: a player down ends the round; after
     /// a pause both stand up again at full life, back at their marks.
@@ -288,11 +299,10 @@ impl ModeHooks {
             }
             return;
         }
-        let standing: Vec<usize> = (0..n).filter(|&k| !crate::coop::is_down(g, p[k])).collect();
-        if standing.len() > 1 {
+        let down: Vec<bool> = p[..n].iter().map(|&w| crate::coop::is_down(g, w)).collect();
+        let Some(winner) = round_over(&down, crate::coop::AWAY.load(std::sync::atomic::Ordering::Relaxed)) else {
             return;
-        }
-        let winner = standing.first().map(|&k| k as u8);
+        };
         if let Some(w) = winner {
             s.score[w as usize] += 1;
             if s.score[w as usize] >= ROUNDS_TO_WIN {
@@ -647,4 +657,25 @@ pub fn install(m: &mut crate::Machine) -> ModeHandle {
         .get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()))
         .add(Box::new(ModeHooks { st: st.clone(), saved_mask: Vec::new(), saved_lock: Vec::new() }));
     st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds_without_those_who_left() {
+        let (up, down) = (false, true);
+        assert_eq!(round_over(&[up, up, up], 0), None);
+        assert_eq!(round_over(&[up, down, up], 0), None);
+        assert_eq!(round_over(&[up, down, down], 0), Some(Some(0)));
+        assert_eq!(round_over(&[down, down], 0), Some(None));
+        // Player 3 has left, standing where they stood.
+        assert_eq!(round_over(&[up, up, up], 0b100), None);
+        assert_eq!(round_over(&[down, up, up], 0b100), Some(Some(1)));
+        // The first host has left.
+        assert_eq!(round_over(&[up, up, down], 0b001), Some(Some(1)));
+        // Everyone else has left: no rounds alone.
+        assert_eq!(round_over(&[up, up, up], 0b110), None);
+    }
 }

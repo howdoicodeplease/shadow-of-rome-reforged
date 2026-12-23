@@ -23,7 +23,8 @@ struct Params {
     // off), w: fog scale fs.
     misc: vec4<f32>,
     // x: bit 0 back-face test, bit 1 lit, bit 2 clipping, bit 3 light in
-    // shadow-receiver tags (sor_native::items::SHADOW_MERGE); y: textured, z:
+    // shadow-receiver tags (sor_native::items::SHADOW_MERGE), bits 7..10 and
+    // 16..31 natural ground (sor_native::seams); y: textured, z:
     // tfx, w: tcc.
     flags: vec4<u32>,
     // rgb: FOGCOL (0..255); w: 1 when the part is fogged (PRIM.FGE).
@@ -61,6 +62,14 @@ struct VOut {
     @location(5) @interpolate(linear) pq: vec3<f32>,
 };
 
+// sor_native::seams: flags.x bits.
+const HIDE_U: u32 = 128u;
+const HIDE_V: u32 = 256u;
+const OVERLAY: u32 = 512u;
+const DARK_HIGH: u32 = 1024u;
+// Share of the way to the eye an overlay's depth is taken nearer.
+const OVERLAY_NEAR: f32 = 3e-4;
+
 fn outside(k: vec4<f32>) -> bool {
     return any(abs(k.xyz) > vec3(abs(k.w)));
 }
@@ -96,6 +105,8 @@ struct Rec {
     p: vec3<f32>,
     col: vec3<f32>,
     uv: vec2<f32>,
+    // How much of a ground overlay shows (sor_native::seams).
+    part: f32,
 };
 
 // Smallest clip w a clipped piece keeps (reference.rs CLIP_MIN_W).
@@ -157,6 +168,7 @@ fn cut(p: Rec, q: Rec, pl: u32) -> Rec {
     r.p = (q.p - p.p) * t + p.p;
     r.col = (q.col - p.col) * t + p.col;
     r.uv = (q.uv - p.uv) * t + p.uv;
+    r.part = (q.part - p.part) * t + p.part;
     return r;
 }
 
@@ -177,7 +189,9 @@ fn back_facing(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, parity: bool) -> boo
 }
 
 // The GS vertex of an object-space point (reference.rs `stage_gs`).
-fn gs_vertex(pos: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, no_fog: bool) -> VOut {
+fn gs_vertex(r: Rec, rgb: vec3<f32>, no_fog: bool) -> VOut {
+    let pos = r.p;
+    let uv = r.uv;
     var o: VOut;
     let p = vec4(pos, 1.0);
     let s = P.ws * p;
@@ -200,6 +214,13 @@ fn gs_vertex(pos: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, no_fog: bool) -> VOu
         // surface point, so the ray tracing composite can divide it out
         // (the PS2 spread it across the screen, which bends it).
         o.color = vec4(rgb * q, P.misc.x);
+    }
+    if ((P.flags.x & OVERLAY) != 0u) {
+        // On the ground it lies on: as seen a little nearer to the eye.
+        let e = eye_object();
+        let n = P.ws * vec4(mix(pos, e.xyz, OVERLAY_NEAR), 1.0);
+        o.pos.z = clamp(n.z / n.w * P.misc.y, 0.0, 1.0);
+        o.color.a = r.part;
     }
     o.stq = vec3(uv * q, q);
     o.pq = pos * q;
@@ -249,6 +270,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
         recs[c].p = v.pos;
         recs[c].col = rgb;
         recs[c].uv = vec2(f32(v.uv & 0xffffu), f32(v.uv >> 16u)) / 4096.0;
+        recs[c].part = f32(v.rgbf >> 26u) / 63.0 * 1.26;
         flags[c] = clip_flags(recs[c].k);
     }
     // flags.x bit 5: the mirrored sense (stage[11]/[12], water reflection).
@@ -264,7 +286,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
             return dropped();
         }
         let r = recs[corner];
-        return gs_vertex(r.p, r.uv, r.col, false);
+        return gs_vertex(r, r.col, false);
     }
     if ((flags[0] & flags[1] & flags[2]) != 0u) {
         return dropped();
@@ -329,9 +351,9 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     // A piece cut only by the band keeps the strip's colour and fog
     // handling; one the VU clipped is drawn as its clipper emits it.
     if (!any_out) {
-        return gs_vertex(r.p, r.uv, r.col, false);
+        return gs_vertex(r, r.col, false);
     }
-    return gs_vertex(r.p, r.uv, clamp(r.col, vec3(0.0), vec3(255.0)), true);
+    return gs_vertex(r, clamp(r.col, vec3(0.0), vec3(255.0)), true);
 }
 
 // The eye in object space: the point the clip matrix sends to x = y = w = 0.
@@ -350,6 +372,58 @@ fn eye_object() -> vec4<f32> {
 
 // Longest texture repeat (world units, ~cm) the relief depth scales with.
 const MAX_REPEAT: f32 = 200.0;
+
+// Natural ground (sor_native::seams): how high it is at uv, from its
+// brightness at 128 texels a repeat; about -0.5..0.5 round its mean. `wide`:
+// a pixel's width there in repeats (what is finer would only flicker).
+fn ground_height(uv: vec2<f32>, wide: f32) -> f32 {
+    let lod = log2(max(f32(textureDimensions(tex).x) * max(wide, 1.0 / 128.0), 1.0));
+    let c = textureSampleLevel(tex, samp, uv, lod).rgb;
+    let mean = f32((P.flags.x >> 16u) & 0xffu);
+    let spread = max(f32(P.flags.x >> 24u) * 0.5, 1.0);
+    let h = (dot(c, vec3(1.0 / 3.0)) * 255.0 - mean) / (4.0 * spread);
+    return select(h, -h, (P.flags.x & DARK_HIGH) != 0u);
+}
+
+// Whether the ground half a repeat on (height `b`) shows instead of the
+// one here (`a`), `f` into the repeat: always at its border, never further
+// than 0.12 from it, between by which is higher.
+fn ground_other(f: f32, a: f32, b: f32) -> bool {
+    let near = 1.0 - min(f, 1.0 - f) / 0.12;
+    return near > 0.0 && near + clamp((b - a) * 0.6, -0.5, 0.5) > 0.5;
+}
+
+// Where to look up ground whose repeats' borders do not show (xy), and the
+// height there (z).
+fn ground_along_u(uv: vec2<f32>, wide: f32) -> vec3<f32> {
+    let h = ground_height(uv, wide);
+    if ((P.flags.x & HIDE_U) != 0u) {
+        let on = uv + vec2(0.5, 0.0);
+        let k = ground_height(on, wide);
+        if (ground_other(fract(uv.x), h, k)) {
+            return vec3(on, k);
+        }
+    }
+    return vec3(uv, h);
+}
+
+fn ground_uv(uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> vec3<f32> {
+    let wide = sqrt(length(du1) * length(du2));
+    let g = ground_along_u(uv, wide);
+    if ((P.flags.x & HIDE_V) != 0u) {
+        let k = ground_along_u(uv + vec2(0.0, 0.5), wide);
+        if (ground_other(fract(uv.y), g.z, k.z)) {
+            return k;
+        }
+    }
+    return g;
+}
+
+// How much of a ground overlay covers what it lies on: `part` from its
+// vertices, `h` its height here.
+fn overlay_alpha(part: f32, h: f32) -> f32 {
+    return clamp((part + clamp(h * 0.6, -0.5, 0.5) - 0.5) * 10.0 + 0.5, 0.0, 1.0);
+}
 
 // The relief height (texture alpha, 1 = surface) at uv, bilinear from the
 // top level with wrapping (parallax textures always repeat), whatever the
@@ -456,17 +530,26 @@ fn vertex_light(i: VOut) -> vec4<f32> {
 // Output convention shared with sor-render: rgb / 255, alpha / 128.
 fn shade(i: VOut) -> vec4<f32> {
     var c = vertex_light(i);
+    var shows = 1.0;
     if (P.flags.y != 0u) {
-        let uv0 = i.stq.xy / i.stq.z;
+        var uv0 = i.stq.xy / i.stq.z;
+        let du1 = dpdx(uv0);
+        let du2 = dpdy(uv0);
+        let ground = (P.flags.x & (HIDE_U | HIDE_V | OVERLAY)) != 0u;
+        if (ground) {
+            let g = ground_uv(uv0, du1, du2);
+            uv0 = g.xy;
+            shows = overlay_alpha(c.a, g.z);
+        }
         var t: vec4<f32>;
         if (P.jitter.w > 0.0) {
-            let du1 = dpdx(uv0);
-            let du2 = dpdy(uv0);
             let r = parallax(i, uv0, du1, du2);
             t = textureSampleGrad(tex, samp, r.xy, du1, du2) * 255.0;
             // Alpha carries the height: the texture is opaque. Crevices
             // darken a little (light reaches less of them).
             t = vec4(t.rgb * mix(0.78, 1.0, r.z), 128.0);
+        } else if (ground) {
+            t = textureSampleGrad(tex, samp, uv0, du1, du2) * 255.0;
         } else {
             t = textureSample(tex, samp, uv0) * 255.0;
         }
@@ -497,6 +580,9 @@ fn shade(i: VOut) -> vec4<f32> {
     // AFAIL = RGB_ONLY's second pass: only the pixels that failed.
     if (P.misc.z <= -2.0 && c.a >= -2.0 - P.misc.z) {
         discard;
+    }
+    if ((P.flags.x & OVERLAY) != 0u) {
+        return vec4(c.rgb / 255.0, shows);
     }
     var a = c.a;
     // Shadow overlap merge (PC option): the vertex light (the level's

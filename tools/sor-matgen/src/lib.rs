@@ -268,6 +268,9 @@ struct Rule {
     metal: Option<f32>,
     sss: Option<f32>,
     relief: Option<f32>,
+    /// The way hair runs in the picture, radians (0 across, a quarter turn
+    /// down): a box that is all hair.
+    strand: Option<f32>,
 }
 
 impl Overrides {
@@ -313,6 +316,7 @@ impl Overrides {
                 metal: None,
                 sss: None,
                 relief: None,
+                strand: None,
             };
             for kv in r {
                 let (k, v) = kv
@@ -324,7 +328,8 @@ impl Overrides {
                     "metal" | "metallic" => rule.metal = Some(v),
                     "sss" => rule.sss = Some(v),
                     "relief" => rule.relief = Some(v),
-                    _ => return Err(err("key must be roughness, metal, sss or relief")),
+                    "strand" => rule.strand = Some(v.to_radians()),
+                    _ => return Err(err("key must be roughness, metal, sss, relief or strand")),
                 }
             }
             o.rules.entry(id).or_default().push(rule);
@@ -585,9 +590,15 @@ pub fn build(
         // A hair box marks where the hair is painted: what in it is smooth
         // (forehead, temples, cheeks: no streaks, little detail) keeps its
         // own class, the streaky rest is hair, with the strand direction
-        // for strand hair shading.
+        // for strand hair shading. Only skin (or what passes for it: leather,
+        // cloth): smooth hair taken for gold or metal shone and had dark
+        // smudges. A box with a `strand` direction is hair all over.
         let hair_box = rule.is_some_and(|r| r.class == Class::Hair);
-        let skin_in_box = hair_box && coherence[i] < 0.3 && std[i] < 0.045;
+        let skin_in_box = hair_box
+            && rule.is_some_and(|r| r.strand.is_none())
+            && coherence[i] < 0.3
+            && std[i] < 0.045
+            && matches!(auto().0, Class::Skin | Class::Leather | Class::Cloth);
         let (class, params) = match rule {
             Some(_) if skin_in_box => auto(),
             Some(rule) => {
@@ -633,7 +644,17 @@ pub fn build(
             set.normal
                 .push(((c * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
-        set.normal.push(if hair_box && !skin_in_box && class == Class::Hair { hair_flow(flow[i], w, h) } else { 255 });
+        // Along the given direction where the paint is too smooth to tell or
+        // says something else (borders, lit bands).
+        let strand = match rule.and_then(|r| r.strand) {
+            Some(s) => {
+                let given = s - std::f32::consts::FRAC_PI_2;
+                let off = (flow[i] - given + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::PI) - std::f32::consts::FRAC_PI_2;
+                if coherence[i] > 0.6 && off.abs() < 0.35 { given + off } else { given }
+            }
+            None => flow[i],
+        };
+        set.normal.push(if hair_box && !skin_in_box && class == Class::Hair { hair_flow(strand, w, h) } else { 255 });
         let hgt = 0.5 + (derived.height_map[i] - 0.5) * s.min(1.5);
         set.height_map.push(unit(hgt));
 
@@ -688,8 +709,10 @@ pub fn hair_flow(angle: f32, w: usize, h: usize) -> u8 {
     if phi < 0.0 {
         phi += std::f32::consts::PI;
     }
-    if phi >= std::f32::consts::PI {
-        phi -= std::f32::consts::PI;
+    // Just short of half a turn is as good as 0: side by side, the two ends
+    // of the range filter to the angle across them.
+    if phi >= std::f32::consts::PI - 0.16 {
+        phi = 0.0;
     }
     ((phi / std::f32::consts::PI * 254.0).round() as u32).min(254) as u8
 }
@@ -1118,6 +1141,22 @@ pub fn preview_classes(set: &MaterialSet) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    /// A hair box with a `strand` direction is hair all over and runs that
+    /// way, whatever is painted; without one, smooth parts stay skin.
+    #[test]
+    fn strand_boxes_are_all_hair() {
+        let (w, h) = (32, 32);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|_| [200, 150, 110, 255]).collect();
+        let o = Overrides::parse("0000000000000007 = hair strand=90").unwrap();
+        let m = build(7, w, h, &rgba, Kind::Character, &o);
+        assert!(m.class.iter().all(|c| *c == Class::Hair));
+        assert!(m.normal.chunks_exact(4).all(|t| t[3] == 127), "{:?}", &m.normal[..8]);
+        assert!(m.metal.iter().all(|v| *v == 0));
+        let o = Overrides::parse("0000000000000007 = hair").unwrap();
+        let m = build(7, w, h, &rgba, Kind::Character, &o);
+        assert!(m.class.iter().all(|c| *c != Class::Hair));
+    }
+
     #[test]
     fn hair_flow_runs_across_the_stripes() {
         // Vertical stripes: luminance changes along x, strands run along v.

@@ -55,7 +55,8 @@ pub enum Kind {
     BloomGlow = 15,
     ColorCorrection = 16,
     HeatHaze = 17,
-    /// Water ripples drawn over the picture.
+    /// The game's water: tint, ripples and bending of what is under it.
+    /// In some places (the forest stream) all there is of the water.
     Water = 18,
     ProceduralMist = 19,
     /// Blend from one picture to another (character switch). Never switched.
@@ -126,9 +127,10 @@ impl Kind {
     }
 
     /// Whether switching it off is safe: the base pass feeds the others,
-    /// and the cross fade is how the character switch changes pictures.
+    /// the cross fade is how the character switch changes pictures, and the
+    /// water is part of the level: without it a stream is a dry bed.
     pub fn switchable(self) -> bool {
-        !matches!(self, Kind::Base | Kind::CrossFade)
+        !matches!(self, Kind::Base | Kind::CrossFade | Kind::Water)
     }
 
     fn bit(self) -> u32 {
@@ -226,6 +228,9 @@ mod tests {
         h.set_off(Kind::DepthOfField, true);
         assert!(!h.is_off(Kind::Base));
         assert!(!h.is_off(Kind::CrossFade));
+        // Effect 18 is the stream itself, not something drawn over it.
+        h.set_off(Kind::Water, true);
+        assert!(!h.is_off(Kind::Water));
         assert!(h.is_off(Kind::DepthOfField));
         h.set_off(Kind::DepthOfField, false);
         assert!(!h.is_off(Kind::DepthOfField));

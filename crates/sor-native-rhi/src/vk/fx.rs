@@ -220,7 +220,7 @@ impl VkNative {
                     None => continue,
                 },
             };
-            if !self.fx.as_mut().expect("made above").pipeline(ctx, &self.tex_set, r.key) {
+            if !self.fx.as_mut().expect("made above").pipeline(ctx, &self.parts.tex_set, r.key) {
                 continue;
             }
             let set0 = self.alloc_set(Kind3::Fx);
@@ -251,7 +251,7 @@ impl VkNative {
         // Realistic blood and smoke, after the item's other draws.
         let Some(depth_view) = depth_view else { return };
         for r in &prepared.decals {
-            if !self.fx.as_mut().expect("made above").decal_pipeline(ctx, &self.tex_set, r.kind) {
+            if !self.fx.as_mut().expect("made above").decal_pipeline(ctx, &self.parts.tex_set, r.kind) {
                 continue;
             }
             let view = match r.tex {

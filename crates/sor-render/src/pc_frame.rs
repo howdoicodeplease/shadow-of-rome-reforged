@@ -370,12 +370,16 @@ impl Renderer {
                     // weaker, the wide picture's maps) is kept that way for
                     // frames between ticks.
                     use crate::effects;
-                    if (self.settings.effects != effects::Effects::ALL_ON && effects::classify(d).is_some_and(|e| !self.settings.effects.on(e)))
-                        || (!self.settings.effects.on(effects::Effect::Haze) && crate::wide::is_haze(d, self.display.0 as f32))
-                    {
+                    if self.settings.effects != effects::Effects::ALL_ON && effects::classify(d).is_some_and(|e| !self.settings.effects.on(e)) {
                         continue;
                     }
                     let mut d = std::borrow::Cow::Borrowed(d);
+                    if !self.settings.effects.on(effects::Effect::Haze) {
+                        let Some(x) = crate::wide::without_haze(&d, self.display.0 as f32, self.efx.idx.contains(&i)) else { continue };
+                        if let std::borrow::Cow::Owned(x) = x {
+                            d = std::borrow::Cow::Owned(x);
+                        }
+                    }
                     if let Some(e) = effects::classify(&d).filter(|&e| self.settings.effect_strength[e as usize] != 1.0) {
                         d = std::borrow::Cow::Owned(effects::with_strength(&d, e, self.settings.effect_strength[e as usize]));
                     }
@@ -1391,6 +1395,7 @@ impl Renderer {
                         self.gmark(&mut enc, "sky");
                         self.world_fx_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "world fx");
+                        self.candles_run(&mut enc, &mut b, ctx, mem);
                         self.embers_run(&mut enc, &mut b, ctx, mem);
                         self.atmos_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "atmosphere");

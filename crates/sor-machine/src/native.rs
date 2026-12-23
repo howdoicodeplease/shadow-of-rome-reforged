@@ -40,6 +40,7 @@ pub mod lights;
 pub mod blood;
 pub mod cloth;
 pub mod crowd;
+pub mod street;
 pub(crate) mod frame;
 mod fx;
 pub mod hud;
@@ -337,6 +338,8 @@ pub struct Capture {
     cloth: cloth::ClothPass,
     /// Detailed crowd (`crowd`): 3D spectators on the near crowd cards.
     crowd: crowd::CrowdPass,
+    /// Its other half: the crowds of streets and squares.
+    street: street::StreetPass,
     /// Claimed packet lines of this frame's and the last frame's items
     /// whose vertex data the front end skips (`elide_ok`): their `ref`
     /// payloads need not be captured (`sor_platform::hw::Elide`).
@@ -381,6 +384,7 @@ impl Capture {
             bodies: bodies::Bodies::default(),
             cloth: cloth::ClothPass::default(),
             crowd: crowd::CrowdPass::default(),
+            street: street::StreetPass::default(),
             elide: Vec::new(),
             elide_dirty: false,
             elide_sent: 0,
@@ -604,6 +608,7 @@ impl Capture {
                 }
                 Mesh::Stage(m) => {
                     self.crowd.note_stage(k, &m);
+                    self.street.note_stage(k, &m);
                     self.items.stage_uploads.push((k, m))
                 }
             }
@@ -647,7 +652,10 @@ impl Capture {
             use crate::slow_parts::time;
             time("cloth", || self.cloth.apply(&mut self.items, ram));
             time("bodies", || self.bodies.apply(&mut self.items, ram));
-            time("crowd", || self.crowd.apply(&mut self.items, ram));
+            time("crowd", || {
+                self.crowd.apply(&mut self.items, ram);
+                self.street.apply(&mut self.items, lights::area(ram));
+            });
             if lights::enabled() {
                 let log = env_set!("SOR_LIGHTS_LOG") && self.frame % 120 == 0;
                 self.items.lights = time("lights", || lights::read(ram, log));

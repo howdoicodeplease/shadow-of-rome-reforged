@@ -252,6 +252,12 @@ pub struct CrowdPass {
     /// Level meshes as sent (cards are found in them), with the frame they
     /// were last drawn in.
     stage: HashMap<MeshKey, (Arc<StageMesh>, u64)>,
+    /// Those of the arena, kept for good: a level mesh is sent once, not
+    /// again on a later visit (the stands stayed flat after 20 s away).
+    keep: HashSet<MeshKey>,
+    /// Whether the last frame was in the arena, and since when.
+    inside: bool,
+    since: u64,
     cards: HashMap<(MeshKey, usize), Arc<Vec<Card>>>,
     load: Load,
     /// Frame the meshes and textures were last sent in.
@@ -366,6 +372,9 @@ impl Default for CrowdPass {
     fn default() -> Self {
         CrowdPass {
             stage: HashMap::new(),
+            keep: HashSet::new(),
+            inside: false,
+            since: 0,
             cards: HashMap::new(),
             load: Load::Idle,
             sent: None,
@@ -538,12 +547,31 @@ impl CrowdPass {
         }
     }
 
+    /// Lets go of the level meshes long unseen, but for the arena's.
+    fn tidy_levels(&mut self, now: u64, arena: bool) {
+        if arena && !self.inside {
+            self.since = now;
+        }
+        // Those sent just before the arena, while it loaded, are its too.
+        if (now % 300 == 0 && arena) || (self.inside && !arena) {
+            let since = self.since;
+            self.keep.extend(self.stage.iter().filter(|(_, (_, last))| *last + 1200 >= since).map(|(k, _)| *k));
+        }
+        self.inside = arena;
+        if now % 300 == 0 {
+            let keep = &self.keep;
+            self.stage.retain(|k, (_, last)| *last + 1200 >= now || keep.contains(k));
+        }
+    }
+
     fn run(&mut self, frame: &mut NativeFrame, ram: &Ram) {
         self.frame += 1;
         let now = self.frame;
+        let area = rd32(ram, AREA_NO) & 0xffff;
+        let arena = ARENA_STAGES.contains(&(area >> 4));
+        self.tidy_levels(now, arena);
         if now % 300 == 0 {
-            self.stage.retain(|_, (_, last)| *last + 1200 >= now);
-            let live: HashSet<MeshKey> = self.stage.keys().copied().collect();
+            let live: HashSet<MeshKey> = self.stage.iter().filter(|(_, (_, last))| *last + 1200 >= now).map(|(k, _)| *k).collect();
             self.cards.retain(|(k, _), _| live.contains(k));
             let gone = &mut self.gone;
             self.flats.retain(|k, f| {
@@ -566,8 +594,7 @@ impl CrowdPass {
         // The Colosseum only (stage 7: its areas 0x70-0x7f): elsewhere
         // pictures of the same size are tents, roofs and the distant
         // Colosseum, not spectators.
-        let area = rd32(ram, AREA_NO) & 0xffff;
-        if !enabled() || !ARENA_STAGES.contains(&(area >> 4)) {
+        if !enabled() || !arena {
             self.chosen.clear();
             // Out of the arena: its people and cut stands are let go.
             if mesh_forget() && !(self.card_meshes.is_empty() && self.flats.is_empty()) {
@@ -1031,6 +1058,31 @@ impl CrowdPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_visit_still_has_the_stands() {
+        let mut p = CrowdPass::default();
+        let key = |addr| MeshKey { addr, generation: 1 };
+        let go = |p: &mut CrowdPass, frames: u64, arena: bool| {
+            for _ in 0..frames {
+                p.frame += 1;
+                p.tidy_levels(p.frame, arena);
+            }
+        };
+        p.note_stage(key(1), &StageMesh::default()); // another level's
+        go(&mut p, 3000, false);
+        p.note_stage(key(2), &StageMesh::default()); // while the arena loads
+        go(&mut p, 50, false);
+        go(&mut p, 5, true);
+        p.note_stage(key(3), &StageMesh::default());
+        go(&mut p, 40, true);
+        go(&mut p, 100, false);
+        p.note_stage(key(4), &StageMesh::default());
+        go(&mut p, 5000, false);
+        let mut left: Vec<u32> = p.stage.keys().map(|k| k.addr).collect();
+        left.sort();
+        assert_eq!(left, [2, 3]);
+    }
 
     #[test]
     fn spread_resend_sends_each_once_per_window() {

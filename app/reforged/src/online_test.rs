@@ -9,9 +9,28 @@
 //! to go back for late input), print the session's numbers every 5 s
 //! ("online test: ..."), and quit SECONDS after the game started. Changes
 //! no save or setting file.
+//!
+//! `SOR_ONLINE_TEST_PLAYERS=N` (host, also `--play-test`'s `friend
+//! online`): begins once N players sit in the lobby (2 unless given).
+//! `SOR_ONLINE_TEST_NAME`: this side's name. `SOR_ONLINE_TEST_BLIND=1`:
+//! the shared game is not drawn (many copies on one PC, at full speed).
+//! `SOR_ONLINE_TEST_QUIT=S`: S seconds into the game, a side that hosts
+//! by then (also one that took over) pauses and picks Quit, and begins
+//! again from the lobby.
 
 use sor_platform::pad::PadInput;
 use std::time::Instant;
+
+/// Players the host waits for before it begins (tests).
+pub fn players_wanted() -> usize {
+    std::env::var("SOR_ONLINE_TEST_PLAYERS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(2, crate::online::SEATS)
+}
+
+/// The shared game is played but not drawn (tests).
+pub fn blind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SOR_ONLINE_TEST_BLIND").is_some())
+}
 
 pub struct OnlineTest {
     pub host: bool,
@@ -26,6 +45,8 @@ pub struct OnlineTest {
     pub ticks_card: u64,
     /// Join: a snapshot this side loads first (its own game; at 10 s).
     pub own: Option<String>,
+    /// `SOR_ONLINE_TEST_QUIT`.
+    quit: Option<f64>,
 }
 
 impl OnlineTest {
@@ -51,6 +72,7 @@ impl OnlineTest {
             ticks: 0,
             ticks_card: 0,
             own: parts.get(4).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            quit: std::env::var("SOR_ONLINE_TEST_QUIT").ok().and_then(|v| v.parse().ok()),
         })
     }
 
@@ -73,11 +95,24 @@ impl OnlineTest {
         }
     }
 
+    /// The host's way out of the game: pause, up to the last row (Quit),
+    /// yes. `None`: not now.
+    pub fn quit_pad(&self) -> Option<u16> {
+        use crate::input::btn;
+        let t = self.since.elapsed().as_secs_f64() - self.quit?;
+        if self.phase != 2 || !(0.0..8.0).contains(&t) {
+            return None;
+        }
+        let taps = [(0.5, 0.4, btn::START), (2.5, 0.1, btn::UP), (3.5, 0.1, btn::CROSS), (5.0, 0.1, btn::DOWN), (6.0, 0.1, btn::CROSS)];
+        Some(taps.iter().find(|&&(at, held, _)| (at..at + held).contains(&t)).map_or(0, |&(_, _, b)| b))
+    }
+
     /// This side's scripted pad for the next tick: walks in a direction
     /// that changes now and then, sometimes attacks.
     pub fn pad(&mut self, mut p: PadInput) -> PadInput {
         self.ticks += 1;
-        let seed = if self.host { 0x9e37_79b9u64 } else { 0x85eb_ca6bu64 };
+        // (Each friend has a port of their own on one PC.)
+        let seed = if self.host { 0x9e37_79b9u64 } else { 0x85eb_ca6bu64 + u64::from(self.port.unwrap_or(0)) };
         let span = if self.host { 37 } else { 53 };
         let k = self.ticks / span;
         let r = (k.wrapping_add(seed)).wrapping_mul(0x2545_f491_4f6c_dd1d);

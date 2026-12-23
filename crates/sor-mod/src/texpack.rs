@@ -96,7 +96,7 @@ impl Plan {
     fn run(&self, parallel: bool) -> Option<Arc<Replacement>> {
         match &self.colour {
             Some((path, set)) => match load_files(Some(path), self.extra.as_ref(), parallel) {
-                (Some(Ok((w, h, mut texels))), mut maps) if w > 0 && h > 0 => {
+                (Some(Ok((mut w, mut h, mut texels))), mut maps) if w > 0 && h > 0 => {
                     // Sets 3.. are looks (3 + look bit index): each its own salt, so
                     // two looks of one texture never share a GPU copy.
                     let mut id = self.id ^ if *set >= 3 { LOOK_SALT.rotate_left(*set as u32) } else { SET_SALT[*set] };
@@ -105,6 +105,10 @@ impl Plan {
                         if matches!(*set, 1 | 2) && self.game.0 > 0 {
                             let (ow, oh, ref orig) = self.game;
                             crate::edges::anchor_colour_edges(&mut texels, w as usize, h as usize, orig, ow as usize, oh as usize);
+                            let (sky, game) = ((w as usize, h as usize, &texels[..]), (ow as usize, oh as usize, &orig[..]));
+                            if let Some(sky) = crate::moon::repair(self.id, sky, game) {
+                                (w, h, texels) = sky;
+                            }
                         }
                         id ^= EDGE_SALT;
                     }

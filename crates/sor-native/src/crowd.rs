@@ -347,7 +347,7 @@ pub struct Card {
 /// The strips (runs) of `mesh`'s group `group`: vertex ranges, each
 /// starting where a strip restarts (two restart flags in a row after a
 /// vertex that closed a triangle).
-fn runs(mesh: &StageMesh, group: usize) -> Vec<(u32, u32)> {
+pub(crate) fn runs(mesh: &StageMesh, group: usize) -> Vec<(u32, u32)> {
     let start: u32 = mesh.groups.iter().take(group).sum();
     let Some(&count) = mesh.groups.get(group) else { return Vec::new() };
     let vs = &mesh.vertices;

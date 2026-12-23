@@ -34,7 +34,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::gpu::{
     uniform, Attachment, Bind, Buffer, BufferUsage, ColorTarget, Compare, DepthAttachment, DepthState, Draw, Format, Image, ImageDesc, ImageUsage, Pipeline,
-    RasterDesc, Res, RtGpu, Sampler, VertexAttr, VertexFormat,
+    RasterDesc, Res, RtGpu, Sampler, TargetWrite, VertexAttr, VertexFormat,
 };
 use super::{
     invert, mul, pixel_from_world, world_from_pixel, AlbedoImage, RtFrameInput, RtInstance, RtLight, RtLightKind, RtMesh, RtQuality, RtScene, RtSettings,
@@ -274,7 +274,8 @@ struct PreDraw {
     model: Mat4,
     params: [f32; 4],
     /// Texture-pack maps: map slot (-1 none), which maps (bits: 1 normal,
-    /// 2 roughness, 4 metal, 8 ao), 0, 0.
+    /// 2 roughness, 4 metal, 8 ao), 1 when the texture clamps to its edge
+    /// (else it repeats), 0.
     maps: [f32; 4],
     _pad: [f32; 40],
 }
@@ -746,6 +747,8 @@ pub struct GameRt {
     /// [`Self::set_wetness`]) and which way world y is up (+1 / -1, kept
     /// from the last camera that showed it).
     wet: u8,
+    /// Strand hair under path tracing ([`Self::set_strand_hair`]).
+    strand_hair: bool,
     up: f32,
     view: Option<RtView>,
     quality: RtQuality,
@@ -771,6 +774,9 @@ pub struct GameRt {
     /// Frames skinned (`skin_cache` ages).
     skin_frame: u64,
     stage_src: HashMap<MeshKey, StageMesh>,
+    /// Textures that are natural ground ([`crate::seams::GROUNDS`] row), by
+    /// the id they are drawn with; empty while its joins are left alone.
+    pub grounds: HashMap<u64, u8>,
     /// Relief meshes, instead of `stage_src` ([`Self::add_relief_mesh`]).
     relief_src: HashMap<MeshKey, std::sync::Arc<PreparedStage>>,
     /// Relief meshes to build in the next traced frame, before one draws
@@ -867,6 +873,9 @@ pub const EFFECT_RAYS: u8 = 3;
 struct PtState {
     view: PtView,
     pre_pipeline: Pipeline,
+    /// An alpha-blended part's solid texels, then the thin ones' colour.
+    solid_pipeline: Pipeline,
+    blend_pipeline: Pipeline,
     comp_pipeline: Pipeline,
     pre_frame_buf: Buffer,
     comp_buf: Buffer,
@@ -897,6 +906,9 @@ struct ModelCall {
     skinned: Option<u32>,
     first: u32,
     count: u32,
+    /// Alpha-blended (hair, fringes): the path tracer's prepass blends its
+    /// colour over what is behind it.
+    blend: bool,
 }
 
 /// This frame's camera, lights and prepass draws ([`GameRt::collect`]).
@@ -933,6 +945,13 @@ struct Frame {
 fn opaque_blend_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("SOR_RT_BLEND_CUT").is_ok_and(|v| v == "0"))
+}
+
+/// `SOR_RT_SOFT_HAIR=0`: alpha-blended model parts have hard edges under
+/// path tracing (before Dec 23).
+fn soft_hair_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_SOFT_HAIR").map_or(true, |v| v != "0"))
 }
 
 /// Alpha-tested draws cut in the prepass and level groups traced as
@@ -1460,7 +1479,9 @@ pub fn prepare_maps(maps: &[PackMap]) -> Option<PreparedMaps> {
     let (mut rs, mut ms) = (0u64, 0u64);
     for i in 0..n {
         let nt = normal.map_or(0x00ff_8080, |m| at(m, i));
-        a[i * 4..i * 4 + 4].copy_from_slice(&[nt as u8, (nt >> 8) as u8, (nt >> 16) as u8, 255]);
+        // Alpha: which way hair runs, 255 where there is none.
+        let strand = normal.map_or(255, |_| (nt >> 24) as u8);
+        a[i * 4..i * 4 + 4].copy_from_slice(&[nt as u8, (nt >> 8) as u8, (nt >> 16) as u8, strand]);
         let r = rough.map_or(204, |m| at(m, i) as u8);
         let me = metal.map_or(0, |m| at(m, i) as u8);
         let o = ao.map_or(255, |m| at(m, i) as u8);
@@ -1515,6 +1536,7 @@ impl GameRt {
                 VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 },
                 VertexAttr { location: 1, format: VertexFormat::Float32x3, offset: 12 },
                 VertexAttr { location: 2, format: VertexFormat::Float32x2, offset: 24 },
+                VertexAttr { location: 3, format: VertexFormat::Unorm8x4, offset: 32 },
             ],
             targets: &[ColorTarget { format: PREPASS_NORMAL_FORMAT, write_alpha: true }, ColorTarget { format: Format::Rgba8Unorm, write_alpha: true }],
             // The GS keeps the larger Z.
@@ -1550,6 +1572,7 @@ impl GameRt {
         GameRt {
             vol: None,
             wet: 0,
+            strand_hair: false,
             up: 1.0,
             vol_pipeline: None,
             vol_buf: None,
@@ -1569,6 +1592,7 @@ impl GameRt {
             gskin_on: super::skin::on(),
             skin_frame: 0,
             stage_src: HashMap::new(),
+            grounds: HashMap::new(),
             relief_src: HashMap::new(),
             relief_new: Vec::new(),
             stages: HashMap::new(),
@@ -1812,6 +1836,12 @@ impl GameRt {
     /// (`rt_wetness` in pbr.wgsl, twin of sor-render `wetness_at`).
     pub fn set_wetness(&mut self, level: u8) {
         self.wet = level.min(3);
+    }
+
+    /// Strand hair (F1 > Display > Strand hair) under path tracing: hair
+    /// texels get single strands and their broken highlight.
+    pub fn set_strand_hair(&mut self, on: bool) {
+        self.strand_hair = on;
     }
 
     /// Sets the preset. Off drops the per-view targets and history (their
@@ -2297,6 +2327,8 @@ impl GameRt {
         let Some(mesh) = self.stage_src.get(&key) else { return false };
         let strip = reference::stage_strip(mesh);
         let paint = self.relight.is_some_and(|a| a.paint);
+        // Drawn in the prepass only, never traced.
+        let overlay = crate::seams::is_overlay(key);
         let mut pre: Vec<PreVertex> = Vec::new();
         let mut groups = Vec::with_capacity(mesh.groups.len());
         for g in 0..mesh.groups.len() as u32 {
@@ -2312,7 +2344,7 @@ impl GameRt {
                     // Baked light: 0x80 = 1.0 on the PS2.
                     let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
                     verts.push(RtVertex::new(v.pos, n, uv, [c(v.rgbf[0]), c(v.rgbf[1]), c(v.rgbf[2]), 255]));
-                    let mut light = [v.rgbf[0], v.rgbf[1], v.rgbf[2], 255];
+                    let mut light = [v.rgbf[0], v.rgbf[1], v.rgbf[2], if overlay { crate::seams::weight_alpha(v.rgbf[3]) } else { 255 }];
                     if paint {
                         // Only its brightness is light.
                         light[..3].fill(v.rgbf[0].max(v.rgbf[1]).max(v.rgbf[2]));
@@ -2326,7 +2358,7 @@ impl GameRt {
             }
             let count = pre.len() as u32 - first;
             let skey = if count >= 3 { hash64(&[mesh_word(key), g as u64, 0x5747]) } else { 0 };
-            if skey != 0 {
+            if skey != 0 && !overlay {
                 let indices: Vec<u32> = (0..verts.len() as u32).collect();
                 if std::env::var("SOR_RT_DEBUG").as_deref() == Ok("2") {
                     eprintln!("rt debug2: level {:#x} group {g}: {}", mesh_word(key), tri_report(&|i| verts[i as usize].pos, &indices, 2000.0));
@@ -2938,7 +2970,7 @@ impl GameRt {
                                 draws.push(PreDraw {
                                     model: place,
                                     params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
-                                    maps: self.maps.params(tex),
+                                    maps: self.maps.params(tex, d.material.repeat),
                                     _pad: pad,
                                 });
                             }
@@ -2987,7 +3019,9 @@ impl GameRt {
                             let mesh: std::sync::Arc<dyn super::skin::SkinMesh> = std::sync::Arc::<ModelGeo>::clone(geo);
                             self.gskin.draw(d, &mesh, fill, motion)
                         });
-                        if opaque_blend {
+                        // Hundreds of street people: lit like everyone, but
+                        // not in the rays (as the flat ones they replace).
+                        if opaque_blend && !crate::street::is_street(d.mesh) {
                             let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
                             let opaque = self.tuning.force_opaque || cutout_free;
                             let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), geo.shape, tex, &|| skin_model(d, geo).0, indices) };
@@ -3043,12 +3077,14 @@ impl GameRt {
                                 pad = self.pt_pad(tex, false);
                                 pad[1] = if fill_on { 0.5 } else { 0.0 };
                             }
-                            model_calls.push(ModelCall { draw: draws.len() as u32, skinned: placed.map(|p| p.first_vertex), first, count: indices.len() as u32 });
+                            // (Without a texture layer it has no alpha to blend by.)
+                            let blend = pt && blend_cut && pad[0] >= 0.0 && soft_hair_on();
+                            model_calls.push(ModelCall { draw: draws.len() as u32, skinned: placed.map(|p| p.first_vertex), first, count: indices.len() as u32, blend });
                             self.cut_pad(&d.material, tex, &mut pad);
                             draws.push(PreDraw {
                                 model: identity,
                                 params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
-                                maps: self.maps.params(tex),
+                                maps: self.maps.params(tex, d.material.repeat),
                                 _pad: pad,
                             });
                         }
@@ -3088,7 +3124,7 @@ impl GameRt {
                     idx_total += n;
                     // In order with the model draws' vertices (`vjobs`).
                     vjobs.push(VJob::Ready { verts: wverts, idx: (0..n).collect() });
-                    model_calls.push(ModelCall { draw: draws.len() as u32, skinned: None, first, count: n });
+                    model_calls.push(ModelCall { draw: draws.len() as u32, skinned: None, first, count: n, blend: false });
                     draws.push(PreDraw {
                         model: identity,
                         params: [WATER_ROUGHNESS, 0.0, KIND_LEVEL, 0.5],
@@ -3138,6 +3174,17 @@ impl GameRt {
                             if skey == 0 || count == 0 {
                                 continue;
                             }
+                            if crate::seams::is_overlay(d.mesh) {
+                                let Some(TexRef::Native(id)) = m.texture else { continue };
+                                let mut pad = if pt { self.pt_pad(Some(id), true) } else { [0.0; 40] };
+                                if !self.ground_pad(id, true, &mut pad) {
+                                    continue;
+                                }
+                                let (_, rough, metal) = self.material(Some(id), true, false);
+                                stage_calls.push(StageCall { draw: draws.len() as u32, mesh: d.mesh, group: g, skip: 0, count });
+                                draws.push(PreDraw { model, params: [rough, metal, KIND_LEVEL, 0.0], maps: self.maps.params(Some(id), true), _pad: pad });
+                                continue;
+                            }
                             // A sky dome: big, and around the eye in all
                             // three directions (a floor or wall is not).
                             let inside = eye_local.is_some_and(|e| (0..3).all(|k| e[k] > grp.lo[k] && e[k] < grp.hi[k]));
@@ -3175,6 +3222,9 @@ impl GameRt {
                             let (pid, rough, metal) = self.material(tex, true, false);
                             let mask = if self.tuning.level_shadows || pt { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
                             let mut pad = if pt { self.pt_pad(tex, true) } else { [0.0; 40] };
+                            if let Some(id) = tex.filter(|_| m.repeat && !unseen) {
+                                self.ground_pad(id, false, &mut pad);
+                            }
                             // Alpha-tested groups (foliage): see-through
                             // texels neither block rays nor fill the prepass.
                             let cutout = self.cut_pad(&m, tex, &mut pad) && !self.tuning.force_opaque;
@@ -3220,7 +3270,7 @@ impl GameRt {
                                 draws.push(PreDraw {
                                     model,
                                     params: [rough, metal, kind, glows],
-                                    maps: self.maps.params(tex),
+                                    maps: self.maps.params(tex, m.repeat),
                                     _pad: pad,
                                 });
                             }
@@ -3653,6 +3703,19 @@ impl GameRt {
         true
     }
 
+    /// A natural ground texture (`pad[12..16]`, `seam` in the prepass
+    /// shaders). False: it is none, or has no layer to look its height up.
+    fn ground_pad(&mut self, id: u64, overlay: bool, pad: &mut [f32; 40]) -> bool {
+        let Some(&row) = self.grounds.get(&id) else { return false };
+        let g = &crate::seams::GROUNDS[row as usize];
+        let slot = self.albedo_slot(Some(id));
+        if slot < 0.0 {
+            return false;
+        }
+        pad[12..16].copy_from_slice(&[g.seam(overlay), g.mean, g.spread, slot]);
+        true
+    }
+
     /// The albedo layer of texture `tex` (-1: none, the draw uses its mean
     /// colour), marking it used this frame.
     fn albedo_slot(&mut self, tex: Option<u64>) -> f32 {
@@ -3736,6 +3799,7 @@ impl GameRt {
             return Some(b);
         }
         let mut out: Vec<PtVertex> = Vec::new();
+        let overlay = crate::seams::is_overlay(key);
         let empty = StageMesh::default();
         let mesh = if let Some(p) = self.relief_src.get(&key) {
             let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
@@ -3755,7 +3819,7 @@ impl GameRt {
                         normal: n,
                         uv: [v.uv[0] as f32 / 4096.0, v.uv[1] as f32 / 4096.0],
                         prev: v.pos,
-                        color: [c(v.rgbf[0]), c(v.rgbf[1]), c(v.rgbf[2]), 255],
+                        color: [c(v.rgbf[0]), c(v.rgbf[1]), c(v.rgbf[2]), if overlay { crate::seams::weight_alpha(v.rgbf[3]) } else { 255 }],
                     });
                 }
             }
@@ -3794,7 +3858,7 @@ impl GameRt {
             }
             None => {
                 let source = ptm::sources::game();
-                let pre_pipeline = gpu.raster_pipeline(&RasterDesc {
+                let pre = RasterDesc {
                     label: "pt prepass",
                     wgsl: &source,
                     vs: "vs_pt",
@@ -3816,7 +3880,16 @@ impl GameRt {
                     ],
                     // The GS keeps the larger Z.
                     depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::Greater, write: true }),
-                });
+                };
+                let pre_pipeline = gpu.raster_pipeline(&pre);
+                // Blended parts lie on each other: of two at one depth the
+                // later is on top, as the game draws them.
+                let at = |write| Some(DepthState { format: Format::Depth32Float, compare: Compare::GreaterEqual, write });
+                let (all, keep) = (TargetWrite::All, TargetWrite::Keep);
+                let blend_pipeline =
+                    gpu.raster_pipeline_writes(&RasterDesc { label: "pt prepass blend", fs: "fs_pt_blend", depth: at(false), ..pre }, &[keep, keep, TargetWrite::Blend, keep, keep]);
+                let solid_pipeline =
+                    gpu.raster_pipeline_writes(&RasterDesc { label: "pt prepass solid", fs: "fs_pt_solid", depth: at(true), ..pre }, &[all, all, TargetWrite::Blend, all, all]);
                 let comp_pipeline = gpu.raster_pipeline(&RasterDesc {
                     label: "pt composite",
                     wgsl: &source,
@@ -3831,6 +3904,8 @@ impl GameRt {
                 self.pt = Some(PtState {
                     view: PtView::new(gpu, size, settings),
                     pre_pipeline,
+                    blend_pipeline,
+                    solid_pipeline,
                     comp_pipeline,
                     pre_frame_buf: buffer(gpu, "pt pre frame", PT_PRE_FRAME_SIZE, BufferUsage::UNIFORM),
                     comp_buf: buffer(gpu, "pt composite", PT_COMP_SIZE, BufferUsage::UNIFORM),
@@ -3921,7 +3996,7 @@ impl GameRt {
                     pixel_from_world: pfw,
                     prev_pixel_from_world: prev,
                     size: [size[0] as f32, size[1] as f32, self.wet as f32, self.up],
-                    eye: [eye[0], eye[1], eye[2], 1.0],
+                    eye: [eye[0], eye[1], eye[2], self.strand_hair as u32 as f32],
                     key_light,
                     room_lo,
                     room_hi,
@@ -3975,12 +4050,15 @@ impl GameRt {
                 let grp = &self.stages[&key].groups[g];
                 calls.push(Draw { binds: &binds[k], vertices: Some((vbuf, (grp.first + skip) as u64 * PT_VERTEX_SIZE)), indices: None, count });
             }
-            for (k, &ModelCall { skinned, first, count, .. }) in model_calls.iter().enumerate() {
+            // Blended parts go last, in the game's order.
+            let mut soft: Vec<Draw> = Vec::new();
+            for (k, &ModelCall { skinned, first, count, blend, .. }) in model_calls.iter().enumerate() {
                 let (vertices, ibuf) = match skinned {
                     Some(v) => ((self.gskin.prepass(), v as u64 * PT_VERTEX_SIZE), self.gskin.indices()),
                     None => ((p.model_vbuf, 0), self.model_ibuf),
                 };
-                calls.push(Draw {
+                let to = if blend { &mut soft } else { &mut calls };
+                to.push(Draw {
                     binds: &binds[stage_calls.len() + k],
                     vertices: Some(vertices),
                     indices: Some((ibuf, first as u64 * 4)),
@@ -3997,8 +4075,12 @@ impl GameRt {
                     });
                 }
             }
-            gpu.render(
-                p.pre_pipeline,
+            let mut steps: Vec<(Pipeline, &[Draw])> = vec![(p.pre_pipeline, &calls)];
+            for d in soft.chunks(1) {
+                steps.push((p.solid_pipeline, d));
+                steps.push((p.blend_pipeline, d));
+            }
+            gpu.render_steps(
                 &[
                     Attachment { image: tg.normal, clear: Some([0.0, 0.0, 1.0, 0.0]) },
                     Attachment { image: tg.info, clear: Some([0.0; 4]) },
@@ -4007,7 +4089,7 @@ impl GameRt {
                     Attachment { image: p.motion, clear: Some([0.0; 4]) },
                 ],
                 Some(DepthAttachment { image: tg.depth, clear: Some(0.0) }),
-                &calls,
+                &steps,
             );
         }
 
@@ -4349,13 +4431,14 @@ impl MapStore {
     }
 
     /// `PreDraw.maps` for a draw with texture `tex` (marks its slot used).
-    fn params(&mut self, tex: Option<u64>) -> [f32; 4] {
+    fn params(&mut self, tex: Option<u64>, repeat: bool) -> [f32; 4] {
+        let clamp = !repeat as u32 as f32;
         match tex.and_then(|t| self.by_id.get(&t).copied().flatten()) {
             Some(mi) => {
                 self.last_used[mi.slot as usize] = self.frame;
-                [mi.slot as f32, mi.bits as f32, 0.0, 0.0]
+                [mi.slot as f32, mi.bits as f32, clamp, 0.0]
             }
-            None => [-1.0, 0.0, 0.0, 0.0],
+            None => [-1.0, 0.0, clamp, 0.0],
         }
     }
 }
@@ -4423,16 +4506,34 @@ pub(crate) fn step_since(name: &'static str, t: std::time::Instant) {
     });
 }
 
+/// The slowest ray-traced frame since [`take_slow_frame`] (ms, its line).
+static SLOWEST_FRAME: std::sync::Mutex<Option<(f64, String)>> = std::sync::Mutex::new(None);
+/// Ray tracing CPU work named in a kept slow frame.
+const SLOW_KEEP_MS: f64 = 6.0;
+
+/// The slowest slow ray-traced frame's line since the last call.
+pub fn take_slow_frame() -> Option<String> {
+    SLOWEST_FRAME.lock().unwrap_or_else(|e| e.into_inner()).take().map(|(_, l)| l)
+}
+
 /// Ends the frame's steps: printed when the frame was slow. Steps can lie
 /// inside each other (materials and micromaps inside draws).
 fn steps_frame(t0: std::time::Instant) {
     let Some(limit) = slow_ms() else { return };
     let total = t0.elapsed().as_secs_f64() * 1000.0;
     STEPS.with_borrow_mut(|v| {
-        if total >= limit {
+        let quiet = crate::slow_quiet();
+        if total >= if quiet { SLOW_KEEP_MS } else { limit } {
             v.sort_by(|a, b| b.1.total_cmp(&a.1));
             let l: Vec<String> = v.iter().filter(|e| e.1 >= 0.5).map(|e| format!("{} {:.1} (x{})", e.0, e.1, e.2)).collect();
-            eprintln!("ray tracing slow frame: {total:.1} ms cpu: {}", l.join(" "));
+            let line = format!("ray tracing slow frame: {total:.1} ms cpu: {}", l.join(" "));
+            if !quiet {
+                eprintln!("{line}");
+            }
+            let mut s = SLOWEST_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+            if s.as_ref().is_none_or(|(ms, _)| total > *ms) {
+                *s = Some((total, line));
+            }
         }
         v.clear();
     });

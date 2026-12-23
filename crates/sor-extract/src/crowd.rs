@@ -106,7 +106,7 @@ fn build(groups: &[hdmesh::Group], images: &[oim::Image], parts_of: &[usize]) ->
 
 /// `b` added after `a` as strips of their own (the first two vertices
 /// close no triangle with `a`'s last ones).
-fn append(a: &mut ModelMesh, b: &ModelMesh) {
+pub(crate) fn append(a: &mut ModelMesh, b: &ModelMesh) {
     let at = a.vertices.len();
     a.vertices.extend_from_slice(&b.vertices);
     a.batches.extend_from_slice(&b.batches);
@@ -325,7 +325,7 @@ fn made_id(base: u64, k: usize) -> u64 {
 /// Packs `textures` into one (rows of pictures, 4 texels of edge padding
 /// so filtering never reaches a neighbour); returns it and each picture's
 /// place (x, y, w, h) by id.
-fn atlas(textures: &[Texture]) -> (Texture, HashMap<u64, (u32, u32, u32, u32)>) {
+pub(crate) fn atlas(textures: &[Texture]) -> (Texture, HashMap<u64, (u32, u32, u32, u32)>) {
     const PAD: u32 = 4;
     const WIDTH: u32 = 2048;
     let mut order: Vec<&Texture> = textures.iter().collect();
@@ -359,7 +359,7 @@ fn atlas(textures: &[Texture]) -> (Texture, HashMap<u64, (u32, u32, u32, u32)>) 
 }
 
 /// `meshes` (one per picture) as one mesh on the atlas.
-fn onto_atlas(meshes: &[(ModelMesh, u64)], at: &HashMap<u64, (u32, u32, u32, u32)>, aw: u32, ah: u32) -> ModelMesh {
+pub(crate) fn onto_atlas(meshes: &[(ModelMesh, u64)], at: &HashMap<u64, (u32, u32, u32, u32)>, aw: u32, ah: u32) -> ModelMesh {
     let mut out = ModelMesh::default();
     for (m, id) in meshes {
         let Some(&(x, y, w, h)) = at.get(id) else { continue };

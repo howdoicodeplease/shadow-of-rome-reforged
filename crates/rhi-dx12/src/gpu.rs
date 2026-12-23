@@ -922,8 +922,11 @@ pub fn root_signature(ctx: &Context, params: &[RootParam], graphics: bool) -> Re
     }
     let blob: ID3DBlob = blob.ok_or_else(|| Error::Dx("D3D12SerializeRootSignature", "no blob".into()))?;
     // SAFETY: the blob is a serialized root signature of that size.
-    unsafe { ctx.device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())) }
-        .ctx("CreateRootSignature")
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+    // SAFETY: as above.
+    let root: ID3D12RootSignature = unsafe { ctx.device.CreateRootSignature(0, bytes) }.ctx("CreateRootSignature")?;
+    crate::pso_cache::note_root(&root, bytes);
+    Ok(root)
 }
 
 /// One vertex attribute.
@@ -972,7 +975,7 @@ pub fn graphics_pso(ctx: &Context, d: &GraphicsPso) -> Result<ID3D12PipelineStat
         blend.RenderTarget[i] = *b;
         formats[i] = *f;
     }
-    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         // SAFETY: borrowed COM pointer of the same layout; never released by
         // the struct (ManuallyDrop) and alive through the call.
         pRootSignature: unsafe { std::mem::transmute_copy(d.root) },
@@ -995,18 +998,18 @@ pub fn graphics_pso(ctx: &Context, d: &GraphicsPso) -> Result<ID3D12PipelineStat
         ..Default::default()
     };
     // SAFETY: every struct and array above lives through the call.
-    unsafe { ctx.device.CreateGraphicsPipelineState(&desc) }.ctx("CreateGraphicsPipelineState")
+    unsafe { crate::pso_cache::graphics(&ctx.device, &mut desc) }.ctx("CreateGraphicsPipelineState")
 }
 
 pub fn compute_pso(ctx: &Context, root: &ID3D12RootSignature, cs: &[u8]) -> Result<ID3D12PipelineState> {
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // SAFETY: as in `graphics_pso`.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() },
         ..Default::default()
     };
     // SAFETY: as above.
-    unsafe { ctx.device.CreateComputePipelineState(&desc) }.ctx("CreateComputePipelineState")
+    unsafe { crate::pso_cache::compute(&ctx.device, &mut desc) }.ctx("CreateComputePipelineState")
 }
 
 /// Timestamp queries.

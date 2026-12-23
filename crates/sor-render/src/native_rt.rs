@@ -695,6 +695,7 @@ impl Renderer {
         rt.set_jitter(jitter);
         rt.set_between(self.replay.alpha);
         rt.set_wetness(wet);
+        rt.set_strand_hair(self.scene.hair);
         rt.set_dynamic_lights(dyn_mode);
         rt.set_fire_flicker(flicker);
         rt.set_stable_lights(crate::embers::stable_lights_on());

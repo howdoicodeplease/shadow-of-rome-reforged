@@ -341,6 +341,7 @@ const FLAG_GI_HALF_CHECK: u32 = 2048;
 
 /// Second flag word (`counts3.w`, `pt_flag2`).
 const FLAG2_DI_EXACT: u32 = 1;
+const FLAG2_DI_MAIN: u32 = 32;
 const FLAG2_SHARC_LEAN: u32 = 2;
 const FLAG2_GI_QUARTER: u32 = 4;
 const FLAG2_GI_QUAD: u32 = 8;
@@ -356,7 +357,10 @@ const FLAG2_GI_TURN: u32 = 8;
 ///   and last frame's light picks add nothing, so they aren't read;
 /// - `SOR_PT_SHARC_LEAN`: settled radiance cache cells train on 1 in 16
 ///   hits instead of 1 in 4;
-/// - `SOR_PT_GI_QUAD`: bounce-light neighbours one per quarter of the disc.
+/// - `SOR_PT_GI_QUAD`: bounce-light neighbours one per quarter of the disc;
+/// - `SOR_PT_DI_MAIN`: in areas with real lights, a shadow ray for each
+///   pixel's own strongest light and one for the rest, instead of one for
+///   the first two lights of the area and one for the rest.
 ///
 /// `SOR_PT_GI_QUARTER=1` (off: about a fifth more noise) traces new bounce
 /// rays in a quarter of the blocks per frame instead of half.
@@ -365,7 +369,7 @@ fn flags2() -> u32 {
     *ENV.get_or_init(|| {
         let is = |name: &str, v: &str| std::env::var(name).is_ok_and(|x| x == v);
         let mut f = 0;
-        for (name, bit) in [("SOR_PT_DI_EXACT", FLAG2_DI_EXACT), ("SOR_PT_SHARC_LEAN", FLAG2_SHARC_LEAN), ("SOR_PT_GI_QUAD", FLAG2_GI_QUAD)] {
+        for (name, bit) in [("SOR_PT_DI_EXACT", FLAG2_DI_EXACT), ("SOR_PT_SHARC_LEAN", FLAG2_SHARC_LEAN), ("SOR_PT_GI_QUAD", FLAG2_GI_QUAD), ("SOR_PT_DI_MAIN", FLAG2_DI_MAIN)] {
             if !is(name, "0") {
                 f |= bit;
             }
@@ -586,7 +590,7 @@ fn warm_jobs() -> &'static [(String, Vec<super::gpu::WarmEntry>)] {
             (sources::gi(), vec![Compute("gi_initial"), Compute("gi_spatial")]),
             (sources::di(), vec![Compute("di_initial"), Compute("di_spatial")]),
             (sources::spec(), vec![Compute("spec_main")]),
-            (sources::game(), vec![Raster("vs_pt", "fs_pt"), Raster("vs_pt_full", "fs_pt_comp")]),
+            (sources::game(), vec![Raster("vs_pt", "fs_pt"), Raster("vs_pt", "fs_pt_solid"), Raster("vs_pt", "fs_pt_blend"), Raster("vs_pt_full", "fs_pt_comp")]),
             (sources::sharc(), vec![Compute("sharc_resolve")]),
             (sources::denoise(), vec![Compute("dn_temporal"), Compute("dn_atrous"), Compute("dn_remod")]),
         ]

@@ -62,7 +62,15 @@ fn pbr_v_smith(n_dot_l: f32, n_dot_v: f32, a: f32) -> f32 {
     return 0.5 / max(gv + gl, 1e-5);
 }
 
+// F0 of a surface with no shine at all: people painted on flat cards, whose
+// one normal points up. Seen edge-on, a low light behind them would turn them
+// into white sheets.
+const PBR_MATTE: vec3<f32> = vec3<f32>(-1.0);
+
 fn pbr_f_schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
+    if f0.x < 0.0 {
+        return vec3<f32>(0.0);
+    }
     let f = pow(clamp(1.0 - v_dot_h, 0.0, 1.0), 5.0);
     return f0 + (vec3<f32>(1.0) - f0) * f;
 }
@@ -72,6 +80,9 @@ fn pbr_f0(albedo: vec3<f32>, metallic: f32) -> vec3<f32> {
 }
 
 fn pbr_env_brdf(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    if f0.x < 0.0 {
+        return vec3<f32>(0.0);
+    }
     let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
     let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
     let r = roughness * c0 + c1;
@@ -262,4 +273,60 @@ fn rt_wetness(world: vec3<f32>, n: vec3<f32>, level: f32, up: f32) -> f32 {
     }
     // Flat, up-facing ground only.
     return min(w, 1.0) * smoothstep(0.6, 0.9, n.y * up);
+}
+
+// ------------------------------------------------------- natural ground
+// `sor_native::seams`, as `stage.wgsl` draws it (keep both the same): the
+// borders of a ground texture's repeats are hidden, and overlays carry one
+// patch of ground on over the next. `seam`: x bits (1 borders along u, 2
+// along v, 4 overlay, 8 dark is high), y mean, z spread of the texture's brightness (0..255).
+
+fn seam_height(layers: texture_2d_array<f32>, samp: sampler, layer: i32, seam: vec4<f32>, uv: vec2<f32>, wide: f32) -> f32 {
+    // Two taps half a texel off: about 128 texels a repeat, as the picture's.
+    let o = vec2<f32>(0.5 / 256.0);
+    let c = textureSampleLevel(layers, samp, uv - o, layer, 0.0).rgb + textureSampleLevel(layers, samp, uv + o, layer, 0.0).rgb;
+    // The layers have no smaller copies: far off its brightness counts less.
+    let near = 1.0 - smoothstep(1.0 / 128.0, 1.0 / 32.0, wide);
+    let h = (dot(c, vec3<f32>(1.0 / 6.0)) * 255.0 - seam.y) / (4.0 * max(seam.z, 1.0)) * near;
+    return select(h, -h, (u32(seam.x) & 8u) != 0u);
+}
+
+fn seam_other(f: f32, a: f32, b: f32) -> bool {
+    let near = 1.0 - min(f, 1.0 - f) / 0.12;
+    return near > 0.0 && near + clamp((b - a) * 0.6, -0.5, 0.5) > 0.5;
+}
+
+fn seam_along_u(layers: texture_2d_array<f32>, samp: sampler, layer: i32, seam: vec4<f32>, uv: vec2<f32>, wide: f32) -> vec3<f32> {
+    let h = seam_height(layers, samp, layer, seam, uv, wide);
+    if (u32(seam.x) & 1u) != 0u {
+        let on = uv + vec2<f32>(0.5, 0.0);
+        let k = seam_height(layers, samp, layer, seam, on, wide);
+        if seam_other(fract(uv.x), h, k) {
+            return vec3<f32>(on, k);
+        }
+    }
+    return vec3<f32>(uv, h);
+}
+
+// Where to look the ground up (xy) and its height there (z).
+fn seam_uv(layers: texture_2d_array<f32>, samp: sampler, layer: i32, seam: vec4<f32>, uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> vec3<f32> {
+    let wide = sqrt(length(du1) * length(du2));
+    let g = seam_along_u(layers, samp, layer, seam, uv, wide);
+    if (u32(seam.x) & 2u) != 0u {
+        let k = seam_along_u(layers, samp, layer, seam, uv + vec2<f32>(0.0, 0.5), wide);
+        if seam_other(fract(uv.y), g.z, k.z) {
+            return k;
+        }
+    }
+    return g;
+}
+
+// Whether an overlay covers what it lies on (`part`: its vertices' alpha).
+fn seam_covers(part: f32, h: f32) -> bool {
+    return part * 1.26 + clamp(h * 0.6, -0.5, 0.5) > 0.5;
+}
+
+// An overlay's place, a little nearer to the eye than the ground it is on.
+fn seam_lift(seam: vec4<f32>, w: vec3<f32>, eye: vec3<f32>) -> vec3<f32> {
+    return select(w, mix(w, eye, 3e-4), (u32(seam.x) & 4u) != 0u);
 }

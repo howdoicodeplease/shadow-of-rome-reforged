@@ -214,7 +214,7 @@ pub(crate) struct Watch(Option<(Instant, [u64; PARTS], [u64; 4], [u64; 4], Vec<(
 fn device_work() -> Vec<(&'static str, u64, u64)> {
     let mut v = gpu::dx12_work_totals();
     let (ns, n) = sor_native_rhi::dx12_pipelines_made();
-    v.push(("native_pipelines", ns, n));
+    v.push(("driver_pipelines", ns, n));
     v
 }
 

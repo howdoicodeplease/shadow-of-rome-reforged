@@ -283,7 +283,7 @@ impl DecodeCache {
 
 fn log_turnover() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SOR_PERF_SLOW_MS").is_some())
+    *ON.get_or_init(|| std::env::var_os("SOR_PERF_SLOW_MS").is_some() && std::env::var_os("SOR_SLOW_KEEP").is_none())
 }
 
 static DECODE_CACHE: std::sync::Mutex<Option<DecodeCache>> = std::sync::Mutex::new(None);

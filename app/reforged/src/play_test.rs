@@ -45,6 +45,9 @@
 //!   cheat god|onehit on|off  no damage / one-hit kills (debug tools)
 //!   hunt on|off              player 1 put next to an enemy now and then
 //!   fall on|off              players have 1 life left: the next hit ends it
+//!   lose MODE REASON         end the area as a loss (2 0 = fell, 2 3 =
+//!                            Octavianus failed, 2 5.. = a reason line)
+//!   die                      player 1 falls, as from a deadly blow
 //!   warp here|AREA [DOOR]    through the real loading screen
 //!   expect-clear             no loading card, mode overlay, menu left
 //!   note TEXT
@@ -145,6 +148,9 @@ pub enum Cmd {
     Cheat(String, bool),
     Hunt(bool),
     Fall(bool),
+    /// Mode and reason (the game's exit bytes).
+    Lose(u8, u8),
+    Die,
     Warp(Option<u16>, u8),
     ExpectClear,
     Note(String),
@@ -284,6 +290,8 @@ pub fn parse_script(text: &str) -> Result<Vec<Route>, String> {
             }
             "hunt" => Cmd::Hunt(w.get(1) == Some(&"on")),
             "fall" => Cmd::Fall(w.get(1) == Some(&"on")),
+            "lose" => Cmd::Lose(num(1)? as u8, num(2)? as u8),
+            "die" => Cmd::Die,
             "warp" => {
                 let area = match w.get(1) {
                     Some(&"here") | None => None,

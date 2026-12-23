@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sor_machine::trial::ask;
-use sor_machine::{parry, CamMouse, Machine, OrbitIn};
+use sor_machine::{coop, parry, CamMouse, Machine, OrbitIn};
 use sor_platform::pad::PadInput;
 
 /// `flags` bits.
@@ -101,12 +101,27 @@ impl NetInput {
     }
 }
 
+/// Start, in [`PadInput::buttons`].
+const START: u16 = 0x0800;
+
 /// Puts every player's input into the machine for the next frame: player
 /// 1 on port 1 (with the shared camera), the others on the multitap.
 /// `inputs[k]` is player k+1's; `None` = not playing (unplugged).
+///
+/// The first player who is there leads: the camera is theirs and, when
+/// player 1 (the first host) has left, so are the pause menu and every
+/// other choice the game reads from port 1.
 pub fn apply(m: &mut Machine, inputs: &[Option<NetInput>]) {
-    let host = inputs.first().copied().flatten().unwrap_or_default();
-    m.plat.pads.set_input(0, host.pad_input());
+    let here = |i: &Option<NetInput>| i.is_some_and(|i| i.flags & PRESENT != 0);
+    let lead = inputs.iter().position(here).unwrap_or(0);
+    let host = inputs.get(lead).copied().flatten().unwrap_or_default();
+    let mut pad = host.pad_input();
+    if lead != 0 && !coop::lead_has_pad1(m, crate::session::away_mask(inputs)) {
+        // Player 1's character stands still; Start still pauses.
+        pad.buttons &= START;
+        pad.sticks = [0x80; 4];
+    }
+    m.plat.pads.set_input(0, pad);
     m.orbit = (host.flags & ORBIT != 0).then(|| OrbitIn {
         yaw: host.orbit[0],
         pitch: host.orbit[1],

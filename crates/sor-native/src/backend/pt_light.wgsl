@@ -164,6 +164,8 @@ struct PtLightSample {
     dist: f32,
     li: vec3<f32>,
     radius: f32,
+    // A glowing ball (a lamp or flame), not a sky or window.
+    ball: bool,
 }
 
 fn pt_light_count() -> u32 {
@@ -193,6 +195,7 @@ fn pt_light_at(i: u32, x: vec3<f32>) -> PtLightSample {
         // here, for soft shadows.
         let r = light.pos_dir.w - 1.0;
         s.radius = select(0.0, asin(clamp(r / max(dist, 1e-4), 0.0, 1.0)), r > 0.0);
+        s.ball = true;
     } else {
         s.l = light.pos_dir.xyz;
         s.dist = pt.misc.w;
@@ -221,12 +224,20 @@ fn pt_di_target(s: PtSurf, i: u32) -> f32 {
 // A shadow ray toward a light sample, jittered over its disc.
 fn pt_visible(pos: vec3<f32>, n: vec3<f32>, ls: PtLightSample) -> bool {
     let bias = ray_bias(pos);
-    let dir = rt_cone_dir(ls.l, ls.radius, pt_blue2());
+    // A ball light hung closer to a wall than its own size would reach into
+    // it: seen from inside the ball the disc fills the sky, and a pale
+    // hard-edged circle showed on the wall. The ball shrinks to fit (half
+    // its height over this surface; the same all over a flat wall).
+    var radius = ls.radius;
+    if ls.ball {
+        radius = min(radius, asin(clamp(0.5 * dot(n, ls.l), 0.0, 1.0)));
+    }
+    let dir = rt_cone_dir(ls.l, radius, pt_blue2());
     if dot(dir, n) <= 0.0 {
         return false;
     }
     // Up to the light's surface (a ball light's near side).
-    return !occluded(pos + n * bias, dir, max(ls.dist * (1.0 - sin(ls.radius)) - 2.0 * bias, bias));
+    return !occluded(pos + n * bias, dir, max(ls.dist * (1.0 - sin(radius)) - 2.0 * bias, bias));
 }
 
 // Linear diffuse albedo of a hit (texture times vertex colour for models;
@@ -252,7 +263,7 @@ fn pt_nee(pos: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
         var sum = 0.0;
         var pick = 0u;
         var pw = 0.0;
-        for (var k = 0u; k < min(count, 24u); k += 1u) {
+        for (var k = 0u; k < min(count, 32u); k += 1u) {
             let g = pt_light_at(k, pos);
             let w = rt_luma(g.li) * max(dot(n, g.l), 0.0);
             sum += w;

@@ -140,6 +140,8 @@ pub struct Timing {
     /// `SOR_PERF_SLOW_MS=N`: a game frame further than N ms from the one
     /// before prints where that time went (harness only; unset: nothing).
     slow_ms: Option<f32>,
+    /// The slow frames' lines, for a bug report (see `slow_keep`).
+    pub slow: crate::slow_keep::Kept,
     /// The slow line also names the slowest render frame and the game's
     /// HLE calls since the frame before (off in unit tests).
     slow_extras: bool,
@@ -357,6 +359,7 @@ impl Timing {
             tick_parts: [Duration::ZERO; PARTS],
             slow_ms: std::env::var("SOR_PERF_SLOW_MS").ok().and_then(|v| v.trim().parse().ok()),
             slow_extras: true,
+            slow: Default::default(),
         }
     }
 
@@ -408,6 +411,7 @@ impl Timing {
         let parts = std::mem::replace(&mut self.tick_parts, [Duration::ZERO; PARTS]);
         let limit = self.slow_ms?;
         // Taken every frame, so a slow one names only its own.
+        let rt = if self.slow_extras { sor_native::rt::take_slow_frame() } else { None };
         let (render, hle, jobs, add, sim) = if self.slow_extras {
             (
                 sor_render::slowest_render_frame(),
@@ -450,6 +454,9 @@ impl Timing {
         if let Some(a) = add {
             line += &format!(" | {a}");
         }
+        if let Some(r) = rt {
+            line += &format!(" | {r}");
+        }
         Some(line)
     }
 
@@ -468,7 +475,10 @@ impl Timing {
             }
             let ms = (now - t).as_secs_f32() * 1000.0;
             if let Some(line) = self.slow_line(ms) {
-                println!("{line}");
+                if !crate::slow_keep::quiet() {
+                    println!("{line}");
+                }
+                self.slow.push(now, line);
             }
             self.intervals.push_back(ms);
             if let Some(r) = self.record.as_mut() {
