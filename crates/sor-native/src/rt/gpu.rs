@@ -318,11 +318,20 @@ pub trait RtGpu {
     /// See the module docs for when the bytes land.
     fn write_buffer(&mut self, buffer: Buffer, offset: u64, data: &[u8]);
 
-    fn create_image(&mut self, desc: &ImageDesc) -> Image;
+    fn create_image(&mut self, desc: &ImageDesc) -> Image {
+        self.create_image_mips(desc, 1)
+    }
+    /// [`Self::create_image`] with `mips` levels, for sampled images whose
+    /// every level is written ([`Self::write_image_mip`]).
+    fn create_image_mips(&mut self, desc: &ImageDesc, mips: u32) -> Image;
     fn image_size(&self, image: Image) -> [u32; 2];
     /// Writes one whole layer (`width * height * bytes_per_texel` bytes,
     /// rows tightly packed).
-    fn write_image(&mut self, image: Image, layer: u32, data: &[u8]);
+    fn write_image(&mut self, image: Image, layer: u32, data: &[u8]) {
+        self.write_image_mip(image, layer, 0, data);
+    }
+    /// [`Self::write_image`] for one mip level (its own size).
+    fn write_image_mip(&mut self, image: Image, layer: u32, mip: u32, data: &[u8]);
 
     fn create_sampler(&mut self, linear: bool, repeat: bool) -> Sampler;
 

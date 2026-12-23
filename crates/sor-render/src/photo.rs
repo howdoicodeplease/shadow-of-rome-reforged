@@ -209,6 +209,30 @@ struct ToneU {
     mode: [f32; 4],
     look: [f32; 4],
     misc: [f32; 4],
+    hud: [f32; 4],
+    sig: [f32; 4],
+    at: [f32; 4],
+}
+
+/// Everything after the upscaler drawn in one pass ([`Tonemap::show`]).
+pub(crate) struct Show<'a> {
+    /// The upscaled picture, and the sharpening it still needs (0 none).
+    pub src: &'a gpu::Texture,
+    pub sharpen: f32,
+    /// The part of it shown, texels (x, y, w, h).
+    pub rect: [f32; 4],
+    /// Apply the tone curve (3D is on screen and a curve is set).
+    pub tone: bool,
+    /// The HUD layer at the render size, and shown texel -> its texel
+    /// (scale, offset).
+    pub hud: &'a gpu::TextureView,
+    pub hud_map: [f32; 4],
+    /// `Renderer::present_hdr_uniforms`.
+    pub signal: [f32; 4],
+    pub dst: &'a gpu::TextureView,
+    pub size: [u32; 2],
+    pub viewport: [f32; 4],
+    pub format: gpu::TextureFormat,
 }
 
 /// Log-luminance map size (`fs_lum` assumes it).
@@ -228,6 +252,11 @@ pub(crate) struct Tonemap {
     expo: Vec<gpu::Texture>,
     cur: usize,
     fresh: bool,
+    /// The camera of the picture being drawn (its first main 3D item's) and
+    /// the last picture's eye and forward: exposure follows the place, not
+    /// the direction looked in ([`walked`]).
+    camera: Option<Camera>,
+    stood: Option<([f32; 3], [f32; 3])>,
     out: Option<gpu::Texture>,
     out_view: Option<gpu::TextureView>,
     last: Option<std::time::Instant>,
@@ -251,6 +280,8 @@ impl Default for Tonemap {
             expo: Vec::new(),
             cur: 0,
             fresh: true,
+            camera: None,
+            stood: None,
             out: None,
             out_view: None,
             last: None,
@@ -260,6 +291,36 @@ impl Default for Tonemap {
             lens_half: None,
         }
     }
+}
+
+/// `SOR_EXPOSURE_TURN=1`: auto exposure follows whatever the camera looks
+/// at, as before (the whole picture changes when it turns).
+fn exposure_turns() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_EXPOSURE_TURN").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The eye and forward direction of a perspective screen matrix (its w row
+/// grows along the view).
+fn stand_of(screen: &m4::Mat4) -> Option<([f32; 3], [f32; 3])> {
+    let f = [screen[0][3], screen[1][3], screen[2][3]];
+    let l = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+    let eye = eye_of(screen)?;
+    (l > 1e-12 && eye.iter().all(|v| v.is_finite())).then(|| (eye, f.map(|v| v / l)))
+}
+
+/// How far (world units, about a centimetre each) the player went between
+/// two pictures, from their cameras alone. The camera circles a point some
+/// way in front of it, so that point is what is followed; how far in front
+/// changes with walls and aiming, so what a turn could account for is taken
+/// off.
+fn walked(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> f32 {
+    const AHEAD: f32 = 350.0;
+    const SLACK: f32 = 300.0;
+    let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let d = |i: usize| (b.0[i] + b.1[i] * AHEAD) - (a.0[i] + a.1[i] * AHEAD);
+    let turn = len([0, 1, 2].map(|i| b.1[i] - a.1[i]));
+    (len([d(0), d(1), d(2)]) - turn * SLACK).max(0.0)
 }
 
 impl Tonemap {
@@ -363,14 +424,11 @@ impl Tonemap {
         Some(out)
     }
 
-    pub(crate) fn run(
-        &mut self,
-        device: &gpu::Device,
-        enc: &mut gpu::CommandEncoder,
-        hook: Hook,
-        src: &gpu::Texture,
-        rect: [f32; 4],
-    ) -> Option<&gpu::TextureView> {
+    /// Measures the picture's exposure and eases the one in use towards it:
+    /// the uniforms for the curve and the 1x1 exposure to use (`None`:
+    /// nothing to do, or not possible). `sharpen`: sharpening `src` still
+    /// needs, measured as if it had it.
+    fn measure(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, src: &gpu::Texture, rect: [f32; 4], sharpen: f32) -> Option<(ToneU, gpu::TextureView)> {
         let curve = self.curve();
         let hdr = self.hdr();
         if curve == 0 && hdr.mode == HdrOut::Off {
@@ -380,15 +438,26 @@ impl Tonemap {
             return None;
         }
         self.sized(device);
-        let (w, h) = (src.width(), src.height());
-        if self.out.as_ref().is_none_or(|t| t.width() != w || t.height() != h) {
-            let t = image(device, "tonemap out", w, h, FORMAT);
-            self.out_view = Some(view(&t));
-            self.out = Some(t);
-        }
         let now = std::time::Instant::now();
         let dt = self.last.map(|t| (now - t).as_secs_f32()).unwrap_or(0.0).clamp(0.0, 0.25);
         self.last = Some(now);
+        // Turning the camera on the spot must not change the light: once the
+        // exposure has settled (`fs_adapt`: after a load, a fade or a cut)
+        // it moves on with the ground covered, and only very slowly by time.
+        let fast = 1.0 - (-dt * 1.6).exp();
+        let (step, cut) = if exposure_turns() {
+            (fast, false)
+        } else {
+            let now = self.camera.take().and_then(|c| stand_of(&screen_matrix(&c)));
+            let moved = match (now, self.stood) {
+                (Some(a), Some(b)) => walked(b, a),
+                _ => 0.0,
+            };
+            if now.is_some() {
+                self.stood = now;
+            }
+            ((1.0 - (-dt * 0.04 - moved / 800.0).exp()).min(fast), moved > 600.0)
+        };
         let paper_scale = hdr.peak_nits / hdr.paper_nits.max(1.0);
         let u = ToneU {
             rect,
@@ -398,12 +467,12 @@ impl Tonemap {
                 (hdr.mode != HdrOut::Off) as u32 as f32,
                 paper_scale.max(1.0),
             ],
-            // Brightening is quick, darkening slower (eyes adapt so): about
-            // a second either way.
             // AgX is soft and pale on its own: a little more colour and
             // contrast (tuned on arena shots); ACES as it is.
-            look: [0.0, 0.5, 1.0 - (-dt * 1.6).exp(), if curve == 2 { 1.0 } else { 1.25 }],
-            misc: [self.fresh as u32 as f32, if curve == 2 { 1.0 } else { 1.12 }, 0.0, 0.0],
+            look: [0.0, 0.5, step, if curve == 2 { 1.0 } else { 1.25 }],
+            misc: [self.fresh as u32 as f32, if curve == 2 { 1.0 } else { 1.12 }, fast, if cut { -1.0 } else { dt }],
+            at: [0.0, 0.0, sharpen, 0.0],
+            ..Default::default()
         };
         let ub = bytemuck::bytes_of(&u);
         let src_view = view(src);
@@ -427,20 +496,89 @@ impl Tonemap {
                 return false;
             }
             self.cur = next;
-            let out = self.out_view.as_ref().expect("made above");
-            let vp = Some([rect[0], rect[1], rect[2].max(1.0), rect[3].max(1.0)]);
-            pass(device, l, enc, &mut *hook, FsShader::Tonemap, "fs_tone", (out, [w, h], vp), ub, &[(1, &src_view), (3, &ev[next])], false)
+            true
         })();
         if !ok {
-            if !self.warned {
-                eprintln!("sor-render: tone mapping needs the native full-screen passes (Vulkan or Direct3D 12); it stays off");
-                self.warned = true;
-            }
-            self.fresh = true;
+            self.failed();
             return None;
         }
         self.fresh = false;
+        Some((u, ev[self.cur].clone()))
+    }
+
+    fn failed(&mut self) {
+        if !self.warned {
+            eprintln!("sor-render: tone mapping needs the native full-screen passes (Vulkan or Direct3D 12); it stays off");
+            self.warned = true;
+        }
+        self.fresh = true;
+    }
+
+    pub(crate) fn run(
+        &mut self,
+        device: &gpu::Device,
+        enc: &mut gpu::CommandEncoder,
+        hook: Hook,
+        src: &gpu::Texture,
+        rect: [f32; 4],
+    ) -> Option<&gpu::TextureView> {
+        let (u, ev) = self.measure(device, enc, &mut *hook, src, rect, 0.0)?;
+        let (w, h) = (src.width(), src.height());
+        if self.out.as_ref().is_none_or(|t| t.width() != w || t.height() != h) {
+            let t = image(device, "tonemap out", w, h, FORMAT);
+            self.out_view = Some(view(&t));
+            self.out = Some(t);
+        }
+        let out = self.out_view.as_ref().expect("made above");
+        let vp = Some([rect[0], rect[1], rect[2].max(1.0), rect[3].max(1.0)]);
+        if !pass(device, &mut self.layouts, enc, hook, FsShader::Tonemap, "fs_tone", (out, [w, h], vp), bytemuck::bytes_of(&u), &[(1, &view(src)), (3, &ev)], false) {
+            self.failed();
+            return None;
+        }
         self.out_view.as_ref()
+    }
+
+    /// Sharpening, tone mapping, the HUD layer brought up to size and the
+    /// display's signal in one pass into the presented picture, in place of
+    /// a full-size pass and picture each. False: not drawn.
+    pub(crate) fn show(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, s: &Show) -> bool {
+        if s.src.format() != FORMAT {
+            return false;
+        }
+        let (mut u, ev) = if s.tone {
+            match self.measure(device, enc, &mut *hook, s.src, s.rect, s.sharpen) {
+                Some(m) => m,
+                None => return false,
+            }
+        } else {
+            self.last = None;
+            self.camera = None;
+            self.sized(device);
+            (ToneU { misc: [0.0, 1.0, 0.0, 0.0], ..Default::default() }, view(&self.expo[self.cur]))
+        };
+        u.hud = s.hud_map;
+        u.sig = s.signal;
+        u.at = [(s.rect[0] - s.viewport[0]).round(), (s.rect[1] - s.viewport[1]).round(), s.sharpen, s.tone as u32 as f32];
+        let src = view(s.src);
+        let textures = [(1, &src), (3, &ev), (4, s.hud)];
+        let layout = self.layouts.get(device, &textures.map(|t| t.0));
+        let entries = textures.map(|(b, v)| gpu::BindGroupEntry { binding: b, resource: gpu::BindingResource::TextureView(v) });
+        let bind = device.create_bind_group(&gpu::BindGroupDescriptor { label: Some("show hand-over"), layout, entries: &entries });
+        crate::post::hand_over(enc, s.dst, true, &bind);
+        hook(
+            enc,
+            &FsPass {
+                shader: FsShader::Tonemap,
+                entry: "fs_show",
+                blend: None,
+                format: s.format,
+                dst: s.dst,
+                size: s.size,
+                viewport: Some(s.viewport),
+                uniforms: bytemuck::bytes_of(&u),
+                bindings: vec![(1, FsBinding::Texture(&src)), (2, FsBinding::LinearClamp), (3, FsBinding::Texture(&ev)), (4, FsBinding::Texture(s.hud))],
+            },
+        )
     }
 }
 
@@ -807,6 +945,14 @@ pub(crate) fn screen_matrix(c: &Camera) -> m4::Mat4 {
 }
 
 impl Renderer {
+    /// Notes the main camera for the exposure (not a floor's or the
+    /// water's mirrored one); the first of a picture counts.
+    pub(crate) fn exposure_camera(&mut self, camera: Option<&Camera>) {
+        if self.tonemap.camera.is_none() {
+            self.tonemap.camera = camera.copied();
+        }
+    }
+
     /// Notes a native 3D item for the atmosphere and tone mapping
     /// (`native_scene`): where it was drawn, its camera, and for
     /// characters their lights.
@@ -1192,13 +1338,14 @@ impl Renderer {
     pub(crate) fn tonemap_present(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::Texture, rect: [f32; 4]) -> Option<gpu::TextureView> {
         // Settings or environment may have changed: keep the HUD layer in step.
         self.photo_ui();
-        let recent = self.tonemap.last_3d.is_some_and(|f| self.frame.saturating_sub(f) < 30);
+        let recent = self.tone_recent();
         let hdr = self.hdr_active();
         let lens = self.atmos.lens();
         if !recent || (self.tonemap.curve() == 0 && !hdr && lens == [0; 3]) {
             // No 3D (menus, movies): SDR stays as it is; HDR shows it at
             // paper white in the present pass.
             self.tonemap.last = None;
+            self.tonemap.camera = None;
             return None;
         }
         let device = self.device.clone();
@@ -1217,6 +1364,22 @@ impl Renderer {
             None => src.clone(),
         };
         self.tonemap.lens(&device, enc, hook, &input, rect, lens, linear).or(toned)
+    }
+
+    /// Native 3D was on screen a moment ago (menus and movies are not tone
+    /// mapped).
+    fn tone_recent(&self) -> bool {
+        self.tonemap.last_3d.is_some_and(|f| self.frame.saturating_sub(f) < 30)
+    }
+
+    /// Whether the one-pass way ([`Tonemap::show`]) can stand in for the
+    /// lens look and tone mapping now, and whether it tone maps.
+    pub(crate) fn show_tone(&mut self) -> Option<bool> {
+        self.photo_ui();
+        if self.atmos.lens() != [0; 3] && self.tone_recent() {
+            return None;
+        }
+        Some(self.tone_recent() && self.tonemap.curve() != 0)
     }
 
     /// The present pass's HDR fields (`present.wgsl` P.out): mode, paper
@@ -1244,6 +1407,22 @@ mod tests {
                 assert!((v - if c == r { 1.0 } else { 0.0 }).abs() < 1e-2, "[{c}][{r}] = {v}");
             }
         }
+    }
+
+    #[test]
+    fn exposure_follows_the_player_not_the_turn() {
+        let cam = |yaw: f32, dist: f32, x: f32| {
+            let f = [yaw.sin(), 0.0, yaw.cos()];
+            ([x - f[0] * dist, 150.0, -f[2] * dist], f)
+        };
+        for dist in [0.0, 100.0, 350.0, 600.0] {
+            for deg in [1.0f32, 5.0, 20.0] {
+                let w = walked(cam(0.3, dist, 0.0), cam(0.3 + deg.to_radians(), dist, 0.0));
+                // On the spot (first person) a little is left over.
+                assert!(w <= if dist < 50.0 { 60.0 * deg.to_radians() } else { 0.5 }, "{dist} {deg}: {w}");
+            }
+        }
+        assert!((walked(cam(0.3, 400.0, 0.0), cam(0.3, 400.0, 20.0)) - 20.0).abs() < 0.1);
     }
 
     #[test]

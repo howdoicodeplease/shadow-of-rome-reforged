@@ -25,6 +25,8 @@ pub(crate) struct Upscaled {
     pub origin: [f32; 2],
     /// Output pixels per render pixel.
     pub k: [f32; 2],
+    /// Sharpening `tex` still needs (0: none): done while it is shown.
+    pub sharpen: f32,
     pub frame: u64,
 }
 
@@ -67,12 +69,24 @@ pub(crate) struct UpState {
 pub(crate) struct PresentUp {
     pub tex: gpu::Texture,
     pub view: gpu::TextureView,
+    /// The HUD layer: at the render size until `finished`, then at `tex`'s.
     pub ui: gpu::TextureView,
     /// The layer's floor and ceiling at the same size, when it needs them
     /// (`sor_ui::UiRenderer::bounds`).
     pub bounds: Option<(gpu::TextureView, gpu::TextureView)>,
     pub origin: [f32; 2],
     pub k: [f32; 2],
+    /// Sharpening `tex` still needs (0: none).
+    pub sharpen: f32,
+    pub finished: bool,
+}
+
+/// Sharpening, tone mapping, HUD and display signal of an upscaled picture
+/// in one full-size pass (`photo::Tonemap::show`). `SOR_ONE_SHOW=0`: a pass
+/// and a full-size picture each, as before.
+pub(crate) fn one_show() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_ONE_SHOW").map_or(true, |v| v.trim() != "0"))
 }
 
 fn target(device: &gpu::Device, label: &str, size: [u32; 2], storage: bool) -> (gpu::Texture, gpu::TextureView) {
@@ -440,19 +454,44 @@ impl Renderer {
         view
     }
 
-    /// Keeps a frame's upscaled picture for `present`.
-    pub(crate) fn upscale_store(&mut self, plan: &Plan, tex: gpu::Texture, view: gpu::TextureView) {
-        self.taa.up.result = Some(Upscaled { dst: plan.dst, tex, view, origin: plan.origin, k: plan.k, frame: self.frame });
+    /// Keeps a frame's upscaled picture for `present`, which still has to
+    /// sharpen it by `sharpen`.
+    pub(crate) fn upscale_store(&mut self, plan: &Plan, tex: gpu::Texture, view: gpu::TextureView, sharpen: f32) {
+        self.taa.up.result = Some(Upscaled { dst: plan.dst, tex, view, origin: plan.origin, k: plan.k, sharpen, frame: self.frame });
     }
 
-    /// The upscaled picture for a present showing buffers `keys`, with the
-    /// HUD layer brought up to its size. `None`: present as usual.
-    pub(crate) fn upscale_for_present(&mut self, enc: &mut gpu::CommandEncoder, keys: &[u32]) -> Option<PresentUp> {
+    /// The upscaled picture for a present showing buffers `keys`, as the
+    /// upscaler left it ([`Self::upscale_finish`]). `None`: present as
+    /// usual.
+    pub(crate) fn upscale_for_present(&self, keys: &[u32]) -> Option<PresentUp> {
         let r = self.taa.up.result.as_ref()?;
         if !self.taa.upscaling() || r.frame + 2 < self.frame || keys.is_empty() || keys.iter().any(|&k| k != r.dst) {
             return None;
         }
-        let (tex, view, origin, k, dst) = (r.tex.clone(), r.view.clone(), r.origin, r.k, r.dst);
+        let ui = self.ui.view(r.dst).clone();
+        Some(PresentUp { tex: r.tex.clone(), view: r.view.clone(), ui, bounds: None, origin: r.origin, k: r.k, sharpen: r.sharpen, finished: false })
+    }
+
+    /// Whether [`one_show`] may draw this picture. The first upscaled one
+    /// goes through the passes apart, so their pipelines are there when a
+    /// crosshair or photo mode needs them in the middle of play.
+    pub(crate) fn one_show_ready(&self) -> bool {
+        one_show() && self.taa.up.blit.is_some()
+    }
+
+    /// Sharpens the picture where that is still to be done and brings the
+    /// HUD layer up to its size, for the passes that read them apart.
+    pub(crate) fn upscale_finish(&mut self, enc: &mut gpu::CommandEncoder, up: &mut PresentUp) {
+        if std::mem::replace(&mut up.finished, true) {
+            return;
+        }
+        let (origin, k) = (up.origin, up.k);
+        if up.sharpen > 0.0 {
+            up.view = self.taa_sharpen(enc, &up.view, (up.tex.width(), up.tex.height()), up.sharpen);
+            up.tex = up.view.texture().clone();
+            up.sharpen = 0.0;
+        }
+        let tex = &up.tex;
         let device = self.device.clone();
         let (pipe, smp) = self
             .taa
@@ -468,7 +507,7 @@ impl Renderer {
                 (pipeline(&device, "hud upscale", BLIT), smp)
             })
             .clone();
-        let src = self.ui.view(dst).clone();
+        let src = up.ui.clone();
         let (uw, uh) = (src.texture().width().max(1), src.texture().height().max(1));
         let (_, ui) = keep(&device, &mut self.taa.up.ui_hi, "hud upscale", [tex.width(), tex.height()], false);
         let bounds = self.hud2d.as_ref().and_then(|h| h.bounds(&src)).map(|(m, mc)| (m.clone(), mc.clone()));
@@ -490,7 +529,9 @@ impl Renderer {
                 ],
             });
             draw_to(enc, "hud upscale", &pipe, &bind, &[&ui, &floor, &ceiling]);
-            return Some(PresentUp { tex, view, ui, bounds: Some((floor, ceiling)), origin, k });
+            up.ui = ui;
+            up.bounds = Some((floor, ceiling));
+            return;
         }
         let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("hud upscale"),
@@ -502,7 +543,7 @@ impl Renderer {
             ],
         });
         draw(enc, "hud upscale", &pipe, &bind, &ui);
-        Some(PresentUp { tex, view, ui, bounds: None, origin, k })
+        up.ui = ui;
     }
 
     /// After a present: the render scale follows the upscaler and whether

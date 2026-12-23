@@ -786,6 +786,8 @@ pub struct CoopMenu {
     /// Each player's side for the run just chosen.
     pub sides: [u8; 4],
     picker: crate::trial_card::Picker,
+    /// A movie is playing (no fight overlays then).
+    movie: bool,
     pub trial_best: u32,
     pub trial_records: Option<PathBuf>,
     /// The run is a Trial.
@@ -856,6 +858,7 @@ impl CoopMenu {
             team_setup: TeamSetup::default(),
             sides: [team_fights::RED; 4],
             picker: crate::trial_card::Picker::default(),
+            movie: false,
             trial_best: 0,
             trial_records: None,
             trial_run: false,
@@ -1174,7 +1177,18 @@ impl CoopMenu {
         } else {
             View::None
         };
+        // Quit from the pause menu plays the opening movie before the
+        // title ends the run: no fight banner or score over it.
+        if self.movie && matches!(self.view, View::Banner(..) | View::Versus(_) | View::Teams(_) | View::Rush(_) | View::WeeklyFight(_) | View::Results(_) | View::Trial(_) | View::TrialOver(..)) {
+            self.view = View::None;
+        }
         take
+    }
+
+    /// The game is playing a movie (set once a frame, before
+    /// [`Self::before_frame`]).
+    pub fn movie_on(&mut self, on: bool) {
+        self.movie = on;
     }
 
     /// Rain or snow for the renderer (none outside a wave run).
@@ -1291,9 +1305,22 @@ impl CoopMenu {
     /// The play test: a second player with a controller that isn't there
     /// (player 2 stands still), and begins.
     pub fn test_seats(&mut self) -> bool {
+        self.test_seats_n(2)
+    }
+
+    /// For the play test: the seats screen begins with `n` players (1:
+    /// the keyboard alone; 2: and a test controller).
+    pub fn test_seats_n(&mut self, n: usize) -> bool {
         let Some(a) = self.assign.as_mut().filter(|_| self.open) else { return false };
         let ghost = Device::Pad(crate::gamepad::Active::Sony(u64::MAX));
         a.seats = vec![Seat::new(Device::Keyboard, "Keyboard".into(), 0), Seat::new(ghost, "Test controller".into(), 1)];
+        if n <= 1 {
+            // Alone: player 1 on a device no one has, so the cards read
+            // player 1's own buttons (the ones the test presses), not a
+            // real keyboard's.
+            let one = Device::Pad(crate::gamepad::Active::Sony(u64::MAX - 1));
+            a.seats = vec![Seat::new(one, "Test controller".into(), 0)];
+        }
         self.seats_taken();
         true
     }
@@ -1606,6 +1633,24 @@ impl CoopMenu {
             View::TrialOver(..) => "trial over card",
         };
         (self.open, self.in_run, wave, view)
+    }
+
+    /// For the play test: the More Modes screen is open and its cursor
+    /// is now on the line named `name` (any case).
+    pub fn test_select(&mut self, name: &str) -> bool {
+        if !self.open || self.assign.is_some() || self.chap.is_some() {
+            return false;
+        }
+        let items = self.offer.items();
+        let Some(i) = items.iter().position(|it| it.name().eq_ignore_ascii_case(name)) else { return false };
+        self.cursor = i;
+        true
+    }
+
+    /// For the play test: a Team Fights round is decided (the score).
+    pub fn test_team_over(&self) -> Option<[u8; 2]> {
+        let t = team_fights::lock(&self.teams);
+        (self.in_run && t.phase == team_fights::Phase::Over).then_some(t.score)
     }
 
     /// For the play test: the title's More Modes line is on screen (and

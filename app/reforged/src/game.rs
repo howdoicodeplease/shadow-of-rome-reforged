@@ -253,7 +253,7 @@ struct Game {
     /// keyboard and mouse.
     device: Option<PadKind>,
     /// The button prompts last handed to the renderer.
-    prompts_sent: Option<sor_render::prompts::PromptSet>,
+    prompts_sent: Option<Option<sor_render::prompts::PromptSet>>,
     frames: u64,
     ticks: u64,
     /// Frame-time breakdown for the log and the performance overlay.
@@ -1003,6 +1003,7 @@ impl Game {
         self.fe.set_aspect(settings.aspect);
         self.fe.set_fov(settings.fov);
         settings.crisp_text = self.display.crisp_text;
+        settings.item_art = self.display.item_pictures;
         settings.hud_art = self.display.hud_native && self.display.hud_pc && self.display.hud_modern;
         let hud_native = self.display.hud_native;
         sor_gs::store::set_enabled(self.display.tex_store);
@@ -2205,6 +2206,11 @@ impl Game {
                         pad.sticks[0] = x;
                     }
                 }
+                for &(from, to, y) in &t.moves {
+                    if (from..to).contains(&f) {
+                        pad.sticks[3] = y;
+                    }
+                }
             }
             // Modern menu buttons: Circle backs out (the game's Triangle)
             // and only Cross confirms.
@@ -2363,6 +2369,8 @@ impl Game {
                     }
                 }
                 let mut maker_pad = pad;
+                // A movie (the opening after Quit) shows no fight score.
+                cm.movie_on(sor_machine::transition::travel(m).movie);
                 if cm.before_frame(&pad, self.menus.pos, moved, clicked, self.gamepads.seat2.is_some(), &devs) {
                     pad.buttons = 0;
                     pad.sticks = [0x80; 4];
@@ -2622,6 +2630,7 @@ impl Game {
             // target itself).
             let gyro = self.gamepads.gyro_look(menu || locked);
             m.first_person = orbit_camera && (self.controls.first_person || vr_eyes);
+            m.camera_shared = false;
             m.orbit = if orbit_camera {
                 let mouse = self.controls.captured && !menu;
                 let (mx, my) = if mouse { look } else { (0.0, 0.0) };
@@ -2723,6 +2732,10 @@ impl Game {
                     self.last_input = self.last_input.max(self.tick_started);
                 }
                 self.last_pad = Some((pad.buttons, pad.sticks));
+                let pushed = |a: u8, b: u8| a.abs_diff(0x80).max(b.abs_diff(0x80)) > 0x20;
+                let orbit = m.orbit.is_some_and(|o| o.yaw != 0.0 || o.pitch != 0.0);
+                self.timing.doing.turning = orbit || m.cam_mouse.is_some_and(|c| c.yaw != 0) || pushed(pad.sticks[0], pad.sticks[1]);
+                self.timing.doing.walking = pushed(pad.sticks[2], pad.sticks[3]);
                 m.plat.pads.set_input(0, pad);
                 if self.selfcheck.is_some() {
                     net_input = Some(sor_net::NetInput::pad(&pad).with_host(m));
@@ -3034,11 +3047,16 @@ impl Game {
         // Native renderer (SOR_NATIVE): the front end hands the GS path's
         // copy of what the items own to the GS with drawing off and marks
         // where each item goes; the renderer draws the items there.
+        let mut native_later = None;
         if let Some((nf, claims)) = out.native.take() {
             let tris = self.native_tris.count(&nf);
             self.timing.add_triangles(tris, 0, true);
             self.fe.claim(claims, nf.frame.saturating_sub(8));
-            if let Some(gpu) = self.gpu.as_mut() {
+            if keep > 0 && native_after() {
+                // The frames handed over below are older than this one (the
+                // front end keeps it `keep` ticks) and never need it.
+                native_later = Some(nf);
+            } else if let Some(gpu) = self.gpu.as_mut() {
                 gpu.rt.run(move |r| r.add_native(nf));
             }
         }
@@ -3208,6 +3226,13 @@ impl Game {
         while self.hide_fifo.len() > keep {
             self.hide_fifo.pop_front();
         }
+        // This tick's meshes and textures go to the render thread behind the
+        // finished frame, not in front of it: loading them (often 1-5 ms in
+        // the arena, a different time each tick) made that frame's picture
+        // late by as much.
+        if let (Some(nf), Some(gpu)) = (native_later, self.gpu.as_mut()) {
+            gpu.rt.run(move |r| r.add_native(nf));
+        }
         if let Some(m) = self.boot.machine() {
             self.area_ahead.tick(m, self.ticks);
         }
@@ -3267,12 +3292,14 @@ impl Game {
                 t.press_words = set.title.clone();
             }
         }
+        // F1 > Display > Button icons: the PS2's own.
+        let set = self.display.button_icons.then_some(set);
         if self.prompts_sent.as_ref() == Some(&set) {
             return;
         }
         if let Some(gpu) = self.gpu.as_mut() {
             let s = set.clone();
-            gpu.set(move |r| r.set_prompts(Some(s)));
+            gpu.set(move |r| r.set_prompts(s));
             self.prompts_sent = Some(set);
         }
     }
@@ -3473,6 +3500,7 @@ impl Game {
         let open = match opened {
             Some((r, kind)) => {
                 self.travel_menu.language = self.display.language;
+                self.travel_menu.crisp = self.display.crisp_text;
                 if kind == crate::travel_menu::Kind::Hub {
                     self.travel_menu.open_hub(r);
                 } else {
@@ -3502,6 +3530,7 @@ impl Game {
         match open {
             Some(r) => {
                 self.travel_menu.language = self.display.language;
+                self.travel_menu.crisp = self.display.crisp_text;
                 self.travel_menu.open(r);
                 self.set_capture(false);
                 self.ui_shown = UiShown::Nothing;
@@ -3651,8 +3680,11 @@ impl Game {
         }
         if fx.crisp {
             if let Some(gpu) = self.gpu.as_mut() {
-                let crisp = self.display.crisp_text;
-                gpu.set(move |r| r.set_crisp_text(crisp));
+                let (crisp, items) = (self.display.crisp_text, self.display.item_pictures);
+                gpu.set(move |r| {
+                    r.set_crisp_text(crisp);
+                    r.set_item_art(items);
+                });
             }
         }
         if fx.hud {
@@ -4359,6 +4391,7 @@ impl Game {
             // ... and right after a load while the renderer does its
             // first-use work out of sight (`crate::load_warm`).
             self.last = now;
+            self.timing.doing.warm_up = true;
         } else if self.travel_settle(now) {
             // ... and while a new area's first frames are drawn.
             self.last = now;
@@ -5681,6 +5714,14 @@ fn fe_keep() -> usize {
     *K.get_or_init(|| std::env::var("SOR_FE_KEEP").ok().and_then(|v| v.trim().parse().ok()).filter(|k| *k <= 2).unwrap_or(1))
 }
 
+/// A tick's native uploads go to the render thread after the finished frame
+/// (see `tick_body`) with `SOR_NATIVE_AFTER=1`. Off: on the PC that order left
+/// no frame replayable, so no in-between pictures were made (Dec 23).
+fn native_after() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_NATIVE_AFTER").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn show_wake() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_SHOW_WAKE").map_or(true, |v| v.trim() != "0"))
@@ -5789,6 +5830,9 @@ struct PerfTest {
     /// at HEX (00 = left, 80 = middle, ff = right) from game frame FROM to TO
     /// after the load: what comes into view when the camera turns.
     turns: Vec<(u64, u64, u8)>,
+    /// `SOR_PERF_MOVE=FROM:TO:HEX[,...]`: the same for the left stick
+    /// pushed forward or back (00 = forward, ff = back): walking.
+    moves: Vec<(u64, u64, u8)>,
 }
 
 impl PerfTest {
@@ -5796,7 +5840,7 @@ impl PerfTest {
         let v = std::env::var("SOR_PERF_TEST").ok()?;
         let (path, secs) = v.rsplit_once(',').unwrap_or((&v, "30"));
         let shots = std::env::var("SOR_PERF_SHOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0, presses: perf_presses(), turns: perf_turns(std::env::var("SOR_PERF_TURN").ok().as_deref()) })
+        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0, presses: perf_presses(), turns: perf_turns(std::env::var("SOR_PERF_TURN").ok().as_deref()), moves: perf_turns(std::env::var("SOR_PERF_MOVE").ok().as_deref()) })
     }
 }
 
@@ -5827,7 +5871,7 @@ fn perf_presses() -> Vec<(u64, u16)> {
         .collect()
 }
 
-/// `SOR_PERF_TURN` (see `PerfTest::turns`).
+/// `SOR_PERF_TURN` and `SOR_PERF_MOVE` (see `PerfTest::turns`, `moves`).
 fn perf_turns(v: Option<&str>) -> Vec<(u64, u64, u8)> {
     v.unwrap_or_default()
         .split(',')

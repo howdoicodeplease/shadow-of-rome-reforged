@@ -350,9 +350,33 @@ fn skirts_stay_behind_the_surface() {
 fn a_listed_texture_goes_less_deep() {
     let r = bricks();
     let deepest = |r: &Relief| r.depth.iter().fold(0.0f32, |m, &d| m.max(d));
-    assert_eq!(Relief::clone(&r).of_texture(1).depth, r.depth);
-    let (id, share) = SHALLOW[0];
-    assert!((deepest(&Relief::clone(&r).of_texture(id)) - deepest(&r) * share).abs() < 1e-4);
+    assert!(ROUGH.is_sorted(), "searched by halves");
+    let (rough, finished) = (Relief::clone(&r).of_texture(ROUGH[0]), Relief::clone(&r).of_texture(1));
+    assert_eq!(rough.depth, r.depth);
+    let share = deepest(&finished) / deepest(&r);
+    assert!(share > FINISHED * 0.3 && share < FINISHED + 1e-4, "{share}");
+    // Ground is shallow as it is.
+    assert_eq!(finished.ground, r.ground);
+}
+
+/// Forest ground keeps its place: what hides its joins is drawn over it.
+#[test]
+fn loose_ground_stays_as_it_is() {
+    let r = Some(Arc::new(Relief::clone(&bricks()).of_texture(crate::seams::GROUNDS[0].id)));
+    assert!(Topology::new(&wall(600.0, 300.0), vec![r], &[], &Options::default()).is_none());
+}
+
+/// A texture that lies mostly on the ground is still a wall's on a wall.
+#[test]
+fn a_wall_with_a_floor_texture_is_a_wall() {
+    let r = Arc::new(Relief::clone(&bricks()).of_texture(1));
+    let mut m = wall(600.0, 300.0);
+    quad(&mut m, [[0.0, 0.0, 0.0], [600.0, 0.0, 0.0], [0.0, 0.0, 900.0], [600.0, 0.0, 900.0]], [[0.0, 0.0], [3.0, 0.0], [0.0, 4.5], [3.0, 4.5]], false);
+    m.groups = vec![8];
+    let t = Topology::new(&m, vec![Some(r)], &[], &Options::default()).unwrap();
+    let full = Options::default().wall;
+    let deepest = (0..t.pieces.len()).flat_map(|i| t.chunk(i, &LODS[0]).mesh.vertices).filter(|v| v.pos[1] > 20.0).fold(0.0f32, |m, v| m.max(-v.pos[2]));
+    assert!(deepest > 1.0 && deepest < full * FINISHED + 0.1, "{deepest}");
 }
 
 /// A joint in a wall that runs into the smooth ledge at its foot does not
@@ -372,4 +396,25 @@ fn a_ledge_is_not_pulled_into_the_wall() {
             assert!(n[1] < 0.7 || v.pos[2] > -7.0, "{:?}", v.pos);
         }
     }
+}
+
+/// A quay whose wall has joints beside a sea of a hundred thousand units:
+/// the sea is not cut into pieces of the wall's size.
+#[test]
+fn a_wide_sea_stays_in_few_pieces() {
+    let quay = |sea: bool| {
+        let mut m = wall(600.0, 300.0);
+        m.groups = vec![4];
+        if sea {
+            let w = 100_000.0;
+            quad(&mut m, [[-w, -50.0, 10.0], [w, -50.0, 10.0], [-w, -50.0, w], [w, -50.0, w]], [[0.0, 0.0], [400.0, 0.0], [0.0, 200.0], [400.0, 200.0]], false);
+            m.groups.push(4);
+        }
+        let n = m.groups.len();
+        Topology::new(&m, vec![Some(bricks()); n], &[], &Options::default()).unwrap()
+    };
+    let (with, without) = (quay(true), quay(false));
+    let more = with.pieces.len() - without.pieces.len();
+    assert!(more > 0 && more < 1500, "{more}");
+    assert!(with.faces.iter().filter(|f| f.n[1] > 0.7).all(|f| f.amp == 0.0));
 }

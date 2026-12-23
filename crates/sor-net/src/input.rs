@@ -122,6 +122,7 @@ pub fn apply(m: &mut Machine, inputs: &[Option<NetInput>]) {
         pad.sticks = [0x80; 4];
     }
     m.plat.pads.set_input(0, pad);
+    m.camera_shared = true;
     m.orbit = (host.flags & ORBIT != 0).then(|| OrbitIn {
         yaw: host.orbit[0],
         pitch: host.orbit[1],

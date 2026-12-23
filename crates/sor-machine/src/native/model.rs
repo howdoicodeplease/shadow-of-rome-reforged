@@ -211,6 +211,121 @@ pub(super) fn load_mesh(g: &mut dyn Guest, src: &MeshSource) -> ModelMesh {
     mesh
 }
 
+/// How far (world units, about a centimetre each) a model out of the
+/// picture still counts for ray tracing.
+const UNSEEN_RANGE: f32 = 3000.0;
+
+/// `SOR_RT_MODEL_UNSEEN=0`: models out of the picture leave ray tracing
+/// too, as before (shadows and reflections change with the camera).
+fn unseen_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on("SOR_RT_MODEL_UNSEEN"))
+}
+
+/// A model `draw_entry_main` left out because its bounding sphere is
+/// outside the view (attr 0x1000000; the game stops there, before it lights
+/// or links anything): its parts for the rays alone. The joints are this
+/// frame's (they come from the model's move). The capture keeps them
+/// (`Capture::unseen`) until [`host_unseen`] adds them to an item: a call
+/// that made no packets has no place of its own in the draw order.
+fn unseen(g: &mut dyn Guest, this: u32, attr: u32) -> Option<Built> {
+    let (mut draws, mut meshes) = (Vec::new(), Vec::new());
+    let skel = if attr & 0x2000 != 0 { g.read_u32(this + 0x120) } else { this };
+    let (parts_num, parts, module) = (g.read_u16(this + 0x68) as u32, g.read_u32(this + 0x7c), g.read_u32(this + 0x78));
+    if skel == 0 || parts_num == 0 || parts == 0 || module == 0 || g.read_u32(skel) & 1 != 0 {
+        return None;
+    }
+    let (skel_module, wnmat) = (g.read_u32(skel + 0x78), g.read_u32(skel + 0x164));
+    if skel_module == 0 || wnmat == 0 {
+        return None;
+    }
+    let wb = g.read_u8(WB_ID) as u32 & 1;
+    let camera = Camera { wc: mat4(g, SCENE_WC), ws: mat4(g, SCENE_WS), offset: [0.0; 2], fog_scale: 0.0 };
+    // The bounding sphere's centre (`mpCenter`).
+    let centre = g.read_u32(skel + 0x88);
+    if centre == 0 {
+        return None;
+    }
+    let at = [0, 4, 8].map(|o| f32::from_bits(g.read_u32(centre + o)));
+    let far = sor_native::rt::game::eye_of(&camera.ws).is_none_or(|e| {
+        let d = [at[0] - e[0], at[1] - e[1], at[2] - e[2]];
+        !(d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < UNSEEN_RANGE * UNSEEN_RANGE)
+    });
+    if far {
+        return None;
+    }
+    let jnt_num = g.read_u16(skel_module + 2) as u32;
+    let joints: Vec<Mat4> = (0..jnt_num.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
+    // A model with levels of detail that was never in view has not picked
+    // one yet (`mDisp_status` 0): the detailed one.
+    let unpicked = g.read_u8(module + 6) == 1 && g.read_u8(this + 0x131) == 0;
+    for p in 0..parts_num {
+        let part = parts + p * PART_STRIDE;
+        let pattr = g.read_u32(part + 4);
+        let hidden = if unpicked {
+            pattr & 0x100_0000 == 0 || g.read_u8(module + 0x10 + p * 0x50 + 0x18) & 1 == 0
+        } else {
+            pattr & 0x800_0000 != 0
+        };
+        // Effect passes (masks, refraction) are no surface of their own.
+        if g.read_u8(part) == 0 || hidden || pattr & (0x400 | 0x200 | 0x100 | 0x80) != 0 {
+            continue;
+        }
+        let program = if pattr & 0x4000 != 0 { ModelProgram::World } else { ModelProgram::Base };
+        let env = part_env(g, part);
+        let groups = g.read_u8(part + 1) as u32;
+        let (env_tbl, group_tbl) = (g.read_u32(part + 0xc), g.read_u32(part + 0x14));
+        for gi in 0..groups {
+            let genv = g.read_u32(env_tbl + gi * 4);
+            let gtbl = g.read_u32(group_tbl + gi * 8 + wb * 4);
+            if genv == 0 || gtbl == 0 || g.read_u16(gtbl) == 0 {
+                continue;
+            }
+            let (tex0, tex1) = (g.read_u64(genv + 0x10), g.read_u64(genv + 0x20));
+            let Some((material, _)) = material_passes(&env, tex0, tex1) else { continue };
+            let mesh = mesh_key(g, gtbl);
+            meshes.push(MeshSource { key: mesh, group: gtbl, kind: MeshKind::Model });
+            let draw = ModelDraw {
+                part: PartKey { instance: this, part: p << 8 | gi | MODEL_UNSEEN },
+                mesh,
+                program,
+                joints: if program == ModelProgram::World { Vec::new() } else { joints.clone() },
+                camera,
+                lights: ModelLights { lv: [[0.0; 4]; 4], lc: [[0.0; 4]; 4] },
+                alpha: 0x80,
+                material,
+                target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None },
+            };
+            draws.push(draw);
+        }
+    }
+    // No packets, so nothing to claim.
+    (!draws.is_empty()).then(|| Built { item: Item::Models(ModelSet { instance: this, draws }), claims: Vec::new(), meshes })
+}
+
+/// Adds the frame's parts out of the picture to its first opaque character
+/// or prop, where the tracer finds them with the ones drawn. None drawn:
+/// nothing to add them to, they are left out of this frame.
+pub(super) fn host_unseen(frame: &mut sor_native::NativeFrame, draws: Vec<ModelDraw>, ram: &crate::mem::Ram) {
+    if draws.is_empty() {
+        return;
+    }
+    if super::env_set!("SOR_RT_UNSEEN_LOG") {
+        let models: std::collections::BTreeSet<u32> = draws.iter().map(|d| d.part.instance).collect();
+        eprintln!("unseen: {} models, {} parts for the rays alone", models.len(), draws.len());
+    }
+    // The near-camera fade draws its model into a side buffer.
+    let fading = |this: u32| super::bodies::rd32(ram, this) & 0x8000_0000 != 0;
+    let host = frame.entries.iter_mut().find_map(|e| match &mut e.item {
+        // Not a floor reflection either.
+        Item::Models(m) if m.instance & 0x8000_0000 == 0 && !m.draws.is_empty() && !fading(m.instance) && m.draws.iter().all(|d| d.material.blend == Blend::Opaque) => Some(m),
+        _ => None,
+    });
+    if let Some(m) = host {
+        m.draws.extend(draws);
+    }
+}
+
 /// `classMODEL::draw_entry(this, pTag_addr)` at 0x1526f0, after it ran.
 pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<Built> {
     let this = *int.first()? as u32;
@@ -223,6 +338,9 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
     if refl.is_none() && (attr & (1 | 0x40_0000 | 0x100_0000) != 0 || (attr & 0x8000_0000 != 0 && skip("fade"))) {
         if attr & (1 | 0x40_0000 | 0x100_0000) == 0 {
             why_model(g, this, &format!("model attr {:#x}", attr & 0x8000_0000));
+        }
+        if attr & (1 | 0x40_0000 | 0x100_0000 | 0x8000_0000) == 0x100_0000 && sor_native::rt::relight::active() && unseen_on() {
+            return unseen(g, this, attr);
         }
         return None;
     }

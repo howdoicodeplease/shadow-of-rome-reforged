@@ -102,6 +102,8 @@ pub struct Gs {
     #[allow(clippy::type_complexity)]
     last_tex: Option<((u64, u64, u64, u32), Arc<TexRef>, u64, Option<Arc<[u32; 256]>>)>,
     pub(crate) cbp0: u32,
+    /// Which palettes `clut` holds.
+    clut_from: crate::draw::ClutFrom,
     pub(crate) cbp1: u32,
     transfer: Transfer,
     /// Uploads kept as PC-side copies, which textures and palettes are
@@ -215,6 +217,7 @@ impl Gs {
             frame_marked: (u64::MAX, u64::MAX),
             last_tex: None,
             cbp0: u32::MAX,
+            clut_from: Default::default(),
             cbp1: u32::MAX,
             transfer: Transfer::default(),
             store: crate::store::Store::default(),
@@ -272,6 +275,7 @@ vsyncs_seen: 0,
             textures: Vec::new(),
             env: self.env,
             vregs: self.vregs,
+            clut_from: self.clut_from.clone(),
             path: self.cur_path,
             whole_lines: self.stable_fields && self.priv_regs.interlaced(),
             own_state: false,
@@ -998,6 +1002,7 @@ vsyncs_seen: 0,
     // ---- CLUT -------------------------------------------------------------
 
     fn clut_load(&mut self, t: Tex0) {
+        self.clut_from.write(t);
         if !psm::is_palettized(t.psm()) {
             return;
         }
@@ -1580,8 +1585,9 @@ vsyncs_seen: 0,
                 }
                 let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
                 if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
+                    let clut_from = self.clut_from.of(c.tex0);
                     if !ctx.textures.iter().any(|n| n.tex0 == c.tex0 && n.clut_hash == clut_hash) {
-                        ctx.textures.push(crate::draw::NativeTex { tex0: c.tex0, tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette });
+                        ctx.textures.push(crate::draw::NativeTex { tex0: c.tex0, tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette, clut_from });
                     }
                 }
             }
@@ -1609,8 +1615,9 @@ vsyncs_seen: 0,
                 }
                 let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
                 if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
+                    let clut_from = self.clut_from.of(c.tex0);
                     if !ctx.textures.iter().any(|n| n.tex0 == c.tex0 && n.clut_hash == clut_hash) {
-                        ctx.textures.push(crate::draw::NativeTex { tex0: c.tex0, tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette });
+                        ctx.textures.push(crate::draw::NativeTex { tex0: c.tex0, tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette, clut_from });
                     }
                 }
             }
@@ -1625,7 +1632,7 @@ vsyncs_seen: 0,
                 ctx.scissor = c.scissor;
             }
         }
-        let saved = (self.clut, self.cbp0, self.cbp1, self.clut_gen);
+        let saved = (self.clut, self.cbp0, self.cbp1, self.clut_gen, self.clut_from.clone());
         for &t in tex0s {
             let mut c = c0;
             // Levels and characters: CLD 1, load the palette this texture
@@ -1640,13 +1647,14 @@ vsyncs_seen: 0,
             self.clut_load(tex0);
             let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
             if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
+                let clut_from = self.clut_from.of(tex0);
                 if !ctx.textures.iter().any(|n| n.tex0 == Tex0(t) && n.clut_hash == clut_hash) {
-                    ctx.textures.push(crate::draw::NativeTex { tex0: Tex0(t), tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette });
+                    ctx.textures.push(crate::draw::NativeTex { tex0: Tex0(t), tex1: c.tex1, clamp: c.clamp, clut_hash, texture: tx, palette, clut_from });
                 }
             }
         }
         if !env_tex {
-            (self.clut, self.cbp0, self.cbp1, self.clut_gen) = saved;
+            (self.clut, self.cbp0, self.cbp1, self.clut_gen, self.clut_from) = saved;
         }
     }
 
@@ -1686,6 +1694,7 @@ vsyncs_seen: 0,
                     clut_hash,
                     texture: t,
                     palette,
+                    clut_from: self.clut_from.of(c.tex0),
                 });
             }
         }
@@ -1725,6 +1734,7 @@ vsyncs_seen: 0,
                             clut_hash: state.clut_hash,
                             texture: t,
                             palette,
+                            clut_from: self.clut_from.of(state.tex0),
                         });
                     }
                 }

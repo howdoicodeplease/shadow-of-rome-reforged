@@ -311,6 +311,7 @@ impl VkNative {
             fix: 1.0,
             shadow: Some(Box::new(ShadowDraw { recv_set, factor_set, multiply_set, map, casters })),
             indirect: None,
+            index: None,
             dyn0: ([0; 3], 0),
             dyn_mat: None,
             instances: 1,

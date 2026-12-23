@@ -385,6 +385,21 @@ pub struct StageDraw {
 /// that it casts its shadow wherever the camera looks.
 pub const STAGE_UNSEEN: u32 = 0x4_0000;
 
+/// [`PartKey::part`] bit of a character's or prop's part the game left out
+/// of the picture because the camera looks elsewhere: not drawn, only there
+/// for ray tracing, so that shadows, reflections and bounced light do not
+/// come and go as the camera turns. The rest of the key is the part's own,
+/// so what follows a part from frame to frame leaves the bit out
+/// ([`PartKey::seen`]).
+pub const MODEL_UNSEEN: u32 = 0x100_0000;
+
+impl PartKey {
+    /// The same part's key whether or not it is in the picture.
+    pub fn seen(self) -> PartKey {
+        PartKey { part: self.part & !MODEL_UNSEEN, ..self }
+    }
+}
+
 /// One `classSCR::entry` call: the parts of a level model the native path
 /// draws, in link order. Parts left to the GS path (semi, moving) are not
 /// in `draws`.

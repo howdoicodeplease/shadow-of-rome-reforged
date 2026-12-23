@@ -265,6 +265,7 @@ struct ImgRes {
     format: g::Format,
     size: [u32; 2],
     layers: u32,
+    mips: u32,
     /// Layout at the current end of the recorded command stream.
     layout: vk::ImageLayout,
 }
@@ -289,7 +290,7 @@ impl ImgRes {
         vk::ImageSubresourceRange {
             aspect_mask: aspect_of(self.format),
             base_mip_level: 0,
-            level_count: 1,
+            level_count: self.mips,
             base_array_layer: 0,
             layer_count: self.layers,
         }
@@ -628,6 +629,7 @@ impl RtVk {
             format,
             size,
             layers: 1,
+            mips: 1,
             layout,
         }));
         g::Image(self.images.len() as u32 - 1)
@@ -1195,7 +1197,7 @@ impl RtGpu for RtVk {
         unsafe { self.ctx.device.cmd_copy_buffer(cb, src, dst, &region) };
     }
 
-    fn create_image(&mut self, desc: &g::ImageDesc) -> g::Image {
+    fn create_image_mips(&mut self, desc: &g::ImageDesc, mips: u32) -> g::Image {
         let mut u = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         if desc.usage.sampled {
             u |= vk::ImageUsageFlags::SAMPLED;
@@ -1206,7 +1208,7 @@ impl RtGpu for RtVk {
         if desc.usage.target {
             u |= if desc.format.is_depth() { vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT } else { vk::ImageUsageFlags::COLOR_ATTACHMENT };
         }
-        let make = |ctx: &_| LayeredImage::new(ctx, desc.width.max(1), desc.height.max(1), desc.layers.max(1), vk_format(desc.format), u, desc.label);
+        let make = |ctx: &_| LayeredImage::new(ctx, desc.width.max(1), desc.height.max(1), desc.layers.max(1), mips, vk_format(desc.format), u, desc.label);
         let img = match make(&self.ctx) {
             Ok(i) => i,
             Err(_) => {
@@ -1220,6 +1222,7 @@ impl RtGpu for RtVk {
             format: desc.format,
             size: [desc.width.max(1), desc.height.max(1)],
             layers: desc.layers.max(1),
+            mips: mips.max(1),
             layout: vk::ImageLayout::UNDEFINED,
         }));
         g::Image(self.images.len() as u32 - 1)
@@ -1229,11 +1232,12 @@ impl RtGpu for RtVk {
         self.image(image).size
     }
 
-    fn write_image(&mut self, image: g::Image, layer: u32, data: &[u8]) {
-        let (size, format, layers) = {
+    fn write_image_mip(&mut self, image: g::Image, layer: u32, mip: u32, data: &[u8]) {
+        let (size, format, layers, mips) = {
             let r = self.image(image);
-            (r.size, r.format, r.layers)
+            (r.size.map(|s| (s >> mip).max(1)), r.format, r.layers, r.mips)
         };
+        assert!(mip < mips, "rt_vk: write_image mip {mip} of {mips}");
         assert!(layer < layers, "rt_vk: write_image layer {layer} of {layers}");
         assert_eq!(data.len() as u64, size[0] as u64 * size[1] as u64 * format.bytes_per_texel() as u64, "rt_vk: write_image size");
         self.barrier(&[image]);
@@ -1243,7 +1247,7 @@ impl RtGpu for RtVk {
             .buffer_offset(at)
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: aspect_of(format),
-                mip_level: 0,
+                mip_level: mip,
                 base_array_layer: layer,
                 layer_count: 1,
             })

@@ -844,7 +844,7 @@ fn ask_for(g: &mut dyn Guest, area: u16, scene: u8) -> bool {
 
 /// Continue after Game Over starts this area again. The game only takes
 /// that copy at its story's own steps, so it would go back to the story.
-fn continue_here(g: &mut dyn Guest) {
+pub(crate) fn continue_here(g: &mut dyn Guest) {
     for i in (0..SAVE_LEN).step_by(4) {
         let v = g.read_u32(SAVE_NOW + i);
         g.write_u32(SAVE_CONTINUE + i, v);

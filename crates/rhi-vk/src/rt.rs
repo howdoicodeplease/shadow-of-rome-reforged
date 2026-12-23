@@ -271,7 +271,7 @@ impl Rt {
     }
 }
 
-/// A 2D image with array layers (one mip), and its views: `view_2d` (layer
+/// A 2D image with array layers and mips, and its views: `view_2d` (layer
 /// 0) and `view_array` (every layer).
 pub struct LayeredImage {
     ctx: Arc<Context>,
@@ -279,6 +279,7 @@ pub struct LayeredImage {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub layers: u32,
+    pub mips: u32,
     pub aspect: vk::ImageAspectFlags,
     pub view_2d: vk::ImageView,
     pub view_array: vk::ImageView,
@@ -286,13 +287,14 @@ pub struct LayeredImage {
 }
 
 impl LayeredImage {
-    pub fn new(ctx: &Arc<Context>, width: u32, height: u32, layers: u32, format: vk::Format, usage: vk::ImageUsageFlags, name: &str) -> Result<Self> {
+    pub fn new(ctx: &Arc<Context>, width: u32, height: u32, layers: u32, mips: u32, format: vk::Format, usage: vk::ImageUsageFlags, name: &str) -> Result<Self> {
         let layers = layers.max(1);
+        let mips = mips.max(1);
         let ci = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D { width, height, depth: 1 })
-            .mip_levels(1)
+            .mip_levels(mips)
             .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -307,6 +309,7 @@ impl LayeredImage {
             format,
             extent: vk::Extent2D { width, height },
             layers,
+            mips,
             aspect: if crate::resource::is_depth(format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR },
             view_2d: vk::ImageView::null(),
             view_array: vk::ImageView::null(),
@@ -345,7 +348,7 @@ impl LayeredImage {
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: self.aspect,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: self.mips,
                 base_array_layer: 0,
                 layer_count: layers,
             });

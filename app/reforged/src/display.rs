@@ -358,6 +358,12 @@ pub struct Display {
     /// Text drawn from the high-resolution font (true) or the PS2's
     /// bitmap font (false); F8 switches in game.
     pub crisp_text: bool,
+    /// Button icons drawn for the device in use (true, `button_icons =
+    /// device`), or the game's own PS2 ones (`original`).
+    pub button_icons: bool,
+    /// The HUD's small pictures (weapons, items, the coin) sharp (true,
+    /// `item_pictures = sharp`), or the game's own (`original`).
+    pub item_pictures: bool,
     /// The HUD, menus and text drawn by their own renderer (true, the
     /// default) or through the PS2 graphics path (`hud_renderer`).
     pub hud_native: bool,
@@ -913,6 +919,8 @@ impl Display {
             title_modern: true,
             pause_modern: true,
             crisp_text: true,
+            button_icons: true,
+            item_pictures: true,
             hud_native: true,
             hud_pc: true,
             hud_modern: true,
@@ -1102,6 +1110,8 @@ impl Display {
                 // file had it on (the default), so it is not read as a choice.
                 "dust_layers" => {}
                 "haze" if matches!(v.trim(), "true" | "false") => {}
+                "button_icons" => self.button_icons = !v.eq_ignore_ascii_case("original"),
+                "item_pictures" => self.item_pictures = !v.eq_ignore_ascii_case("original"),
                 "text" => self.crisp_text = !v.eq_ignore_ascii_case("original"),
                 "hud_style" => self.hud_modern = !v.trim().eq_ignore_ascii_case("exact"),
                 "hud_renderer" => {
@@ -1751,6 +1761,10 @@ impl Display {
              pause = {}\n\
              # text: crisp (sharp at any resolution) or original (the PS2's bitmap font); F8 switches in game\n\
              text = {}\n\
+             # button_icons: device (sharp, for the controller or keyboard in use) or original (the PS2's)\n\
+             button_icons = {}\n\
+             # item_pictures: sharp (weapons, items and the coin on the HUD) or original (the game's own)\n\
+             item_pictures = {}\n\
              # HUD, menus and text: pc (own renderer; the gameplay HUD drawn from the game's HUD\n\
              # records, each part kept at its edge), native (own renderer, HUD from its PS2\n\
              # register list) or original (drawn like the PS2 did)\n\
@@ -1885,7 +1899,7 @@ impl Display {
              street_crowds = {}\n\
              # foliage wind and grass: trees and bushes sway, grass tufts on grass patches (on/off; native renderer only)\n\
              foliage = {}\n\
-             # 3D walls and ground: joints, stones and planks are real shapes (on/off; native renderer only; so far the city arena and the cells under it)\n\
+             # 3D walls and ground: joints, stones and planks are real shapes (on/off; native renderer only; in the areas of the story)\n\
              relief = {}\n\
              # letters PC wording in the game's messages may use: font = every letter of the game's font, list = only those the message list already uses\n\
              pc_text_letters = {}\n\
@@ -2029,6 +2043,8 @@ impl Display {
             if self.title_modern { "modern" } else { "original" },
             if self.pause_modern { "modern" } else { "original" },
             if self.crisp_text { "crisp" } else { "original" },
+            if self.button_icons { "device" } else { "original" },
+            if self.item_pictures { "sharp" } else { "original" },
             if !self.hud_native { "original" } else if self.hud_pc { "pc" } else { "native" },
             if self.hud_modern { "modern" } else { "exact" },
             if !self.tex_store { "ps2" } else if self.tex_table { "area" } else { "pc" },
@@ -2514,6 +2530,8 @@ ambient_occlusion = ray-traced
             title_modern: true,
             pause_modern: true,
             crisp_text: true,
+            button_icons: true,
+            item_pictures: true,
             hud_native: true,
             hud_pc: true,
             hud_modern: true,
@@ -2636,6 +2654,14 @@ ambient_occlusion = ray-traced
         assert!(!d.crisp_text);
         d.parse("text = crisp\n");
         assert!(d.crisp_text);
+        d.parse("button_icons = original\n");
+        assert!(!d.button_icons);
+        d.parse("button_icons = device\n");
+        assert!(d.button_icons);
+        d.parse("item_pictures = original\n");
+        assert!(!d.item_pictures);
+        d.parse("item_pictures = sharp\n");
+        assert!(d.item_pictures);
         d.parse("show_fps = true\n");
         assert_eq!(d.perf, crate::perf_overlay::Level::Compact);
         d.parse("performance = full\nframe_graph = on\n");

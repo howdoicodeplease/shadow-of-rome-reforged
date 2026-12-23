@@ -154,6 +154,8 @@ pub(super) struct Now {
     pub in_run: bool,
     pub wave: u32,
     pub coop_view: &'static str,
+    /// Team Fights: a round is over (rounds won so far, red and blue).
+    pub team_over: Option<[u8; 2]>,
     pub title_line: Option<bool>,
     pub loading: f32,
     pub settings_open: bool,
@@ -473,6 +475,7 @@ impl Game {
             n.wave = wave;
             n.coop_view = view;
             n.title_line = cm.test_title_line();
+            n.team_over = cm.test_team_over();
         } else {
             n.coop_view = "none";
         }
@@ -758,7 +761,7 @@ impl Game {
                 }
                 t.phase = Phase::Next;
             }
-            Cmd::MenuFirst | Cmd::MenuLast | Cmd::TitleLine | Cmd::Maker(_) | Cmd::Friend(..) | Cmd::Wait(_) | Cmd::Watch(_) | Cmd::Maybe(..) => {}
+            Cmd::MenuFirst | Cmd::MenuLast | Cmd::TitleLine | Cmd::Maker(_) | Cmd::Mode(_) | Cmd::Alone | Cmd::Friend(..) | Cmd::Wait(_) | Cmd::Watch(_) | Cmd::Maybe(..) => {}
         }
         if let Some(t) = self.play_test.as_mut() {
             if t.phase == Phase::Next {
@@ -989,6 +992,26 @@ impl Game {
                     finished = true;
                 }
             }
+            Cmd::Alone => {
+                if self.coop_menu.as_mut().is_some_and(|c| c.test_seats_n(1)) {
+                    finished = true;
+                } else if waited > 30.0 {
+                    t.check(true, "STUCK", &format!("no seats screen ({})", now.text()), None);
+                    finished = true;
+                }
+            }
+            Cmd::Mode(name) => {
+                if t.taps_busy() {
+                    return;
+                }
+                if self.coop_menu.as_mut().is_some_and(|c| c.test_select(name)) {
+                    t.tap(btn::CROSS, 1);
+                    finished = true;
+                } else if waited > 15.0 {
+                    t.check(true, "MENU", &format!("More Modes has no line {name:?} ({})", now.text()), None);
+                    finished = true;
+                }
+            }
             Cmd::Friend(online, mode) => {
                 let begun = if *online {
                     begin_online = self.online.as_ref().is_some_and(|o| o.host && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= crate::online_test::players_wanted());
@@ -1064,6 +1087,13 @@ impl Game {
             // The game runs on but no picture comes (a render thread that
             // died, a lost device): fail the route and let the parent
             // start the game again for the next one.
+            // Paused, in a menu or on a card the picture may be held on
+            // purpose: count only play.
+            if !now.playing() {
+                t.last_new = Instant::now();
+                t.last_new_tick = ticks;
+                return;
+            }
             let still = t.last_new.elapsed().as_secs_f32();
             // SOR_PLAY_TEST_SLOW=1: a software renderer, seconds a picture.
             let limit = if std::env::var_os("SOR_PLAY_TEST_SLOW").is_some() { 90.0 } else { 6.0 };
@@ -1358,6 +1388,11 @@ fn cond_true(c: &Cond, arg: Option<u32>, n: &Now, t: &Child) -> bool {
         Cond::ModesOpen => n.modes_open,
         Cond::WeeklyPage => n.coop_view == "weekly page",
         Cond::WeeklyCard => n.coop_view == "weekly card",
+        Cond::TrialPick => n.coop_view == "trial pick card",
+        Cond::TrialOver => n.coop_view == "trial over card",
+        Cond::RushCard => n.coop_view == "boss rush card",
+        Cond::Assign => n.coop_view == "assign screen",
+        Cond::TeamOver => n.team_over.is_some(),
         Cond::Pause => n.pause,
         Cond::Menu => n.menu.is_some(),
         Cond::Choice => n.menu.as_ref().is_some_and(|m| m.0.contains("Choice")),

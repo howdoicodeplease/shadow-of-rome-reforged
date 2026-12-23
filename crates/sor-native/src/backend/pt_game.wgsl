@@ -14,7 +14,7 @@ struct PtPreFrame {
     // Target size in texels (xy); z: wet ground level (0..3), w: +1 / -1,
     // the sign of world y that points up.
     size: vec4<f32>,
-    // Eye position (xyz), w: 1 = strand hair.
+    // Eye position (xyz), w: 1 = fine strands on hair.
     eye: vec4<f32>,
     // Direction to the key light (xyz), w = 1 when there is one.
     key_light: vec4<f32>,
@@ -33,7 +33,8 @@ struct PtPreDraw {
     // roughness, metallic, kind (0.5 = character/object, 1 = level), shiny.
     params: vec4<f32>,
     // Texture-pack maps: slot (-1 none), bits (1 normal, 2 roughness,
-    // 4 metal, 8 ao), 1 when the texture clamps to its edge.
+    // 4 metal, 8 ao), 1 when the texture clamps to its edge, the side it is
+    // drawn from (`pre_far_side`).
     maps: vec4<f32>,
     // x: albedo layer (-1: none, use `base`), y: 1 = level (vertex colour
     // is baked light), 0.5 = character (vertex colour is the game's light).
@@ -113,6 +114,10 @@ fn relief_normal(n: vec3<f32>, v: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> ve
     return r;
 }
 
+// One mip sharper than this pass's own pixels ask for: its pixels are moved
+// about and gathered over frames, often into a bigger picture (DLSS).
+const SHARP: f32 = 0.5;
+
 struct PtHair {
     // 0: no hair here.
     amount: f32,
@@ -128,16 +133,21 @@ struct PtHair {
 // everywhere else.
 fn pt_hair(uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> PtHair {
     var h = PtHair(0.0, 0.5, 0.5, vec2<f32>(1.0, 0.0));
-    if pf.eye.w < 0.5 || pd.maps.x < 0.0 || pd.params.z > 0.75 || (u32(pd.maps.y) & 1u) == 0u {
+    if pd.maps.x < 0.0 || pd.params.z > 0.75 || (u32(pd.maps.y) & 1u) == 0u {
         return h;
     }
-    let a = textureSampleGrad(pack_maps, pack_samp, pt_uv(uv), i32(pd.maps.x) * 2, du1, du2).a;
+    let a = textureSampleGrad(pack_maps, pack_samp, pt_uv(uv), i32(pd.maps.x) * 2, du1 * SHARP, du2 * SHARP).a;
     if a >= 0.998 {
         return h;
     }
     h.amount = 1.0 - smoothstep(0.97, 0.998, a);
     let phi = a * (255.0 / 254.0) * 3.14159265;
     h.along = vec2<f32>(cos(phi), sin(phi));
+    // The fine strands are a setting (F1 > Strand hair); that hair is not
+    // skin, cloth or metal is not.
+    if pf.eye.w < 0.5 {
+        return h;
+    }
     // Thin across, long along, in texels of a 512 wide map.
     let across = vec2<f32>(-h.along.y, h.along.x) * 512.0 * 2.5;
     let q = vec2<f32>(dot(uv, across), dot(uv, h.along) * 512.0 * 0.12);
@@ -150,18 +160,18 @@ fn pt_hair(uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> PtHair {
 
 // The texture's alpha, 1 = solid.
 fn pt_alpha(uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>) -> f32 {
-    return textureSampleGrad(albedo_layers, pack_samp, pt_uv(uv), i32(max(pd.pt.x, 0.0)), du1, du2).a;
+    return textureSampleLevel(albedo_layers, pack_samp, pt_uv(uv), i32(max(pd.pt.x, 0.0)), 0.0).a;
 }
 
 // The surface's linear colour, before wetness (`uv`: where its texture is read).
 fn pt_albedo(i: PtPreOut, uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>, hair: PtHair) -> vec3<f32> {
     var albedo = pd.base.rgb;
     if pd.pt.x >= 0.0 {
-        let t = textureSampleGrad(albedo_layers, pack_samp, uv, i32(pd.pt.x), du1, du2).rgb;
+        let t = textureSampleGrad(albedo_layers, pack_samp, uv, i32(pd.pt.x), du1 * SHARP, du2 * SHARP).rgb;
         albedo = pow(max(t * (1.0 + (hair.strand - 0.5) * 0.55 * hair.amount), vec3<f32>(0.0)), vec3<f32>(2.2));
     }
     if pf.room_lo.w > 0.5 && pd.params.z <= 0.75 {
-        albedo = min(albedo * select(pf.room_lo.w, pd.cut.z, pd.cut.z > 0.0), vec3<f32>(0.9));
+        albedo = min(albedo * select(pf.room_lo.w, abs(pd.cut.z), pd.cut.z != 0.0), vec3<f32>(0.9));
     }
     if pf.room_lo.w > 0.5 && pf.room_hi.w > 0.5 && pd.params.z > 0.75 {
         // This level's stored light is paint too: its hue stays.
@@ -211,6 +221,7 @@ fn fs_pt_solid(i: PtPreOut) -> PtPreTargets {
 fn pt_surface(i: PtPreOut) -> PtPreTargets {
     let dp1 = dpdx(i.world);
     let dp2 = dpdy(i.world);
+    let far_side = pre_far_side(pd.maps.w, i.normal, pf.eye.xyz - i.world, dp1, dp2);
     var n = i.normal;
     let l = length(n);
     n = select(vec3<f32>(0.0, 1.0, 0.0), n / l, l > 1e-8);
@@ -235,8 +246,8 @@ fn pt_surface(i: PtPreOut) -> PtPreTargets {
         uv = g.xy;
     }
     // See-through texels of alpha-tested draws: no surface here.
-    let cut_a = textureSampleGrad(albedo_layers, pack_samp, uv, i32(max(pd.cut.x, 0.0)), du1, du2).a;
-    if pd.cut.y > 0.0 && cut_a < pd.cut.y {
+    let cut_a = textureSampleLevel(albedo_layers, pack_samp, uv, i32(max(pd.cut.x, 0.0)), 0.0).a;
+    if far_side || (pd.cut.y > 0.0 && cut_a < pd.cut.y) {
         discard;
     }
     if pf.room_lo.w > 0.5 && (any(i.world < pf.room_lo.xyz) || any(i.world > pf.room_hi.xyz)) {
@@ -254,7 +265,7 @@ fn pt_surface(i: PtPreOut) -> PtPreTargets {
         let layer = i32(pd.maps.x) * 2;
         let bits = u32(pd.maps.y);
         if (bits & 1u) != 0u {
-            let t = textureSampleGrad(pack_maps, pack_samp, uv, layer, du1, du2).xyz * 2.0 - 1.0;
+            let t = textureSampleGrad(pack_maps, pack_samp, uv, layer, du1 * SHARP, du2 * SHARP).xyz * 2.0 - 1.0;
             let dp2perp = cross(dp2, n);
             let dp1perp = cross(n, dp1);
             let tt = dp2perp * du1.x + dp1perp * du2.x;
@@ -281,7 +292,7 @@ fn pt_surface(i: PtPreOut) -> PtPreTargets {
                 }
             }
         }
-        let orm = textureSampleGrad(pack_maps, pack_samp, uv, layer + 1, du1, du2);
+        let orm = textureSampleGrad(pack_maps, pack_samp, uv, layer + 1, du1 * SHARP, du2 * SHARP);
         if (bits & 2u) != 0u {
             rough = orm.r;
         }
@@ -295,11 +306,22 @@ fn pt_surface(i: PtPreOut) -> PtPreTargets {
         if (bits & 16u) != 0u && pd.params.z <= 0.75 {
             sss = orm.a;
         }
-        // Hair is never metal, and shines softly.
+        // Hair is never metal, and shines softly, each strand its own: one
+        // even sheen made short black hair a grey helmet.
         metal = metal * (1.0 - hair.amount);
-        rough = mix(rough, clamp(rough, 0.45, 0.6), hair.amount);
+        rough = mix(rough, 0.5 + 0.35 * hair.strand, hair.amount);
     }
     var albedo = pt_albedo(i, uv, du1, du2, hair);
+    // Very dark skin shows its shape by its shine (the game gives it a strong,
+    // narrow one), not by its colour.
+    let dark = 1.0 - smoothstep(0.0, 0.06, dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    rough = mix(rough, min(rough, 0.3), dark * sss * (1.0 - hair.amount));
+    // Dark hair is painted near black, for the game's doubling light: as a
+    // real surface it is a black hole. Brought up to dark brown hair, so its
+    // shape and its painted strands show. Not where it thins out over skin.
+    let hair_lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let lift = hair.amount * (1.0 - smoothstep(0.015, 0.09, hair_lum));
+    albedo = mix(albedo, mix(vec3<f32>(hair_lum), albedo, 0.75) * 3.2 + vec3<f32>(0.0035, 0.0024, 0.0017), lift);
     albedo = albedo * mix(1.0, 0.55, wet);
     var mv = vec2<f32>(0.0);
     let c = pf.pixel_from_world * vec4<f32>(i.world, 1.0);
@@ -310,7 +332,10 @@ fn pt_surface(i: PtPreOut) -> PtPreTargets {
     var o: PtPreTargets;
     rough = mix(rough, 0.05, wet);
     // Metal -1: a painted figure, matte (`PBR_MATTE`).
-    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, select(metal, -1.0, pd.cut.z > 0.0));
+    // So is dark hair: any sheen at all, on heads this smooth, covers the
+    // painted strands with a grey gloss.
+    let dark_hair = hair.amount > 0.5 && dark > 0.35;
+    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, select(metal, -1.0, pd.cut.z > 0.0 || dark_hair));
     o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
     // a: 1 - skin amount (1 = no subsurface scattering).
     o.albedo = vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 - sss);

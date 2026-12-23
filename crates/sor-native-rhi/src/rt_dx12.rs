@@ -214,6 +214,7 @@ struct Img {
     format: Format,
     size: [u32; 2],
     layers: u32,
+    mips: u32,
     state: D3D12_RESOURCE_STATES,
     /// Imported: the state the host keeps it in between frames.
     home: Option<D3D12_RESOURCE_STATES>,
@@ -272,7 +273,7 @@ struct FrameRes {
 
 enum Pending {
     Buffer { dst: u32, offset: u64, src: ID3D12Resource, src_offset: u64, size: u64 },
-    Image { dst: u32, layer: u32, src: ID3D12Resource, src_offset: u64, pitch: u32 },
+    Image { dst: u32, layer: u32, mip: u32, src: ID3D12Resource, src_offset: u64, pitch: u32 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -548,9 +549,9 @@ impl RtDx12 {
                         self.copy_to_buffer(dst, offset, &src, src_offset, size);
                     }
                 }
-                Pending::Image { dst, layer, src, src_offset, pitch } => {
+                Pending::Image { dst, layer, mip, src, src_offset, pitch } => {
                     if self.images.try_get(dst).is_some() {
-                        self.copy_to_image(dst, layer, &src, src_offset, pitch);
+                        self.copy_to_image(dst, layer, mip, &src, src_offset, pitch);
                     }
                 }
             }
@@ -652,6 +653,8 @@ impl RtDx12 {
             format,
             size,
             layers: desc.DepthOrArraySize as u32,
+            // Only the first level is used (as before mips were known here).
+            mips: 1,
             state,
             home: Some(state),
             srv,
@@ -870,14 +873,15 @@ impl RtDx12 {
         unsafe { list.CopyBufferRegion(&self.buffers.get(dst).res.raw, offset, src, src_offset, size) };
     }
 
-    fn copy_to_image(&mut self, dst: u32, layer: u32, src: &ID3D12Resource, src_offset: u64, pitch: u32) {
+    fn copy_to_image(&mut self, dst: u32, layer: u32, mip: u32, src: &ID3D12Resource, src_offset: u64, pitch: u32) {
         let list = self.list.clone().unwrap();
         let mut n = Needs::default();
         n.add(Key::Img(dst), D3D12_RESOURCE_STATE_COPY_DEST);
         self.barriers(&list, &n);
         let img = self.images.get(dst);
-        let d = subresource(&img.raw, layer);
-        let s = footprint(src, src_offset, img.copy, img.size, pitch);
+        // Subresources run through a layer's mips, then to the next layer.
+        let d = subresource(&img.raw, layer * img.mips + mip);
+        let s = footprint(src, src_offset, img.copy, img.size.map(|s| (s >> mip).max(1)), pitch);
         // SAFETY: recording list; both resources live; the footprint is
         // 512-aligned with a 256-aligned pitch and covers the layer.
         unsafe { list.CopyTextureRegion(&d, 0, 0, 0, &s, None) };
@@ -1028,7 +1032,7 @@ impl RtDx12 {
                         D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                             Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
                                 MostDetailedMip: 0,
-                                MipLevels: 1,
+                                MipLevels: m.mips,
                                 FirstArraySlice: 0,
                                 ArraySize: m.layers,
                                 PlaneSlice: 0,
@@ -1037,7 +1041,7 @@ impl RtDx12 {
                         }
                     } else {
                         D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: m.mips, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
                         }
                     },
                 };
@@ -1233,7 +1237,7 @@ impl RtGpu for RtDx12 {
         }
     }
 
-    fn create_image(&mut self, desc: &ImageDesc) -> Image {
+    fn create_image_mips(&mut self, desc: &ImageDesc, mips: u32) -> Image {
         let u = desc.usage;
         let depth = desc.format.is_depth();
         assert!(!(depth && u.storage), "rt_dx12: {}: depth images cannot be storage images", desc.label);
@@ -1253,7 +1257,7 @@ impl RtGpu for RtDx12 {
             Width: desc.width as u64,
             Height: desc.height,
             DepthOrArraySize: desc.layers.max(1) as u16,
-            MipLevels: 1,
+            MipLevels: mips.max(1) as u16,
             Format: res_format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -1267,6 +1271,7 @@ impl RtGpu for RtDx12 {
             format: desc.format,
             size: [desc.width, desc.height],
             layers: desc.layers.max(1),
+            mips: mips.max(1),
             state: D3D12_RESOURCE_STATE_COMMON,
             home: None,
             srv: if depth { Some(DXGI_FORMAT_R32_FLOAT) } else { Some(f) },
@@ -1283,11 +1288,12 @@ impl RtGpu for RtDx12 {
         self.images.get(image.0).size
     }
 
-    fn write_image(&mut self, image: Image, layer: u32, data: &[u8]) {
-        let (size, format, layers) = {
+    fn write_image_mip(&mut self, image: Image, layer: u32, mip: u32, data: &[u8]) {
+        let (size, format, layers, mips) = {
             let m = self.images.get(image.0);
-            (m.size, m.format, m.layers)
+            (m.size.map(|s| (s >> mip).max(1)), m.format, m.layers, m.mips)
         };
+        assert!(mip < mips, "rt_dx12: write_image mip {mip} of {mips}");
         assert!(layer < layers, "rt_dx12: write_image layer {layer} of {layers}");
         let row = (size[0] * format.bytes_per_texel()) as usize;
         assert_eq!(data.len(), row * size[1] as usize, "rt_dx12: write_image wants one whole layer");
@@ -1300,21 +1306,23 @@ impl RtGpu for RtDx12 {
             }
         });
         if self.recording() {
-            self.copy_to_image(image.0, layer, &src, src_offset, pitch);
+            self.copy_to_image(image.0, layer, mip, &src, src_offset, pitch);
         } else {
-            self.pending.push(Pending::Image { dst: image.0, layer, src, src_offset, pitch });
+            self.pending.push(Pending::Image { dst: image.0, layer, mip, src, src_offset, pitch });
         }
     }
 
     fn create_sampler(&mut self, linear: bool, repeat: bool) -> Sampler {
         let a = if repeat { D3D12_TEXTURE_ADDRESS_MODE_WRAP } else { D3D12_TEXTURE_ADDRESS_MODE_CLAMP };
         let desc = D3D12_SAMPLER_DESC {
-            Filter: if linear { D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT } else { D3D12_FILTER_MIN_MAG_MIP_POINT },
+            // As the Vulkan side's sampler: smooth between mips, sharp at a
+            // grazing angle.
+            Filter: if linear { D3D12_FILTER_ANISOTROPIC } else { D3D12_FILTER_MIN_MAG_MIP_POINT },
             AddressU: a,
             AddressV: a,
             AddressW: a,
             MipLODBias: 0.0,
-            MaxAnisotropy: 1,
+            MaxAnisotropy: if linear { 16 } else { 1 },
             ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
             BorderColor: [0.0; 4],
             MinLOD: 0.0,

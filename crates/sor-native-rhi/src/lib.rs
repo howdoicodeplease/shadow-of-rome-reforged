@@ -25,6 +25,7 @@ use sor_native::reference::{depth_scale, stage_back_face, stage_lit, stage_strip
 
 pub mod fs;
 pub mod packtex;
+pub mod indexed;
 pub mod gs;
 pub mod prep_more;
 pub mod prep_shadows;
@@ -42,6 +43,10 @@ pub mod rt_dx12;
 /// The shaders, shared with the wgpu backend.
 pub const MODEL_WGSL: &str = include_str!("../../sor-native/src/backend/model.wgsl");
 pub const STAGE_WGSL: &str = include_str!("../../sor-native/src/backend/stage.wgsl");
+/// How much of the game's LightMap shine is left on a part drawn with
+/// material shading, whose own highlights do most of its job.
+const SHINE_OVER_MATERIAL: f32 = 0.35;
+
 /// Per-pixel material shading for models (`fs_material`): appended to
 /// [`MODEL_WGSL`], see [`model_material_wgsl`].
 pub const MATERIAL_WGSL: &str = include_str!("../shaders/model_material.wgsl");
@@ -59,7 +64,7 @@ pub fn model_material_wgsl() -> String {
 pub fn model_wgsl_rhi(src: &str) -> String {
     let s = src.replacen(
         "    fx: vec4<f32>,\n};",
-        "    fx: vec4<f32>,\n    // Joint matrices bound (x) and last frame's (y), and where this\n    // instance's start in the joint arrays (z, w): the persistent path.\n    jcount: vec4<u32>,\n    // In-between frames blended on the GPU (z = 1): the joints at x and\n    // last frame's at y of the way from the previous tick's (in the\n    // `prev_joints` array) to the newest (`joints`).\n    jmix: vec4<f32>,\n};",
+        "    fx: vec4<f32>,\n    // Joint matrices bound (x) and last frame's (y), and where this\n    // instance's start in the joint arrays (z, w): the persistent path.\n    jcount: vec4<u32>,\n    // In-between frames blended on the GPU (z = 1): the joints at x and\n    // last frame's at y of the way from the previous tick's (in the\n    // `prev_joints` array) to the newest (`joints`). w = 1: the draw is\n    // indexed.\n    jmix: vec4<f32>,\n};",
         1,
     );
     let s = s.replace("arrayLength(&joints)", "P.jcount.x").replace("arrayLength(&prev_joints)", "P.jcount.y");
@@ -79,6 +84,7 @@ pub fn model_wgsl_rhi(src: &str) -> String {
             "return prev_joints[i];",
             "if (PS[PI].jmix.z > 0.5) {\n        let a = prev_joints[PS[PI].jcount.w + i];\n        return a + (joints[PS[PI].jcount.z + i] - a) * PS[PI].jmix.y;\n    }\n    return prev_joints[PS[PI].jcount.w + i];",
         );
+    let s = s.replacen("fn indexed() -> bool {\n    return false;", "fn indexed() -> bool {\n    return PS[PI].jmix.w > 0.5;", 1);
     // Every fragment entry reads its instance first.
     let mut out = String::with_capacity(s.len() + 256);
     let mut rest = s.as_str();
@@ -90,7 +96,7 @@ pub fn model_wgsl_rhi(src: &str) -> String {
         rest = &rest[end..];
     }
     out.push_str(rest);
-    debug_assert!(out.contains("jcount: vec4<u32>") && out.contains("inst: u32") && out.contains("PI = ii;") && out.contains("o.inst = PI;") && !out.contains("arrayLength(&joints)"));
+    debug_assert!(out.contains("jcount: vec4<u32>") && out.contains("inst: u32") && out.contains("PI = ii;") && out.contains("o.inst = PI;") && out.contains("jmix.w > 0.5") && !out.contains("arrayLength(&joints)"));
     out
 }
 
@@ -122,17 +128,19 @@ fn replace_ident_dot(src: &str, name: &str, with: &str) -> String {
 pub struct RhiModelParams {
     pub p: ModelParams,
     pub jcount: [u32; 4],
-    /// See `jmix` in [`model_wgsl_rhi`]: zero but for GPU-blended joints.
+    /// See `jmix` in [`model_wgsl_rhi`]: zero but for GPU-blended joints
+    /// and indexed draws.
     pub jmix: [f32; 4],
 }
 
 impl RhiModelParams {
     /// `jmix` for a record: blend at `t` (and `t - 1` for last frame's)
-    /// when its joints are blended on the GPU.
-    pub fn jmix(jlerp: Option<f32>) -> [f32; 4] {
+    /// when its joints are blended on the GPU; whether it is indexed.
+    pub fn jmix(jlerp: Option<f32>, indexed: bool) -> [f32; 4] {
+        let w = indexed as u32 as f32;
         match jlerp {
-            Some(t) => [t, t - 1.0, 1.0, 0.0],
-            None => [0.0; 4],
+            Some(t) => [t, t - 1.0, 1.0, w],
+            None => [0.0, 0.0, 0.0, w],
         }
     }
 }
@@ -434,6 +442,9 @@ pub enum Rec {
         /// The clipping programs read the continuous strip.
         continuous: bool,
         vertices: u32,
+        /// Drawn through the triangle list as an index buffer, `vertices`
+        /// its indices ([`indexed`]).
+        indexed: bool,
         /// With `pipe.material`: the texture whose maps to bind, and the
         /// material constants.
         material: Option<(u64, MaterialParams)>,
@@ -454,6 +465,8 @@ pub enum Rec {
         /// With `pipe.material`: the texture whose maps to bind, and the
         /// material constants.
         material: Option<(u64, MaterialParams)>,
+        /// Drawn through [`StageMeshData::indices`] ([`indexed`]; `per` 3).
+        indexed: bool,
     },
 }
 
@@ -462,6 +475,10 @@ pub enum Rec {
 pub struct Stats {
     pub items: u64,
     pub triangles: u64,
+    /// Of them, drawn through an index buffer ([`indexed`]).
+    pub indexed: u64,
+    /// Vertex shader runs of the draws that are not (models and levels).
+    pub corners: u64,
     pub skipped: std::collections::BTreeMap<&'static str, u64>,
     /// Hand-overs between wgpu and the native backend (each one a break in
     /// the command stream).
@@ -502,6 +519,10 @@ pub struct StageMeshData {
     /// Meshlet bounds: per [`MESHLET_TRIS`] triangle slots, a bounding
     /// sphere (centre, radius; radius -1 for a cluster of padding only).
     pub clusters: Vec<u8>,
+    /// The same spheres, for the CPU ([`indexed`]).
+    pub spheres: Vec<[f32; 4]>,
+    /// Three vertex numbers per triangle slot: the index buffer.
+    pub indices: Vec<u8>,
 }
 
 pub fn model_mesh_data(mesh: &ModelMesh) -> ModelMeshData {
@@ -562,6 +583,8 @@ pub fn stage_mesh_data(mesh: &StageMesh) -> StageMeshData {
         tris: nonempty(bytemuck::cast_slice(&tris), 32),
         ranges,
         clusters: nonempty(bytemuck::cast_slice(&clusters), 16),
+        spheres: clusters,
+        indices: nonempty(bytemuck::cast_slice(&indexed::stage_indices(&tris)), 16),
     }
 }
 
@@ -714,6 +737,11 @@ pub struct Prep {
     pub stage_ranges: HashMap<MeshKey, Vec<(u32, u32)>>,
     /// Model meshes' triangle counts: separate batches, continuous strip.
     pub model_tris: HashMap<MeshKey, (u32, u32)>,
+    /// The API module draws indexed records (the persistent path), and what
+    /// it takes to know which draws can be ([`indexed`]).
+    pub indexed: bool,
+    pub model_boxes: HashMap<MeshKey, indexed::JointBoxes>,
+    pub stage_spheres: HashMap<MeshKey, Vec<[f32; 4]>>,
     pub textures: HashMap<u64, [u32; 2]>,
     /// Parallax relief depth of native textures that carry a height in
     /// alpha (`sor_native::parallax`), by key; as the wgpu backend's.
@@ -728,6 +756,9 @@ pub struct Prep {
     /// How hurt each character is, by model instance (`NativeFrame::blood`),
     /// for blood on skin.
     pub blood: HashMap<u32, f32>,
+    /// The part last drawn with material shading (instance, part, mesh):
+    /// its LightMap shine pass follows it (`SHINE_OVER_MATERIAL`).
+    shone: Option<(u32, u32, sor_native::items::MeshKey)>,
     /// Blood splats on the ground (F1 > Display > World > Blood look):
     /// realistic draws them as projected wet-to-dry decals
     /// (`prep_more::BloodDecals`), else the game's way.
@@ -740,6 +771,28 @@ impl Prep {
     /// `sor_native::backend::Backend::set_pixel_shift`).
     pub fn set_pixel_shift(&mut self, scale: [f32; 2]) {
         self.pixel_shift = scale.map(|s| if s > 0.0 { 0.5 / s } else { 0.0 });
+    }
+
+    /// A model mesh was uploaded under `key`.
+    pub fn note_model(&mut self, key: MeshKey, mesh: &ModelMesh, d: &ModelMeshData) {
+        self.model_tris.insert(key, (d.tri_count, d.tri_count_cont));
+        if self.indexed && indexed::on() {
+            self.model_boxes.insert(key, indexed::JointBoxes::of(mesh));
+        }
+    }
+
+    /// A level mesh was uploaded under `key`.
+    pub fn note_stage(&mut self, key: MeshKey, d: StageMeshData) {
+        self.stage_ranges.insert(key, d.ranges);
+        self.stage_spheres.insert(key, d.spheres);
+    }
+
+    /// The mesh under `key` is gone.
+    pub fn forget_mesh(&mut self, key: &MeshKey) {
+        self.model_tris.remove(key);
+        self.model_boxes.remove(key);
+        self.stage_ranges.remove(key);
+        self.stage_spheres.remove(key);
     }
 
     /// Starts a frame: the scene jitter (GS pixels) and whether the camera
@@ -842,21 +895,39 @@ impl Prep {
         for item in items {
             self.stats.items += 1;
             match item {
-                Item::Model(d) => self.model(d, t, &mut out),
+                Item::Model(d) => self.scene_model(d, t, &mut out),
                 Item::Models(set) => {
                     for d in &set.draws {
-                        self.model(d, t, &mut out);
+                        self.scene_model(d, t, &mut out);
                     }
                 }
                 Item::Stage(set) => {
                     for d in &set.draws {
+                        let at = out.len();
                         self.stage(d, t, &mut out);
+                        self.index_stage(&mut out, at);
                     }
                 }
                 _ => skip(&mut self.stats, "item kind not drawn on the native backend yet"),
             }
         }
+        for r in &out {
+            self.stats.corners += match r {
+                Rec::Model { vertices, indexed: false, .. } => u64::from(*vertices),
+                Rec::Stage { count, per, indexed: false, .. } => u64::from(count * per),
+                _ => 0,
+            };
+        }
         out
+    }
+
+    /// [`Self::model`] for the picture (shadow maps draw theirs per corner).
+    fn scene_model(&mut self, d: &ModelDraw, t: &Target, out: &mut Vec<Rec>) {
+        let at = out.len();
+        self.model(d, t, out);
+        if let Some(r) = out.get_mut(at) {
+            self.index_model(r);
+        }
     }
 
     fn model(&mut self, d: &ModelDraw, t: &Target, out: &mut Vec<Rec>) {
@@ -888,7 +959,7 @@ impl Prep {
             Err(why) => return skip(&mut self.stats, why),
         };
         let prev = self.prev_of(&d.part);
-        let params = ModelParams {
+        let mut params = ModelParams {
             wc: d.camera.wc,
             ws: d.camera.ws,
             lv: d.lights.lv,
@@ -935,6 +1006,17 @@ impl Prep {
             }
             _ => None,
         };
+        // The LightMap pass (the PS2's metal shine, bit 7 of the part) over
+        // a part whose material already has highlights of its own: whole
+        // plates went flat white on top of them.
+        if material.is_some() {
+            self.shone = Some((d.part.instance, d.part.part & !0xc0, d.mesh));
+        } else if matches!(program, 7 | 8) && self.shone == Some((d.part.instance, d.part.part & !0xc0, d.mesh)) {
+            if let Some(e) = eye_of(&d.camera.wc) {
+                params.misc[3] *= SHINE_OVER_MATERIAL;
+                params.fx = [e[0], e[1], e[2], 1.0];
+            }
+        }
         if material.is_some() {
             *self.stats.skipped.entry("material shading (drawn)").or_default() += 1;
         }
@@ -959,7 +1041,10 @@ impl Prep {
             tex,
             sampler: self.sampler(m, true),
             continuous,
-            vertices: tri_count * if continuous { 9 } else { 3 },
+            // As `model.wgsl` counts: only the clipping programs take nine
+            // runs a triangle.
+            vertices: tri_count * if matches!(program, 5 | 6 | 8) { 9 } else { 3 },
+            indexed: false,
             material,
         });
     }
@@ -1056,6 +1141,7 @@ impl Prep {
                 tex,
                 sampler: self.sampler(m, true),
                 material,
+                indexed: false,
             });
         }
         for r in &recs {

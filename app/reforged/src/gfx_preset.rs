@@ -120,6 +120,8 @@ struct RemakeOnly {
     title_modern: bool,
     pause_modern: bool,
     crisp_text: bool,
+    button_icons: bool,
+    item_pictures: bool,
     wide_pictures: bool,
     hd_movies: bool,
 }
@@ -132,6 +134,8 @@ const REMAKE_ONLY: RemakeOnly = RemakeOnly {
     title_modern: true,
     pause_modern: true,
     crisp_text: true,
+    button_icons: true,
+    item_pictures: true,
     wide_pictures: true,
     hd_movies: true,
 };
@@ -186,6 +190,8 @@ fn remake_only(d: &Display) -> RemakeOnly {
         title_modern: d.title_modern,
         pause_modern: d.pause_modern,
         crisp_text: d.crisp_text,
+        button_icons: d.button_icons,
+        item_pictures: d.item_pictures,
         wide_pictures: d.wide_pictures,
         hd_movies: d.hd_movies,
     }
@@ -346,6 +352,8 @@ pub fn apply(d: &mut Display, l: Level) {
         d.title_modern = r.title_modern;
         d.pause_modern = r.pause_modern;
         d.crisp_text = r.crisp_text;
+        d.button_icons = r.button_icons;
+        d.item_pictures = r.item_pictures;
         d.wide_pictures = r.wide_pictures;
         d.hd_movies = r.hd_movies;
     }

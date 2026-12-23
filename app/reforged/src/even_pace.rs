@@ -20,6 +20,12 @@
 //! pacing here stands aside. Otherwise none, and a steady 60. (v1 asked it of
 //! every picture, measured up to the main loop's pick-up: in town that was
 //! never true, and in-betweens went from 119 to 70 a second; run22 e/f.)
+//!
+//! Dec 23, path traced arena on the PC, in-betweens off: pacing made it worse
+//! (318 pictures over 20 ms against 23 shown at once), nearly all late waiting
+//! for the swap chain after their time had come. So leave it standing aside
+//! there until that wait is understood; counting the GPU's time here, which
+//! kept the pacing on in the arena, was tried and taken out.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

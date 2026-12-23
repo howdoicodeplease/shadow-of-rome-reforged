@@ -17,6 +17,22 @@ fn figure_lift(kind: f32, usual: f32) -> f32 {
     return select(usual, (kind - 0.55) / 0.19 * 16.0, kind > 0.54);
 }
 
+// Whether this pixel is on the far side of a surface the game only draws
+// from the front (`side`: the draw's `maps.w`, `GameRt::stage_side` and
+// `MODEL_SIDE`; 0 = drawn from both). Thin things (a gate, a banner) are two
+// such sheets in one place, each with its own light, and the prepass must
+// keep the one in the picture. `n`: the vertices' normal, `v`: to the eye,
+// `dx`, `dy`: the picture's steps on the surface.
+fn pre_far_side(side: f32, n: vec3<f32>, v: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
+    if side > 1.5 {
+        // A model's smooth normals: against the triangle's own plane.
+        let g = cross(dx, dy);
+        let up = select(-g, g, dot(g, v) > 0.0);
+        return dot(n, up) < -0.3 * length(n) * length(up);
+    }
+    return side * dot(n, v) < 0.0;
+}
+
 const PBR_PI: f32 = 3.14159265358979;
 const PBR_MIN_ROUGHNESS: f32 = 0.045;
 
@@ -67,12 +83,30 @@ fn pbr_v_smith(n_dot_l: f32, n_dot_v: f32, a: f32) -> f32 {
 // into white sheets.
 const PBR_MATTE: vec3<f32> = vec3<f32>(-1.0);
 
+// The reflectance at a grazing angle: full, except for surfaces duller than
+// any real smooth one (below 2%, see `pbr_dull`), which must not shine there
+// either.
+fn pbr_f90(f0: vec3<f32>) -> f32 {
+    return clamp(dot(f0, vec3<f32>(50.0 / 3.0)), 0.0, 1.0);
+}
+
+// `f0` of near-black dull paint (hair, folds and hollows painted dark), which
+// has almost no sheen: with the usual 4% it turned grey, short black hair
+// into a steel helmet and black skin into stone. Smoother paint (skin,
+// polished leather) keeps a fifth of it, wet eyes all, dark hair nothing.
+fn pbr_dull(f0: vec3<f32>, base: vec3<f32>, roughness: f32, metallic: f32) -> vec3<f32> {
+    let dark = 1.0 - smoothstep(0.0, 0.06, dot(base, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    let less = 0.8 * smoothstep(0.1, 0.3, roughness) + 0.1 * smoothstep(0.4, 0.6, roughness)
+        + 0.1 * smoothstep(0.7, 0.85, roughness);
+    return f0 * (1.0 - less * dark * (1.0 - metallic));
+}
+
 fn pbr_f_schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {
     if f0.x < 0.0 {
         return vec3<f32>(0.0);
     }
     let f = pow(clamp(1.0 - v_dot_h, 0.0, 1.0), 5.0);
-    return f0 + (vec3<f32>(1.0) - f0) * f;
+    return f0 + (vec3<f32>(pbr_f90(f0)) - f0) * f;
 }
 
 fn pbr_f0(albedo: vec3<f32>, metallic: f32) -> vec3<f32> {
@@ -88,7 +122,7 @@ fn pbr_env_brdf(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
     let r = roughness * c0 + c1;
     let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
     let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + vec3<f32>(ab.y);
+    return f0 * ab.x + vec3<f32>(ab.y * pbr_f90(f0));
 }
 
 // Reflected radiance per unit light radiance for one light, NdotL included.

@@ -22,7 +22,7 @@ pub fn data_dir() -> PathBuf {
 /// The disc to play from: an installed `game` folder, or a disc image.
 pub fn open_disc(path: &Path) -> Result<Box<dyn Disc + Send>, String> {
     if path.is_dir() {
-        let d = ExtractedDisc::open(path)?;
+        let d = ExtractedDisc::open(path)?.read_ahead();
         println!("reforged: playing from the game data in {}", path.display());
         Ok(Box::new(d))
     } else {

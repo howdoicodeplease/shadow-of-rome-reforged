@@ -195,7 +195,7 @@ mod tests {
     }
 }
 
-impl crate::Ctx {
+impl crate::Ctx<'_> {
     /// The guest call path running now.
     fn writer_path(&self) -> Path {
         let mut p = [0u32; DEPTH];

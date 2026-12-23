@@ -591,8 +591,9 @@ fn motion_vectors_follow_a_camera_pan() {
                 continue;
             }
             let m = [f16_to_f32(u16::from_le_bytes([mb[i * 4], mb[i * 4 + 1]])), f16_to_f32(u16::from_le_bytes([mb[i * 4 + 2], mb[i * 4 + 3]]))];
-            // The floor at this pixel centre: w = 30 F / (y + 0.5 - 24).
-            let w = 30.0 * F / (y as f32 + 0.5 - 24.0);
+            // The picture is drawn half a pixel over (`set_pixel_shift`), so
+            // this pixel's centre shows the floor at row y: w = 30 F / (y - 24).
+            let w = 30.0 * F / (y as f32 - 24.0);
             assert!((ld / w - 1.0).abs() < 1e-3, "linear depth {ld} at {x},{y}, want {w}");
             let want = -F * pan / w;
             worst = worst.max((m[0] - want).abs()).max(m[1].abs());
@@ -646,8 +647,8 @@ fn jitter_stays_out_of_the_motion_vectors() {
             }
             let m = [f16_to_f32(u16::from_le_bytes([mb[i * 4], mb[i * 4 + 1]])), f16_to_f32(u16::from_le_bytes([mb[i * 4 + 2], mb[i * 4 + 3]]))];
             // Traced at the jittered spot: the floor there is at row
-            // y + 0.5 - jy.
-            let w = 30.0 * F / (y as f32 + 0.5 - 0.3125 - 24.0);
+            // y - jy (half a pixel over, as above).
+            let w = 30.0 * F / (y as f32 - 0.3125 - 24.0);
             assert!((ld / w - 1.0).abs() < 1e-3, "linear depth {ld} at {x},{y}, want {w} (jittered)");
             let want = -F * pan / w;
             worst = worst.max((m[0] - want).abs()).max(m[1].abs());
@@ -985,4 +986,32 @@ fn skin_scattering_spreads_light_on_skin() {
     eprintln!("skin scattering: total off {s_off:.1} on {s_on:.1}, {changed} pixels changed");
     assert!(changed > 5, "scattering ran on the skinned wall");
     assert!(s_on > s_off * 0.75 && s_on < s_off * 1.25, "{s_off} -> {s_on}");
+}
+
+/// A texture pack's colour has an id of its own; its maps come under the
+/// game's. Both of the renderer's copies (the pack's colour, and a parallax
+/// variant of that) are drawn with them, as the game's texture would be.
+#[test]
+fn a_pack_colour_is_drawn_with_the_packs_maps() {
+    let Some(mut gpu) = gpu() else { return };
+    let a = arena();
+    let f = Frame::new(&mut gpu);
+    let rough = vec![0xff40_4040u32; 16];
+    let mut shade = |game: u64, copies: &[(u64, u64)]| -> Vec<[f32; 4]> {
+        let mut rt = new_rt(&mut gpu, &a);
+        rt.add_texture_maps(game, &[PackMap { kind: "roughness", width: 4, height: 4, texels: &rough }]);
+        for &(copy, of) in copies {
+            rt.stands_for(copy, of);
+        }
+        rt.set_path_tracing(true);
+        run(&mut gpu, &mut rt, &a, &f, 2);
+        let o = rt.pt_view_outputs().unwrap();
+        rgba16(&mut gpu, o.normal_roughness)
+    };
+    const GAME: u64 = 0x1111;
+    const PACK: u64 = 0x2222;
+    let want = shade(TEX, &[]);
+    assert_ne!(want, shade(GAME, &[]), "the maps show");
+    assert_eq!(want, shade(GAME, &[(TEX, GAME)]));
+    assert_eq!(want, shade(GAME, &[(PACK, GAME), (TEX, PACK)]));
 }

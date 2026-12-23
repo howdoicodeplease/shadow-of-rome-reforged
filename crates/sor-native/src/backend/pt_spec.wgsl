@@ -42,6 +42,10 @@
 @group(0) @binding(26) var out_spec_hit: texture_storage_2d<r32float, write>;
 
 const PT_SPEC_REUSE: u32 = 32u;
+// Smoother than this, every pixel traces a new reflection every frame.
+const SPEC_KEEP_ROUGH: f32 = 0.3;
+// Rougher than this, a quarter of the blocks trace a new one, not half.
+const SPEC_QUARTER_ROUGH: f32 = 0.45;
 
 // BRDF x cos toward `l` (GGX), times nothing else.
 fn spec_f_cos(s: PtSurf, l: vec3<f32>, a: f32, n_dot_v: f32) -> vec3<f32> {
@@ -80,6 +84,35 @@ fn smith_g1(n_dot_v: f32, a: f32) -> f32 {
     return 2.0 * n_dot_v / max(n_dot_v + sqrt(a2 + (1.0 - a2) * n_dot_v * n_dot_v), 1e-6);
 }
 
+// Whether this pixel keeps last frame's reflection path and traces no new
+// one, by the turns of the bounce light (`gi_initial`): in a game frame one
+// 8x8 block of every two (of every four where rough) traces, in an
+// in-between none. Only on surfaces whose lobe is wide enough for a kept
+// path to stay in it while the camera moves, with a history long enough to
+// stand on its own, and while nothing blocks the path now.
+fn spec_keeps(p: vec2<i32>, s: PtSurf, origin: vec3<f32>, last: SpRes, last_m: f32) -> bool {
+    if !pt_flag2(PT2_SPEC_HALF) || !pt_flag(PT_GI_HALF) || s.rough < SPEC_KEEP_ROUGH || last_m < 4.0 {
+        return false;
+    }
+    if !pt_flag2(PT2_GI_KEEP) {
+        let now = pt.counts3.w >> 8u;
+        let checker = (u32(p.x) >> 3u) + (u32(p.y) >> 3u);
+        let quarter = ((u32(p.x) >> 3u) & 1u) + 2u * (checker & 1u);
+        if select((checker + now) & 1u, (quarter + now) & 3u, s.rough >= SPEC_QUARTER_ROUGH) == 0u {
+            return false;
+        }
+    }
+    // No light found in the last frames' reflections: nothing to check.
+    if last.p <= 0.0 {
+        return true;
+    }
+    let d = last.pos - s.pos;
+    let dl = length(d);
+    let bias = ray_bias(s.pos);
+    let reach = select(dl - 2.0 * bias, pt.misc.w, dl > 0.5 * pt.misc.w);
+    return trace(origin, d / dl, max(reach, bias), MASK_ALL, true).kind == RAY_QUERY_INTERSECTION_NONE;
+}
+
 @compute @workgroup_size(8, 8)
 fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
@@ -109,7 +142,33 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let a = r * r;
         let n_dot_v = max(abs(dot(s.n, s.v)), 1e-4);
         let origin = s.pos + s.n * ray_bias(s.pos);
-        let paths = max(pt.counts2.x, 1u);
+        // Last frame's reservoir, reconnected from this surface point
+        // (`last.p` 0: it holds no path).
+        var last = SpRes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0, 0.0);
+        var last_m = 0.0;
+        if pt.counts2.w == 0u {
+            let mv = textureLoad(s_motion, p, 0).xy;
+            let pp = vec2<i32>(floor(pt_prev_pixel(p, mv)));
+            if pt_in_bounds(pp) {
+                let expect = (frame.prev_pixel_from_world * vec4<f32>(s.pos, 1.0)).w;
+                if pt_similar(textureLoad(pt_prev_geo, pp, 0), s.n, expect, 0.1, 0.9) {
+                    let qa = textureLoad(sp_prev_a, pp, 0);
+                    let qb = textureLoad(sp_prev_b, pp, 0);
+                    let qc = textureLoad(sp_prev_c, pp, 0);
+                    last_m = min(qb.w, pt.reuse.y);
+                    let d = qa.xyz - s.pos;
+                    let dl = length(d);
+                    if qb.w > 0.0 && qa.w > 0.0 && dl > 1e-3 {
+                        last.pos = qa.xyz;
+                        last.n = qc.xyz;
+                        last.lo = qb.rgb;
+                        last.p = rt_luma(qb.rgb * spec_f_cos(s, d / dl, a, n_dot_v));
+                        last.w_sum = last.p * qa.w * last_m;
+                    }
+                }
+            }
+        }
+        let paths = select(max(pt.counts2.x, 1u), 0u, spec_keeps(p, s, origin, last, last_m));
         for (var k = 0u; k < paths; k += 1u) {
             let dir = rt_ggx_reflect(s.n, s.v, a, pt_blue2());
             let n_dot_l = dot(s.n, dir);
@@ -126,27 +185,8 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
             let p_hat = rt_luma(path.lo * spec_f_cos(s, dir, a, n_dot_v));
             sp_add(&res, path.pos, path.n, path.lo, rt_luma(path.lo * weight), 1.0, p_hat);
         }
-        // Last frame's reservoir, reconnected from this surface point.
-        if pt.counts2.w == 0u {
-            let mv = textureLoad(s_motion, p, 0).xy;
-            let pp = vec2<i32>(floor(pt_prev_pixel(p, mv)));
-            if pt_in_bounds(pp) {
-                let expect = (frame.prev_pixel_from_world * vec4<f32>(s.pos, 1.0)).w;
-                if pt_similar(textureLoad(pt_prev_geo, pp, 0), s.n, expect, 0.1, 0.9) {
-                    let qa = textureLoad(sp_prev_a, pp, 0);
-                    let qb = textureLoad(sp_prev_b, pp, 0);
-                    let qc = textureLoad(sp_prev_c, pp, 0);
-                    let m = min(qb.w, pt.reuse.y);
-                    let d = qa.xyz - s.pos;
-                    let dl = length(d);
-                    if qb.w > 0.0 && qa.w > 0.0 && dl > 1e-3 {
-                        let t = rt_luma(qb.rgb * spec_f_cos(s, d / dl, a, n_dot_v));
-                        sp_add(&res, qa.xyz, qc.xyz, qb.rgb, t * qa.w * m, m, t);
-                    } else {
-                        res.m += m;
-                    }
-                }
-            }
+        if last_m > 0.0 {
+            sp_add(&res, last.pos, last.n, last.lo, last.w_sum, last_m, last.p);
         }
         var w = 0.0;
         if res.m > 0.0 && res.p > 0.0 {

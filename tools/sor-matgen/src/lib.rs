@@ -271,6 +271,10 @@ struct Rule {
     /// The way hair runs in the picture, radians (0 across, a quarter turn
     /// down): a box that is all hair.
     strand: Option<f32>,
+    /// Hair boxes: only paint darker than this (brightness 0..1, averaged
+    /// over the texels around) is hair. For dark hair, whose box can then
+    /// take in the ear and the edge of the face.
+    dark: Option<f32>,
 }
 
 impl Overrides {
@@ -317,6 +321,7 @@ impl Overrides {
                 sss: None,
                 relief: None,
                 strand: None,
+                dark: None,
             };
             for kv in r {
                 let (k, v) = kv
@@ -329,7 +334,8 @@ impl Overrides {
                     "sss" => rule.sss = Some(v),
                     "relief" => rule.relief = Some(v),
                     "strand" => rule.strand = Some(v.to_radians()),
-                    _ => return Err(err("key must be roughness, metal, sss, relief or strand")),
+                    "dark" => rule.dark = Some(v),
+                    _ => return Err(err("key must be roughness, metal, sss, relief, strand or dark")),
                 }
             }
             o.rules.entry(id).or_default().push(rule);
@@ -358,6 +364,11 @@ impl Overrides {
     /// hand, so character textures without boxes have no skin).
     pub fn marks_skin(&self) -> bool {
         !self.zones.is_empty()
+    }
+
+    /// Whether the texture has hair boxes.
+    fn has_hair(&self, id: u64) -> bool {
+        self.rules.get(&id).is_some_and(|r| r.iter().any(|r| r.class == Class::Hair))
     }
 
     /// The rule covering texel centre `(u, v)` (0..1), last one wins.
@@ -540,6 +551,8 @@ pub fn build(
         .collect();
     // Streakiness (wood grain, hair): coherence of the structure tensor.
     let (coherence, flow) = tensor(&lum, w, h, r_local);
+    // Strand direction where the paint says little: that of a wider area.
+    let wide_flow = if kind == Kind::Character { tensor(&lum, w, h, r_local * 4).1 } else { Vec::new() };
 
     // Where the skin is, decided per region (not per texel, which left
     // real skin blotchy and marked skin-coloured straps and wraps as skin).
@@ -576,29 +589,58 @@ pub fn build(
         .unwrap_or(0.5)
         .max(0.05);
 
-    for i in 0..n {
+    let auto = |i: usize| {
         let [r, g, b] = px(i);
         let (hue, sat, val) = hsv(r, g, b);
-        let (x, y) = (i % w, i / w);
-        let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
-        let rule = overrides.at(id, u, v);
-        let auto = || match skin_mask.get(i) {
+        match skin_mask.get(i) {
             Some(true) => (Class::Skin, Class::Skin.params()),
             Some(false) => classify_ex(kind, hue, sat, val, std[i], coherence[i], lum[i] - mean[i], false),
             None => classify(kind, hue, sat, val, std[i], coherence[i], lum[i] - mean[i]),
-        };
+        }
+    };
+    // Smooth paint that passes for skin, by a vote of the texels around:
+    // decided one by one, hair boxes had specks of skin all over the hair.
+    let plain: Vec<bool> = if overrides.has_hair(id) {
+        let raw: Vec<f32> = (0..n)
+            .map(|i| {
+                let [r, g, b] = px(i);
+                let yes = coherence[i] < 0.3
+                    && std[i] < 0.045
+                    && (r.max(g).max(b) > 0.12 || skin_mask.get(i) == Some(&true))
+                    && matches!(auto(i).0, Class::Skin | Class::Leather | Class::Cloth);
+                if yes { 1.0 } else { 0.0 }
+            })
+            .collect();
+        blur(&raw, w, h, (w.min(h) / 40).max(1)).into_iter().map(|v| v > 0.5).collect()
+    } else {
+        Vec::new()
+    };
+    // What each texel is made of, and what `soften` may even out: texels told
+    // by their colour alone, by how much it says.
+    let mut made: Vec<(Class, Params)> = Vec::with_capacity(n);
+    let mut hair: Vec<bool> = Vec::with_capacity(n);
+    let mut say: Vec<f32> = Vec::with_capacity(n);
+    for i in 0..n {
+        let [r, g, b] = px(i);
+        let (_, _, val) = hsv(r, g, b);
+        let (x, y) = (i % w, i / w);
+        let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+        let rule = overrides.at(id, u, v);
+        let auto = || auto(i);
         // A hair box marks where the hair is painted: what in it is smooth
         // (forehead, temples, cheeks: no streaks, little detail) keeps its
         // own class, the streaky rest is hair, with the strand direction
         // for strand hair shading. Only skin (or what passes for it: leather,
         // cloth): smooth hair taken for gold or metal shone and had dark
-        // smudges. A box with a `strand` direction is hair all over.
+        // smudges. Near-black paint is hair too: its smooth spots were taken
+        // for dull cloth. A box with a `strand` direction is hair all over; one
+        // with `dark`, all of its dark paint.
         let hair_box = rule.is_some_and(|r| r.class == Class::Hair);
         let skin_in_box = hair_box
-            && rule.is_some_and(|r| r.strand.is_none())
-            && coherence[i] < 0.3
-            && std[i] < 0.045
-            && matches!(auto().0, Class::Skin | Class::Leather | Class::Cloth);
+            && match rule.and_then(|r| r.dark) {
+                Some(dark) => mean[i] >= dark,
+                None => rule.is_some_and(|r| r.strand.is_none()) && plain.get(i) == Some(&true),
+            };
         let (class, params) = match rule {
             Some(_) if skin_in_box => auto(),
             Some(rule) => {
@@ -611,6 +653,21 @@ pub fn build(
             }
             None => auto(),
         };
+        hair.push(hair_box && !skin_in_box && class == Class::Hair);
+        let guessed = (rule.is_none() || skin_in_box) && skin_mask.get(i) != Some(&true);
+        say.push(if guessed { 0.05 + 0.95 * band(val, 0.04, 0.14, 2.0, 3.0) } else { 0.0 });
+        made.push((class, params));
+    }
+    if matches!(kind, Kind::Character | Kind::Weapon) {
+        let guide: Vec<[f32; 3]> = (0..n).map(px).collect();
+        soften(&mut made, &say, &guide, w, h);
+    }
+
+    for i in 0..n {
+        let [r, g, b] = px(i);
+        let (x, y) = (i % w, i / w);
+        let (u, v) = ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+        let (class, params) = made[i];
 
         // Albedo: delit, kept inside the physically plausible range
         // (no pure black, no pure white), metals keep their full colour.
@@ -646,15 +703,16 @@ pub fn build(
         }
         // Along the given direction where the paint is too smooth to tell or
         // says something else (borders, lit bands).
-        let strand = match rule.and_then(|r| r.strand) {
+        let strand = match overrides.at(id, u, v).and_then(|r| r.strand) {
             Some(s) => {
                 let given = s - std::f32::consts::FRAC_PI_2;
                 let off = (flow[i] - given + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::PI) - std::f32::consts::FRAC_PI_2;
                 if coherence[i] > 0.6 && off.abs() < 0.35 { given + off } else { given }
             }
+            None if coherence[i] < 0.3 => wide_flow.get(i).copied().unwrap_or(flow[i]),
             None => flow[i],
         };
-        set.normal.push(if hair_box && !skin_in_box && class == Class::Hair { hair_flow(strand, w, h) } else { 255 });
+        set.normal.push(if hair[i] { hair_flow(strand, w, h) } else { 255 });
         let hgt = 0.5 + (derived.height_map[i] - 0.5) * s.min(1.5);
         set.height_map.push(unit(hgt));
 
@@ -692,6 +750,74 @@ pub fn build(
         set.sss[i] = 255;
     }
     set
+}
+
+/// Evens out materials guessed texel by texel, on characters and gear.
+///
+/// One piece of cloth, leather or hair has light and dark paint in it, and
+/// near a threshold the guess flips between neighbours: gloss and subsurface
+/// maps came out as hard-edged blotches (camouflage) that showed as patches
+/// of shine sliding over people. Each parameter becomes a local linear
+/// function of the colour (a colour guided filter, He et al.): even within a
+/// piece, still changing where the colour does (a gold trim on red cloth).
+/// `say` weighs the texels: 0 = given by hand or skin (kept, and not mixed
+/// into the others), little for near-black ones, whose hue means nothing.
+fn soften(made: &mut [(Class, Params)], say: &[f32], guide: &[[f32; 3]], w: usize, h: usize) {
+    const EPS: f32 = 0.09 * 0.09;
+    let n = w * h;
+    let r = (w.min(h) / 32).max(1);
+    let avg = |f: &dyn Fn(usize) -> f32| blur(&(0..n).map(f).collect::<Vec<_>>(), w, h, r);
+    let ws: Vec<f32> = avg(&|i| say[i]).into_iter().map(|v| v.max(1e-6)).collect();
+    let mean = |f: &dyn Fn(usize) -> f32| -> Vec<f32> {
+        avg(&|i| say[i] * f(i)).into_iter().zip(&ws).map(|(v, w)| v / w).collect()
+    };
+    let mg: [Vec<f32>; 3] = [0, 1, 2].map(|c| mean(&|i| guide[i][c]));
+    // Colour covariance: rr rg rb gg gb bb.
+    const PAIRS: [(usize, usize); 6] = [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
+    let cov: [Vec<f32>; 6] = PAIRS.map(|(a, b)| {
+        let m = mean(&|i| guide[i][a] * guide[i][b]);
+        (0..n).map(|i| m[i] - mg[a][i] * mg[b][i]).collect()
+    });
+    let mut run = |get: fn(&Params) -> f32, set: fn(&mut Params, f32)| {
+        let p: Vec<f32> = made.iter().map(|m| get(&m.1)).collect();
+        let mp = mean(&|i| p[i]);
+        let cp: [Vec<f32>; 3] = [0, 1, 2].map(|c| {
+            let m = mean(&|i| guide[i][c] * p[i]);
+            (0..n).map(|i| m[i] - mg[c][i] * mp[i]).collect()
+        });
+        // Per window: p = a . colour + b.
+        let mut line = [vec![0.0f32; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
+        for i in 0..n {
+            let (xx, xy, xz) = (cov[0][i] + EPS, cov[1][i], cov[2][i]);
+            let (yy, yz, zz) = (cov[3][i] + EPS, cov[4][i], cov[5][i] + EPS);
+            let (ix, iy, iz) = (yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - xz * yy);
+            let det = (xx * ix + xy * iy + xz * iz).max(1e-12);
+            let (jy, jz, kz) = (xx * zz - xz * xz, xy * xz - xx * yz, xx * yy - xy * xy);
+            let c = [cp[0][i], cp[1][i], cp[2][i]];
+            let a = [
+                (ix * c[0] + iy * c[1] + iz * c[2]) / det,
+                (iy * c[0] + jy * c[1] + jz * c[2]) / det,
+                (iz * c[0] + jz * c[1] + kz * c[2]) / det,
+            ];
+            line[3][i] = mp[i] - a[0] * mg[0][i] - a[1] * mg[1][i] - a[2] * mg[2][i];
+            for k in 0..3 {
+                line[k][i] = a[k];
+            }
+        }
+        let line = line.map(|l| mean(&|i| l[i]));
+        let (lo, hi) = p.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+        for i in 0..n {
+            if say[i] > 0.0 {
+                let g = guide[i];
+                let v = line[0][i] * g[0] + line[1][i] * g[1] + line[2][i] * g[2] + line[3][i];
+                set(&mut made[i].1, v.clamp(lo, hi));
+            }
+        }
+    };
+    run(|p| p.roughness, |p, v| p.roughness = v);
+    run(|p| p.metal, |p, v| p.metal = v);
+    run(|p| p.sss, |p, v| p.sss = v);
+    run(|p| p.relief, |p, v| p.relief = v);
 }
 
 fn unit(v: f32) -> u8 {
@@ -1083,13 +1209,18 @@ pub fn read_index(csv: &str) -> Vec<Entry> {
 }
 
 /// The texture's colour PNG: the enhanced (upscaled) one if there is one,
-/// else the extracted original.
+/// else the remastered one (`remastered-textures` beside it: the game draws
+/// that for the weapons and armour the enhanced set lacks), else the
+/// extracted original.
 pub fn colour_source(e: &Entry, extracted: &Path, enhanced: Option<&Path>) -> PathBuf {
     let name = format!("{:016x}.png", e.id);
     if let Some(dir) = enhanced {
-        let p = dir.join(&name);
-        if p.is_file() {
-            return p;
+        let remastered = dir.parent().and_then(Path::parent).map(|m| m.join("remastered-textures").join("textures"));
+        for dir in [Some(dir), remastered.as_deref()].into_iter().flatten() {
+            let p = dir.join(&name);
+            if p.is_file() {
+                return p;
+            }
         }
     }
     extracted.join(&e.folder).join(name)
@@ -1157,6 +1288,18 @@ mod tests {
         assert!(m.class.iter().all(|c| *c != Class::Hair));
     }
 
+    /// A hair box with `dark` is hair where the paint is dark, skin elsewhere.
+    #[test]
+    fn dark_hair_boxes_leave_the_skin() {
+        let (w, h) = (32u32, 32u32);
+        let rgba: Vec<u8> =
+            (0..w * h).flat_map(|i| if i % w < 16 { [10, 7, 6, 255] } else { [200, 150, 120, 255] }).collect();
+        let o = Overrides::parse("0000000000000007 = hair dark=0.15").unwrap();
+        let m = build(7, w, h, &rgba, Kind::Character, &o);
+        assert_eq!(m.class[5 * w as usize + 4], Class::Hair);
+        assert_ne!(m.class[5 * w as usize + 28], Class::Hair);
+    }
+
     #[test]
     fn hair_flow_runs_across_the_stripes() {
         // Vertical stripes: luminance changes along x, strands run along v.
@@ -1201,6 +1344,34 @@ mod tests {
         assert!(skin_regions(w, h, &blue, o.skin_zones(id)).iter().all(|&s| !s));
         // No boxes: no skin.
         assert!(skin_regions(w, h, &rgba, &[]).iter().all(|&s| !s));
+    }
+
+    /// Dark leather whose paint sits right at the line between two classes
+    /// comes out even, and a gold trim beside it keeps its own shine.
+    #[test]
+    fn one_piece_has_one_gloss() {
+        let (w, h) = (128u32, 128u32);
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            if x >= 96 {
+                return [200, 160, 60, 255];
+            }
+            // Soft light and dark, 5% to 16% value.
+            let k = ((x as f32 * 0.21).sin() * (y as f32 * 0.17).cos() + 1.0) * 0.5;
+            let v = 13.0 + 28.0 * k;
+            [v as u8, (v * 0.72) as u8, (v * 0.5) as u8, 255]
+        };
+        let rgba: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| px(x, y))).collect();
+        let s = build(9, w, h, &rgba, Kind::Character, &Overrides::default());
+        let at = |x: u32, y: u32| s.roughness[(y * w + x) as usize] as i32;
+        let mut step = 0;
+        for y in 0..h {
+            for x in 9..80 {
+                step = step.max((at(x, y) - at(x + 1, y)).abs());
+            }
+        }
+        assert!(step <= 8, "a hard edge in one piece: {step}");
+        let metal = |x: u32| (0..h).map(|y| s.metal[(y * w + x) as usize] as u32).sum::<u32>() / h;
+        assert!(metal(112) > 150 && metal(50) < 40, "trim {} leather {}", metal(112), metal(50));
     }
 
     #[test]

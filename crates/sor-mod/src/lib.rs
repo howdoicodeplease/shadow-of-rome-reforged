@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 pub mod edges;
+pub mod hidden;
 pub mod moon;
 pub mod ini;
 pub mod manifest;

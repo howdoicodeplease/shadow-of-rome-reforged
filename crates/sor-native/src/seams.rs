@@ -15,6 +15,9 @@
 //!   on over the other for [`WIDTH`] units as an extra see-through layer (an
 //!   *overlay*) that thins out the same way, stone by stone.
 //!
+//! - *Tree trunks* ([`trunks`]): bark stops in a ring above the roots, which
+//!   have a picture of their own; it is carried on down over them likewise.
+//!
 //! Only textures in [`GROUNDS`] take part: walls, wood, paving and anything
 //! made by hand to meet in a line keep doing so.
 
@@ -24,9 +27,20 @@ use std::sync::Arc;
 use crate::items::{MeshKey, StageMesh, StageVertex};
 use crate::reference::stage_strip;
 
+/// What a texture of [`GROUNDS`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Ground,
+    /// A trunk's, grain along u; it fills v = 0 to 0.5.
+    Bark,
+    /// The foot of a trunk, that bark grows down over.
+    Root,
+}
+
 /// A natural ground texture.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ground {
+    pub kind: Kind,
     /// Content id of the game's texture.
     pub id: u64,
     /// Where two meet, the higher one grows over the other.
@@ -45,7 +59,11 @@ pub struct Ground {
 }
 
 const fn g(id: u64, rank: u8, u: bool, v: bool, mean: f32, spread: f32) -> Ground {
-    Ground { id, rank, u, v, mean, spread, dark: false }
+    Ground { kind: Kind::Ground, id, rank, u, v, mean, spread, dark: false }
+}
+
+const fn tree(kind: Kind, id: u64, mean: f32, spread: f32) -> Ground {
+    Ground { kind, ..g(id, 0, false, false, mean, spread) }
 }
 
 const fn leaves(g: Ground) -> Ground {
@@ -75,6 +93,10 @@ pub const GROUNDS: &[Ground] = &[
     g(0x275e5f33cf2f8158, 5, true, true, 68.0, 24.2),
     leaves(g(0x5906fec4ddc65bc1, 6, true, true, 66.0, 30.4)),
     leaves(g(0x46589b0f558480f2, 6, true, true, 67.0, 31.8)),
+    // Trees: the same bark twice (with other see-through parts), and roots.
+    tree(Kind::Bark, 0x07dd75d984add620, 116.5, 35.6),
+    tree(Kind::Bark, 0x07d77ae3afaec779, 116.0, 35.6),
+    tree(Kind::Root, 0xea6e786e4312c29d, 0.0, 1.0),
 ];
 
 /// `flags.x` bits of `stage.wgsl` (and `seam.x` of the ray tracing
@@ -215,6 +237,9 @@ fn triangles(parts: &[Part]) -> Vec<Tri> {
     for (n, part) in parts.iter().enumerate() {
         for (grp, i) in stage_strip(&part.mesh) {
             let Some(&Some(ground)) = part.grounds.get(grp as usize) else { continue };
+            if GROUNDS[ground as usize].kind != Kind::Ground {
+                continue;
+            }
             let v: [&StageVertex; 3] = [2, 1, 0].map(|k| &part.mesh.vertices[i as usize - k]);
             let p = v.map(|v| v.pos);
             if p.iter().flatten().any(|c| !c.is_finite()) {
@@ -323,6 +348,161 @@ struct End {
 
 /// What grows over each part.
 pub fn build(parts: &[Part]) -> Vec<Overlay> {
+    let mut all = grounds(parts);
+    for (part, ground, v) in trunks(parts) {
+        let at = all.iter().position(|o| o.part >= part).unwrap_or(all.len());
+        if all.get(at).is_none_or(|o| o.part != part) {
+            all.insert(at, Overlay { part, ..Default::default() });
+        }
+        all[at].grounds.push(ground);
+        all[at].mesh.groups.push(v.len() as u32);
+        all[at].mesh.vertices.extend(v);
+    }
+    all
+}
+
+/// How far bark reaches down over the roots, at most.
+const BARK_REACH: f32 = 60.0;
+
+fn sub(a: V3, b: V3) -> V3 {
+    [0, 1, 2].map(|k| a[k] - b[k])
+}
+
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// `a` made one long; None if it is next to nothing.
+fn unit(a: V3) -> Option<V3> {
+    let l = dot(a, a).sqrt();
+    (l > 1e-3).then(|| a.map(|c| c / l))
+}
+
+/// A triangle of a tree.
+struct Wood {
+    part: usize,
+    ground: u8,
+    f: u8,
+    p: [V3; 3],
+    uv: [V2; 3],
+    rgb: [[u8; 3]; 3],
+    n: V3,
+}
+
+/// The edge where a trunk's bark ends, and how the bark runs on past it.
+#[derive(Clone, Copy)]
+struct Ring {
+    ground: u8,
+    at: V3,
+    along: V3,
+    len: f32,
+    /// Away from the trunk, in the plane of the roots' triangle.
+    down: V3,
+    uv: [V2; 2],
+    /// Texture coordinates per unit down.
+    per: V2,
+    reach: f32,
+}
+
+/// Bark carried on over the roots: the part it lies on, which bark, and the
+/// triangles.
+fn trunks(parts: &[Part]) -> Vec<(usize, u8, Vec<StageVertex>)> {
+    let mut wood: Vec<Wood> = Vec::new();
+    for (n, part) in parts.iter().enumerate() {
+        for (grp, i) in stage_strip(&part.mesh) {
+            let Some(&Some(ground)) = part.grounds.get(grp as usize) else { continue };
+            if GROUNDS[ground as usize].kind == Kind::Ground {
+                continue;
+            }
+            let v: [&StageVertex; 3] = [2, 1, 0].map(|k| &part.mesh.vertices[i as usize - k]);
+            let p = v.map(|v| v.pos);
+            if p.iter().flatten().any(|c| !c.is_finite()) {
+                continue;
+            }
+            let Some(n1) = unit(cross(sub(p[1], p[0]), sub(p[2], p[0]))) else { continue };
+            let uv = v.map(|v| v.uv.map(|c| c as f32 / 4096.0));
+            wood.push(Wood { part: n, ground, f: v[2].rgbf[3] & 1, p, uv, rgb: v.map(|v| [v.rgbf[0], v.rgbf[1], v.rgbf[2]]), n: n1 });
+        }
+    }
+    let q = |p: &V3| p.map(|c| c.round() as i32);
+    let edge = |t: &Wood, k: usize| {
+        let (a, b) = (q(&t.p[k]), q(&t.p[(k + 1) % 3]));
+        (a.min(b), a.max(b))
+    };
+    let is = |t: &Wood, k: Kind| GROUNDS[t.ground as usize].kind == k;
+    let (mut bark, mut root) = (HashMap::new(), HashMap::<_, Vec<usize>>::new());
+    for (n, t) in wood.iter().enumerate() {
+        for k in 0..3 {
+            if is(t, Kind::Bark) {
+                bark.entry(edge(t, k)).or_insert((n, k));
+            } else {
+                root.entry(edge(t, k)).or_default().push(n);
+            }
+        }
+    }
+    // The roots' triangles along the bark's end.
+    let mut rings: HashMap<usize, Ring> = HashMap::new();
+    for (n, t) in wood.iter().enumerate().filter(|(_, t)| is(t, Kind::Root)) {
+        for k in 0..3 {
+            let Some(&(b, j)) = bark.get(&edge(t, k)) else { continue };
+            let b = &wood[b];
+            let (e0, e1, far) = (j, (j + 1) % 3, (j + 2) % 3);
+            let (at, side) = (b.p[e0], sub(b.p[e1], b.p[e0]));
+            let Some(along) = unit(side) else { continue };
+            // Straight away from the edge, to a triangle's third corner.
+            let off = |c: V3| {
+                let d = sub(c, at);
+                let s = dot(d, along);
+                (s, sub(d, along.map(|x| x * s)))
+            };
+            let ((s, up), (_, dn)) = (off(b.p[far]), off(t.p[(k + 2) % 3]));
+            let (Some(_), Some(down)) = (unit(up), unit(dn)) else { continue };
+            let (len, h) = (dot(side, along), dot(up, up).sqrt());
+            let per = [0, 1].map(|c| (b.uv[e0][c] + (b.uv[e1][c] - b.uv[e0][c]) * s / len - b.uv[far][c]) / h);
+            rings.insert(n, Ring { ground: b.ground, at, along, len, down, uv: [b.uv[e0], b.uv[e1]], per, reach: dot(dn, dn).sqrt().min(BARK_REACH) });
+        }
+    }
+    let mut out: Vec<(usize, u8, Vec<StageVertex>)> = Vec::new();
+    for (n, t) in wood.iter().enumerate().filter(|(_, t)| is(t, Kind::Root)) {
+        // One that only has a corner on the ring goes with the neighbour it
+        // makes a flat piece with.
+        let ring = rings.get(&n).or_else(|| {
+            let beside = (0..3).flat_map(|k| root.get(&edge(t, k)).into_iter().flatten()).filter(|&&o| o != n);
+            let flat = |o: &usize| dot(wood[*o].n, t.n).abs();
+            beside.filter_map(|o| Some((flat(o), rings.get(o)?))).max_by(|a, b| a.0.total_cmp(&b.0)).map(|b| b.1)
+        });
+        let Some(r) = ring else { continue };
+        let place = t.p.map(|p| {
+            let d = sub(p, r.at);
+            (dot(d, r.along) / r.len, dot(d, r.down).max(0.0))
+        });
+        if place.iter().all(|c| c.1 >= r.reach) {
+            continue;
+        }
+        let v = |i: usize, f: u8| {
+            let (s, h) = place[i];
+            let s = s.clamp(0.0, 1.0);
+            // The bark repeats along u.
+            let uv = [0, 1].map(|c| r.uv[0][c] + (r.uv[1][c] - r.uv[0][c]) * s + r.per[c] * h);
+            let uv = [uv[0] + 1.0, uv[1].clamp(0.0, 0.5)].map(|c| (c * 4096.0).round().clamp(0.0, 65535.0) as u16);
+            let shows = (1.0 + SURE) * (1.0 - h / r.reach);
+            StageVertex { pos: t.p[i], uv, rgbf: [t.rgb[i][0], t.rgb[i][1], t.rgb[i][2], put_weight(f, shows)] }
+        };
+        let tri = [v(0, 2), v(1, 2), v(2, t.f)];
+        match out.iter_mut().find(|o| (o.0, o.1) == (t.part, r.ground)) {
+            Some(o) => o.2.extend(tri),
+            None => out.push((t.part, r.ground, tri.to_vec())),
+        }
+    }
+    out
+}
+
+/// What grows over each part's ground.
+fn grounds(parts: &[Part]) -> Vec<Overlay> {
     let tris = triangles(parts);
     if tris.is_empty() {
         return Vec::new();

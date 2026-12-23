@@ -68,6 +68,9 @@ pub struct SceneLights {
     /// The game's area number (0: not known).
     #[serde(default)]
     pub area: u16,
+    /// Where the players stand (their feet).
+    #[serde(default)]
+    pub players: Vec<[f32; 3]>,
 }
 
 impl SceneLights {

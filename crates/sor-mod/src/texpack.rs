@@ -29,7 +29,11 @@ pub const SET_REMASTERED: u8 = 2;
 pub const SET_NAMES: [&str; 3] = ["original", "enhanced", "remastered"];
 
 /// The set drawn now. A texture missing from the chosen set falls back to
-/// the next lower one (remastered -> enhanced -> the game's own).
+/// the next lower one (remastered -> enhanced -> the game's own), and one
+/// the enhanced set lacks takes the remastered file if it is a model's (it
+/// has material maps): the enhanced set never had the game's 149 weapon,
+/// shield and armour textures, which are tiny and dithered (64-128 texels)
+/// and showed as a chequered pattern beside everything else upscaled.
 /// Other mods' colour files always win over the sets.
 pub static COLOUR_SET: AtomicU8 = AtomicU8::new(SET_REMASTERED);
 
@@ -83,8 +87,7 @@ struct Plan {
     id: u64,
     colour: Option<(PathBuf, usize)>,
     extra: Option<Vec<PathBuf>>,
-    /// For maps only, or an upscaled set's colour with [`EDGE_FIX`]: the
-    /// game's own colour.
+    /// For maps only, or an upscaled set's colour: the game's own colour.
     game: (u32, u32, Vec<u32>),
     /// [`EDGE_FIX`] when planned.
     edges: bool,
@@ -100,6 +103,10 @@ impl Plan {
                     // Sets 3.. are looks (3 + look bit index): each its own salt, so
                     // two looks of one texture never share a GPU copy.
                     let mut id = self.id ^ if *set >= 3 { LOOK_SALT.rotate_left(*set as u32) } else { SET_SALT[*set] };
+                    if matches!(*set, 1 | 2) {
+                        let (ow, oh, ref orig) = self.game;
+                        crate::hidden::restore(&mut texels, w as usize, h as usize, orig, ow as usize, oh as usize, &mut maps);
+                    }
                     if self.edges {
                         crate::edges::fix_maps(&mut maps);
                         if matches!(*set, 1 | 2) && self.game.0 > 0 {
@@ -577,7 +584,11 @@ impl TexturePacks {
             return Some((p, 0));
         }
         let s = self.sets.get(&id)?;
-        (1..=self.set_now.min(2) as usize).rev().find_map(|set| s[set - 1].as_ref().map(|p| (p, set)))
+        let model = self.set_now == SET_ENHANCED && self.maps.contains_key(&id);
+        (1..=self.set_now.min(2) as usize)
+            .rev()
+            .chain(model.then_some(SET_REMASTERED as usize))
+            .find_map(|set| s[set - 1].as_ref().map(|p| (p, set)))
     }
 
     pub fn len(&self) -> usize {
@@ -896,7 +907,7 @@ impl TexturePacks {
         }
         let edges = self.edges_now;
         let upscaled = colour.as_ref().is_some_and(|(_, set)| matches!(set, 1 | 2));
-        let game = if colour.is_none() || (edges && upscaled) { game() } else { (0, 0, Vec::new()) };
+        let game = if colour.is_none() || upscaled { game() } else { (0, 0, Vec::new()) };
         Some(Plan { id, colour, extra, game, edges, look: 0 })
     }
 

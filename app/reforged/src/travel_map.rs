@@ -96,6 +96,8 @@ pub struct Look {
     /// The glow under the cursor, 0..1.
     pub glow: f32,
     pub foot: Foot,
+    /// The place names redrawn sharp (`Display::crisp_text`).
+    pub crisp: bool,
 }
 
 /// A painted part of the map: where on its canvas (x, y, w, h) and the
@@ -234,7 +236,10 @@ fn compose(f: &Fonts, art: &Art, base: &Canvas, look: &Look, area: [u32; 4]) -> 
     match art.names.get(usize::from(look.cursor.0)).filter(|l| !l.is_empty()) {
         Some(l) => {
             for s in l {
-                c.image_part(&art.labels.px, art.labels.w, art.labels.h, src(s), at(s), [1.0; 4]);
+                match art.crisp_label(s).filter(|_| look.crisp) {
+                    Some(p) => c.image_part(&p.px, p.w, p.h, [0.0, 0.0, p.w as f32, p.h as f32], at(s), [1.0; 4]),
+                    None => c.image_part(&art.labels.px, art.labels.w, art.labels.h, src(s), at(s), [1.0; 4]),
+                }
             }
         }
         None => {
@@ -398,6 +403,7 @@ mod tests {
                 [0.8 * a, 0.5 * a, 0.1 * a, a]
             }),
             labels: sheet(144, 56, &|x, y| [x as f32 / 144.0 * 0.7, y as f32 / 56.0 * 0.7, 0.2, 0.7]),
+            crisp: None,
             bare: spr(0.0, 0.0, 0.0, 0.0, 512.0, 448.0),
             lits,
             names,
@@ -421,6 +427,7 @@ mod tests {
                 cursor: (cursor, format!("Place {cursor}")),
                 glow,
                 foot,
+                crisp: true,
             };
             let hints = || Foot::Hints("Enter: travel".into(), "Esc: stay here".into());
             let mut shown = vec![0u8; (g.cw * g.ch * 4) as usize];
@@ -464,7 +471,7 @@ mod tests {
         let g = Geom::new(w, h);
         let mut p = Painter::new(PathBuf::new(), Language::English);
         p.art = Some(Ok(Arc::new(art())));
-        let mut l = Look { gen: 1, geom: g, places: vec![0, 1], here: Some(1), cursor: (0, "A".into()), glow: 0.2, foot: Foot::Trip("Travelling.".into()) };
+        let mut l = Look { gen: 1, geom: g, places: vec![0, 1], here: Some(1), cursor: (0, "A".into()), glow: 0.2, foot: Foot::Trip("Travelling.".into()), crisp: true };
         let mut ui = crate::ui::UiPass::new(&device, format);
         for step in 0..3 {
             for q in p.paint(l.clone()).patches {
@@ -528,7 +535,7 @@ mod tests {
     fn only_changes_are_painted() {
         let mut p = Painter::new(PathBuf::new(), Language::English);
         p.art = Some(Ok(Arc::new(art())));
-        let mut l = Look { gen: 1, geom: Geom::new(640, 480), places: vec![0], here: None, cursor: (0, "A".into()), glow: 0.5, foot: Foot::Trip("t".into()) };
+        let mut l = Look { gen: 1, geom: Geom::new(640, 480), places: vec![0], here: None, cursor: (0, "A".into()), glow: 0.5, foot: Foot::Trip("t".into()), crisp: true };
         assert!(p.paint(l.clone()).patches.iter().all(|p| p.whole));
         assert!(p.paint(l.clone()).patches.is_empty());
         l.gen = 2;
@@ -541,7 +548,7 @@ mod tests {
     #[test]
     fn no_art_is_an_answer() {
         let mut w = Worker::new(PathBuf::from("no such folder"), Language::English);
-        w.ask(Look { gen: 1, geom: Geom::new(640, 480), places: vec![], here: None, cursor: (0, String::new()), glow: 0.5, foot: Foot::Trip(String::new()) });
+        w.ask(Look { gen: 1, geom: Geom::new(640, 480), places: vec![], here: None, cursor: (0, String::new()), glow: 0.5, foot: Foot::Trip(String::new()), crisp: true });
         let start = std::time::Instant::now();
         loop {
             if let Some(d) = w.take() {

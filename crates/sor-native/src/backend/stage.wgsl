@@ -24,7 +24,9 @@ struct Params {
     misc: vec4<f32>,
     // x: bit 0 back-face test, bit 1 lit, bit 2 clipping, bit 3 light in
     // shadow-receiver tags (sor_native::items::SHADOW_MERGE), bits 7..10 and
-    // 16..31 natural ground (sor_native::seams); y: textured, z:
+    // 16..31 natural ground (sor_native::seams), bit 11 indexed
+    // (sor-native-rhi `indexed.rs`): the vertex index is the vertex itself,
+    // and nothing of the draw is rejected or clipped; y: textured, z:
     // tfx, w: tcc.
     flags: vec4<u32>,
     // rgb: FOGCOL (0..255); w: 1 when the part is fogged (PRIM.FGE).
@@ -254,13 +256,22 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let band_on = (P.flags.x & 16u) != 0u;
     var per = 3u;
     if (clip || band_on) { per = CLIP_PER; }
-    let last = tris[vi / per];
-    let sub = (vi % per) / 3u;
-    let corner = vi % 3u;
+    // The corners worked out: all three, or an indexed draw's one.
+    let own = (P.flags.x & 2048u) != 0u;
+    var first_v = vi;
+    var sub = 0u;
+    var corner = 0u;
+    var corners = 1u;
+    if (!own) {
+        first_v = tris[vi / per] - 2u;
+        sub = (vi % per) / 3u;
+        corner = vi % 3u;
+        corners = 3u;
+    }
     var recs: array<Rec, 3>;
     var flags: array<u32, 3>;
-    for (var c = 0u; c < 3u; c++) {
-        let v = verts[last - 2u + c];
+    for (var c = 0u; c < corners; c++) {
+        let v = verts[first_v + c];
         var rgb = vec3(f32(v.rgbf & 0xffu), f32((v.rgbf >> 8u) & 0xffu), f32((v.rgbf >> 16u) & 0xffu));
         if ((P.flags.x & 2u) != 0u) {
             rgb = lit(v.pos, rgb);
@@ -271,13 +282,15 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
         recs[c].col = rgb;
         recs[c].uv = vec2(f32(v.uv & 0xffffu), f32(v.uv >> 16u)) / 4096.0;
         recs[c].part = f32(v.rgbf >> 26u) / 63.0 * 1.26;
-        flags[c] = clip_flags(recs[c].k);
+        if (!own) {
+            flags[c] = clip_flags(recs[c].k);
+        }
     }
     // flags.x bit 5: the mirrored sense (stage[11]/[12], water reflection).
-    let parity = ((verts[last].rgbf & 0x1000000u) != 0u) != ((P.flags.x & 32u) != 0u);
+    let parity = ((verts[first_v + corners - 1u].rgbf & 0x1000000u) != 0u) != ((P.flags.x & 32u) != 0u);
     let cull = (P.flags.x & 1u) != 0u;
     let any_out = (flags[0] | flags[1] | flags[2]) != 0u;
-    let wide = band_on && (band_out(recs[0].s) || band_out(recs[1].s) || band_out(recs[2].s));
+    let wide = !own && band_on && (band_out(recs[0].s) || band_out(recs[1].s) || band_out(recs[2].s));
     if ((!clip && any_out) || (!any_out && !wide)) {
         if (any_out || sub != 0u) {
             return dropped();

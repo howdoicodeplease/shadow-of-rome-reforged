@@ -275,7 +275,8 @@ struct PreDraw {
     params: [f32; 4],
     /// Texture-pack maps: map slot (-1 none), which maps (bits: 1 normal,
     /// 2 roughness, 4 metal, 8 ao), 1 when the texture clamps to its edge
-    /// (else it repeats), 0.
+    /// (else it repeats), the side it is drawn from ([`stage_side`],
+    /// [`model_side`]; 0 = both).
     maps: [f32; 4],
     _pad: [f32; 40],
 }
@@ -415,8 +416,109 @@ pub struct PackMap<'a> {
     pub texels: &'a [u32],
 }
 
-/// Side of each map layer; pack maps are resampled to it.
-const MAP_SIZE: u32 = 256;
+/// Side of each layer of the prepass's texture arrays (colours, and the pack
+/// maps resampled to it): 512, the size the material maps are made at. At 256
+/// people were coarse up close under path tracing. `SOR_RT_TEX_SIDE` (tests,
+/// little video memory): 256 takes a quarter of the memory.
+fn layer_side() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SOR_RT_TEX_SIDE").ok().and_then(|v| v.trim().parse().ok()).filter(|v| [128, 256, 512, 1024].contains(v)).unwrap_or(512))
+}
+
+/// Mip levels of a layer (512 down to 32): without them small, far or slanted
+/// surfaces read single texels, which crawled as the camera moved. No smaller:
+/// a character's texture is a patchwork, whose pieces would run together.
+const LAYER_MIPS: u32 = 5;
+
+/// A layer (`side * side` RGBA texels) with its smaller levels after it, each
+/// 2 x 2 texels averaged. `strands`: the alpha is a hair direction (255 none),
+/// which must not be averaged with the texels that have none.
+fn with_mips(mut chain: Vec<u8>, side: u32, strands: bool) -> Vec<u8> {
+    let (mut n, mut from) = (side as usize, 0);
+    chain.reserve(n * n * 4 / 2);
+    for _ in 1..LAYER_MIPS {
+        let to = chain.len();
+        for y in 0..n / 2 {
+            for x in 0..n / 2 {
+                let i = from + (y * 2 * n + x * 2) * 4;
+                let at = [i, i + 4, i + n * 4, i + n * 4 + 4];
+                let mut t: [u8; 4] = std::array::from_fn(|c| ((at.iter().map(|&k| chain[k + c] as u32).sum::<u32>() + 2) / 4) as u8);
+                if strands {
+                    // One of the directions there are, if half have one.
+                    let mut a = at.map(|k| chain[k + 3]);
+                    a.sort_unstable();
+                    t[3] = if a[1] < 255 { a[0] } else { 255 };
+                }
+                chain.extend_from_slice(&t);
+            }
+        }
+        from = to;
+        n /= 2;
+    }
+    chain
+}
+
+/// Layers an array is made with to hold `n`: 8, 32, then all of them.
+/// Growing sends every layer again, over a megabyte each, so it must not
+/// happen with many in it (a hitch in play).
+fn grown(n: u32, max: u32) -> u32 {
+    [8, 32].into_iter().find(|&c| n <= c && c < max).unwrap_or(max)
+}
+
+/// Writes a [`with_mips`] chain to layer `layer` of `image`.
+fn write_chain(gpu: &mut dyn RtGpu, image: Image, layer: u32, side: u32, chain: &[u8]) {
+    let mut at = 0;
+    for mip in 0..LAYER_MIPS {
+        let n = (side >> mip) as usize;
+        gpu.write_image_mip(image, layer, mip, &chain[at..at + n * n * 4]);
+        at += n * n * 4;
+    }
+}
+
+/// `w * h` texels stretched to a layer: smoothly, as the game's own bilinear
+/// sampling shows them (repeated texels made blocks and chequers of small
+/// textures).
+fn stretch(w: usize, h: usize, src: &[u8], side: u32) -> Vec<u8> {
+    let n = side as usize;
+    if (w, h) == (n, n) {
+        return src.to_vec();
+    }
+    // Source texels either side of a layer texel's centre, and the second's
+    // share out of 256.
+    let steps = |len: usize| -> Vec<(usize, usize, u32)> {
+        (0..n)
+            .map(|i| {
+                let p = (((2 * i + 1) * len * 128) / n) as i64 - 128;
+                let k = p.max(0) as usize;
+                let a = (k >> 8).min(len - 1);
+                (a, (a + 1).min(len - 1), (k & 255) as u32)
+            })
+            .collect()
+    };
+    let (xs, ys) = (steps(w), steps(h));
+    let row = |y: usize| -> Vec<u32> {
+        let r = &src[y * w * 4..(y + 1) * w * 4];
+        xs.iter()
+            .flat_map(|&(a, b, f)| std::array::from_fn::<u32, 4, _>(|c| r[a * 4 + c] as u32 * (256 - f) + r[b * 4 + c] as u32 * f))
+            .collect()
+    };
+    let mut out = Vec::with_capacity(n * n * 4);
+    let mut rows = [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())];
+    for &(a, b, f) in &ys {
+        for (k, y) in [a, b].into_iter().enumerate() {
+            if rows[k].0 != y {
+                if k == 0 && rows[1].0 == y {
+                    rows.swap(0, 1);
+                } else {
+                    rows[k] = (y, row(y));
+                }
+            }
+        }
+        out.extend(rows[0].1.iter().zip(&rows[1].1).map(|(p, q)| ((p * (256 - f) + q * f + (1 << 15)) >> 16) as u8));
+    }
+    out
+}
+
 /// Most map slots (two array layers each: normal, then roughness/metal/ao).
 /// `SOR_RT_MAP_SLOTS` lowers it (tests of slot reuse).
 fn map_slots() -> u32 {
@@ -505,6 +607,7 @@ pub struct PreparedStage {
 
 struct PreparedGroup {
     first: u32,
+    count: u32,
     /// [`StageGroup::shaded`].
     shaded: u32,
     verts: Vec<RtVertex>,
@@ -523,15 +626,16 @@ impl PreparedStage {
 /// What [`GameRt::stage_geo`] makes of a level mesh, with the normals given
 /// per vertex and corners shared between triangles.
 ///
-/// `normals`: what the picture is shaded with, `flat`: what a ray that hits
-/// the mesh sees (its flat face, as for every level mesh).
+/// `normals`: what the picture is shaded with (0: only rays see it, it can
+/// lie in the very plane of another wall), `flat`: what a ray that hits the
+/// mesh sees (its flat face, as for every level mesh).
 pub fn prepare_relief(mesh: &StageMesh, normals: &[[f32; 3]], flat: &[[f32; 3]]) -> PreparedStage {
     let mut pre: Vec<PreVertex> = Vec::new();
     let mut groups: Vec<PreparedGroup> = Vec::with_capacity(mesh.groups.len());
     let strip = reference::stage_strip(mesh);
     let mut at = 0;
     for g in 0..mesh.groups.len() as u32 {
-        let mut p = PreparedGroup { first: pre.len() as u32, shaded: 0, verts: Vec::new(), indices: Vec::new(), lo: [f32::MAX; 3], hi: [f32::MIN; 3] };
+        let mut p = PreparedGroup { first: pre.len() as u32, count: 0, shaded: 0, verts: Vec::new(), indices: Vec::new(), lo: [f32::MAX; 3], hi: [f32::MIN; 3] };
         let mut seen: HashMap<([u32; 3], [u16; 2], [u32; 3]), u32> = HashMap::new();
         let start = at;
         while at < strip.len() && strip[at].0 == g {
@@ -540,15 +644,21 @@ pub fn prepare_relief(mesh: &StageMesh, normals: &[[f32; 3]], flat: &[[f32; 3]])
         // Evenly lit bright faces at the end, as `stage_tris` puts them.
         let (flat_lit, mut order): (Vec<usize>, Vec<usize>) =
             strip[start..at].iter().map(|s| s.1 as usize).partition(|&i| evenly_lit([2, 1, 0].map(|k| &mesh.vertices[i - k])));
-        p.shaded = 3 * order.len() as u32;
+        let seen_too = |i: &usize| normals[*i] != [0.0; 3];
+        p.shaded = 3 * order.iter().filter(|i| seen_too(i)).count() as u32;
         order.extend(flat_lit);
         for i in order {
+            // Twice as long: `relief_normal` in the prepass shaders. Where
+            // nothing leans, the normal turns to the eye as on every level
+            // mesh (bowls and awnings are two sheets back to back).
+            let long = if (i - 2..=i).any(|k| normals[k] != flat[k]) { 2.0 } else { 1.0 };
             for k in [i - 2, i - 1, i] {
                 let (v, n) = (&mesh.vertices[k], flat[k]);
-                // Twice as long: `relief_normal` in the prepass shaders.
-                let lean = normals[k].map(|x| x * 2.0);
+                let lean = normals[k].map(|x| x * long);
                 let uv = [v.uv[0] as f32 / 4096.0, v.uv[1] as f32 / 4096.0];
-                pre.push(PreVertex { pos: v.pos, normal: lean, uv, color: [v.rgbf[0], v.rgbf[1], v.rgbf[2], 255] });
+                if seen_too(&i) {
+                    pre.push(PreVertex { pos: v.pos, normal: lean, uv, color: [v.rgbf[0], v.rgbf[1], v.rgbf[2], 255] });
+                }
                 let next = p.verts.len() as u32;
                 let id = *seen.entry((v.pos.map(f32::to_bits), v.uv, n.map(f32::to_bits))).or_insert(next);
                 if id == next {
@@ -562,6 +672,7 @@ pub fn prepare_relief(mesh: &StageMesh, normals: &[[f32; 3]], flat: &[[f32; 3]])
                 p.indices.push(id);
             }
         }
+        p.count = pre.len() as u32 - p.first;
         groups.push(p);
     }
     PreparedStage { groups, pre }
@@ -592,6 +703,12 @@ struct StageCall {
 
 /// The least stored light of a window pane (0x80 = 1.0).
 const PANE_LIGHT: u8 = 100;
+
+/// Stored light without its hue (`relight::AreaLight::paint`).
+fn brightness(c: [u8; 4]) -> [u8; 4] {
+    let m = c[0].max(c[1]).max(c[2]);
+    [m, m, m, c[3]]
+}
 
 /// Whether a triangle's stored light is bright and the same all over.
 fn evenly_lit(t: [&crate::items::StageVertex; 3]) -> bool {
@@ -664,10 +781,15 @@ struct TexInfo {
     full_h: u32,
     full: Vec<u8>,
     mean: [f32; 3],
+    /// `mean` without the see-through texels (a gate's holes are black).
+    solid: [f32; 3],
     roughness: f32,
     /// Lowest texel alpha (PS2 scale, 0x80 = 1.0): a part whose alpha test
     /// every texel passes is traced as opaque (no any-hit work).
     min_alpha: u8,
+    /// Solid but for holes and thin edges (planks, grates, foliage), not a
+    /// haze or a thin layer: a blended draw of it is a surface.
+    dense: bool,
     /// `full` holds the PS2's alpha doubled (every texel was <= 0x80).
     ps2_alpha: bool,
     /// Share of texels the game's specular light-map pass shows at full
@@ -777,6 +899,9 @@ pub struct GameRt {
     /// Textures that are natural ground ([`crate::seams::GROUNDS`] row), by
     /// the id they are drawn with; empty while its joins are left alone.
     pub grounds: HashMap<u64, u8>,
+    /// The game's texture behind a copy the renderer draws in its place (a
+    /// pack's colour, a parallax variant): [`Self::stands_for`].
+    originals: HashMap<u64, u64>,
     /// Relief meshes, instead of `stage_src` ([`Self::add_relief_mesh`]).
     relief_src: HashMap<MeshKey, std::sync::Arc<PreparedStage>>,
     /// Relief meshes to build in the next traced frame, before one draws
@@ -950,6 +1075,9 @@ fn opaque_blend_old() -> bool {
     *V.get_or_init(|| std::env::var("SOR_RT_BLEND_CUT").is_ok_and(|v| v == "0"))
 }
 
+/// `TexInfo::dense`: least mean alpha of the texels that show at all.
+const DENSE_ALPHA: u32 = 217;
+
 /// `SOR_RT_SOFT_HAIR=0`: alpha-blended model parts have hard edges under
 /// path tracing (before Dec 23).
 fn soft_hair_on() -> bool {
@@ -964,16 +1092,13 @@ fn cutout_prepass_on() -> bool {
     *V.get_or_init(|| std::env::var("SOR_RT_CUTOUT").map_or(true, |v| v != "0"))
 }
 
-/// Side of the path tracer's albedo layers.
-const ALBEDO_LAYER: u32 = 256;
-
-/// Most albedo layers (`SOR_RT_ALBEDO_SLOTS`, default 192: 48 MB).
+/// Most albedo layers (`SOR_RT_ALBEDO_SLOTS`, default 192).
 fn albedo_slots() -> u32 {
     std::env::var("SOR_RT_ALBEDO_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(192u32).clamp(1, 1024)
 }
 
 /// The game's textures as one array the path tracer's prepass samples, one
-/// 256 x 256 layer per texture id; when every layer is taken, the least
+/// layer per texture id; when every layer is taken, the least
 /// recently drawn is reused.
 #[derive(Default)]
 struct AlbedoStore {
@@ -1271,6 +1396,38 @@ fn xform(m: &Mat4, v: [f32; 4]) -> [f32; 4] {
 
 /// The screen matrix a draw's pixels come from: `Ws` with `XYOFFSET` taken
 /// off (frame-buffer pixels, raw Z, before the divide).
+/// Which way a level mesh's prepass normals point from the side the game
+/// draws it from (1 or -1), 0 when it draws both sides (`pre_far_side` in
+/// `pbr.wgsl`). The normals are turned by the strip's parity ([`front`]);
+/// the rest is whether the camera mirrors.
+fn stage_side(program: StageProgram, ws: &Mat4) -> f32 {
+    if !reference::stage_back_face(program) || reference::stage_mirror(program) {
+        return 0.0;
+    }
+    // The picture's x, y and w of a direction in the mesh's space.
+    let r = |k: usize| [ws[0][k], ws[1][k], ws[2][k]];
+    let (x, y, w) = (r(0), r(1), r(3));
+    let c = cross(x, y);
+    (c[0] * w[0] + c[1] * w[1] + c[2] * w[2]).signum()
+}
+
+/// A level triangle's normal, turned by the parity of the vertex that closes
+/// it: the game's back-face test, but for the camera ([`stage_side`]).
+fn front(n: [f32; 3], closing: &crate::items::StageVertex) -> [f32; 3] {
+    if closing.rgbf[3] & 1 != 0 { n } else { n.map(|x| -x) }
+}
+
+/// [`stage_side`] for models, told by their own normals.
+fn model_side(program: ModelProgram) -> f32 {
+    if matches!(program, ModelProgram::BackFace | ModelProgram::Clipped { back_face: true }) { 2.0 } else { 0.0 }
+}
+
+/// `maps` with the side the draw is seen from.
+fn sided(mut maps: [f32; 4], side: f32) -> [f32; 4] {
+    maps[3] = side;
+    maps
+}
+
 fn screen_matrix(ws: &Mat4, offset: [f32; 2]) -> Mat4 {
     let mut m = *ws;
     for col in &mut m {
@@ -1438,15 +1595,19 @@ pub fn prepare_texture(w: u32, h: u32, rgba: &[u8]) -> Option<PreparedTexture> {
     }
     let (sw, sh, small) = small_copy(w, h, rgba, 64);
     let roughness = guess_roughness(&small);
-    let (full_w, full_h, full) = small_copy(w, h, rgba, ALBEDO_LAYER);
+    let (full_w, full_h, full) = small_copy(w, h, rgba, layer_side());
     let n = (small.len() / 4).max(1) as f32;
     let mean = std::array::from_fn(|c| (small.chunks_exact(4).map(|p| p[c] as f32 / 255.0).sum::<f32>() / n).powf(2.2));
+    let seen: Vec<&[u8]> = small.chunks_exact(4).filter(|p| p[3] >= 0x40).collect();
+    let solid = if seen.is_empty() { mean } else { std::array::from_fn(|c| (seen.iter().map(|p| p[c] as f32 / 255.0).sum::<f32>() / seen.len() as f32).powf(2.2)) };
+    let (sum, there) = small.chunks_exact(4).filter(|p| p[3] >= 0x10).fold((0u32, 0u32), |a, p| (a.0 + p[3] as u32, a.1 + 1));
+    let dense = there > 0 && sum >= there * DENSE_ALPHA;
     let px = &rgba[..(w * h * 4) as usize];
     let min_alpha = px.chunks_exact(4).map(|c| c[3]).min().unwrap_or(0);
     let ps2_alpha = px.chunks_exact(4).all(|c| c[3] <= 0x80);
     let full_a = if ps2_alpha { 0x78 } else { 0xf0 };
     let gear = px.chunks_exact(4).filter(|c| c[3] >= full_a).count() as f32 / (w * h).max(1) as f32;
-    Some(PreparedTexture(TexInfo { w: sw, h: sh, rgba: small, full_w, full_h, full, mean, roughness, min_alpha, ps2_alpha, gear }))
+    Some(PreparedTexture(TexInfo { w: sw, h: sh, rgba: small, full_w, full_h, full, mean, solid, roughness, min_alpha, dense, ps2_alpha, gear }))
 }
 
 /// A texture's pack maps resampled into the two layers the prepass reads
@@ -1469,12 +1630,13 @@ pub fn prepare_maps(maps: &[PackMap]) -> Option<PreparedMaps> {
     if bits == 0 {
         return None;
     }
-    let n = (MAP_SIZE * MAP_SIZE) as usize;
+    let side = layer_side();
+    let n = (side * side) as usize;
     // Red channel at a resampled texel (nearest; maps are smooth).
     let at = |m: &PackMap, i: usize| -> u32 {
-        let (x, y) = ((i as u32 % MAP_SIZE) as u64, (i as u32 / MAP_SIZE) as u64);
-        let sx = (x * m.width as u64 / MAP_SIZE as u64) as u32;
-        let sy = (y * m.height as u64 / MAP_SIZE as u64) as u32;
+        let (x, y) = ((i as u32 % side) as u64, (i as u32 / side) as u64);
+        let sx = (x * m.width as u64 / side as u64) as u32;
+        let sy = (y * m.height as u64 / side as u64) as u32;
         m.texels[(sy * m.width + sx) as usize]
     };
     let mut a = vec![0u8; n * 4];
@@ -1495,7 +1657,7 @@ pub fn prepare_maps(maps: &[PackMap]) -> Option<PreparedMaps> {
         b[i * 4..i * 4 + 4].copy_from_slice(&[r, me, o, sc]);
     }
     Some(PreparedMaps {
-        layers: [a, b],
+        layers: [with_mips(a, side, true), with_mips(b, side, false)],
         bits,
         roughness: rs as f32 / (n as f32 * 255.0),
         metallic: ms as f32 / (n as f32 * 255.0),
@@ -1570,6 +1732,7 @@ impl GameRt {
             Ok("match") => 8,
             Ok("dyn") => 9,
             Ok("bare") => 10,
+            Ok("stored") => 11,
             _ => 0,
         };
         GameRt {
@@ -1596,6 +1759,7 @@ impl GameRt {
             skin_frame: 0,
             stage_src: HashMap::new(),
             grounds: HashMap::new(),
+            originals: HashMap::new(),
             relief_src: HashMap::new(),
             relief_new: Vec::new(),
             stages: HashMap::new(),
@@ -2101,13 +2265,19 @@ impl GameRt {
         Ok(())
     }
 
-    /// Texture `variant` (a copy the renderer made of `original`, e.g. the
-    /// parallax one) uses `original`'s pack maps.
-    pub fn alias_texture_maps(&mut self, variant: u64, original: u64) {
-        if let Some(&info) = self.maps.by_id.get(&original) {
-            self.maps.by_id.insert(variant, info);
-            self.maps.own(variant);
+    /// Texture `variant` is drawn where the game draws `original` (which may
+    /// be such a copy itself). It has an id of its own; the game's id is what
+    /// pack maps and the lists of people, windows and the like go by.
+    pub fn stands_for(&mut self, variant: u64, original: u64) {
+        let game = self.game_id(original);
+        if game != variant {
+            self.originals.insert(variant, game);
         }
+    }
+
+    /// The game's own id of a drawn texture.
+    fn game_id(&self, tex: u64) -> u64 {
+        self.originals.get(&tex).copied().unwrap_or(tex)
     }
 
     /// Collects a drawn item (only while enabled). Cameras must already
@@ -2194,7 +2364,8 @@ impl GameRt {
         };
         // A texture pack's maps: their averages for the traced hits (the
         // prepass reads them per pixel).
-        if let Some(Some(mi)) = self.maps.by_id.get(&id) {
+        let maps = self.maps.by_id.get(&self.game_id(id)).copied().flatten();
+        if let Some(mi) = maps {
             if mi.bits & 2 != 0 {
                 m.roughness = mi.roughness;
             }
@@ -2210,7 +2381,7 @@ impl GameRt {
             // was 85% metal, roughness 0.3: cloth and skin were tinted
             // mirrors in traced reflections. SOR_RT_SHINY=old brings that
             // back.)
-            let has_metal_map = matches!(self.maps.by_id.get(&id), Some(Some(mi)) if mi.bits & 4 != 0);
+            let has_metal_map = maps.is_some_and(|mi| mi.bits & 4 != 0);
             if shiny_old() {
                 m.roughness = m.roughness.min(0.3);
                 m.metallic = 0.85;
@@ -2351,6 +2522,7 @@ impl GameRt {
             let (tris, flat) = stage_tris(mesh, &strip, g);
             for vs in tris {
                 let n = normalize(cross(sub(vs[1].pos, vs[0].pos), sub(vs[2].pos, vs[0].pos)));
+                let turned = front(n, vs[2]);
                 for v in vs {
                     let uv = [v.uv[0] as f32 / 4096.0, v.uv[1] as f32 / 4096.0];
                     // Baked light: 0x80 = 1.0 on the PS2.
@@ -2359,9 +2531,9 @@ impl GameRt {
                     let mut light = [v.rgbf[0], v.rgbf[1], v.rgbf[2], if overlay { crate::seams::weight_alpha(v.rgbf[3]) } else { 255 }];
                     if paint {
                         // Only its brightness is light.
-                        light[..3].fill(v.rgbf[0].max(v.rgbf[1]).max(v.rgbf[2]));
+                        light = brightness(light);
                     }
-                    pre.push(PreVertex { pos: v.pos, normal: n, uv, color: light });
+                    pre.push(PreVertex { pos: v.pos, normal: turned, uv, color: light });
                     for k in 0..3 {
                         lo[k] = lo[k].min(v.pos[k]);
                         hi[k] = hi[k].max(v.pos[k]);
@@ -2411,10 +2583,14 @@ impl GameRt {
             if skey != 0 {
                 self.scene.add_static(skey, &RtMesh { vertices: &m.verts, indices: &m.indices, opaque: true, micromap: None });
             }
-            groups.push(StageGroup { first: m.first, count, shaded: m.shaded, key: skey, lo: m.lo, hi: m.hi });
+            groups.push(StageGroup { first: m.first, count: m.count, shaded: m.shaded, key: skey, lo: m.lo, hi: m.hi });
         }
         let vbuf = buffer(gpu, "rt pre level", p.pre.len().max(1) as u64 * PRE_VERTEX_SIZE, BufferUsage::VERTEX);
-        if !p.pre.is_empty() {
+        if self.relight.is_some_and(|a| a.paint) {
+            // Only its brightness is light, as in `stage_geo`.
+            let pre: Vec<PreVertex> = p.pre.iter().map(|v| PreVertex { color: brightness(v.color), ..*v }).collect();
+            gpu.write_buffer(vbuf, 0, bytemuck::cast_slice(&pre));
+        } else if !p.pre.is_empty() {
             gpu.write_buffer(vbuf, 0, bytemuck::cast_slice(&p.pre));
         }
         self.stages.insert(key, StageGeo { groups, kept: if dump::wanted() { p.pre.clone() } else { Vec::new() }, vbuf, pt_vbuf: None });
@@ -2454,11 +2630,10 @@ impl GameRt {
         let size = if pt && target.rows > 0 { [size[0], size[1].min(target.rows)] } else { size };
         let dscale = reference::depth_scale(target.zpsm);
         // The picture is drawn half a target pixel over (`set_pixel_shift`).
-        // Real lights replace its light pixel by pixel, so the prepass has
-        // to see the same surface: half a pixel off, walls seen edge-on
-        // missed the depth match and kept the old light.
-        let real = self.room_now().is_some();
-        let screen_px = if real { jitter_matrix(&screen, [0.5 / texels[0].max(1e-6), 0.5 / texels[1].max(1e-6)]) } else { screen };
+        // The prepass has to see the same surface: half a pixel off, walls
+        // and planks seen edge-on missed the depth match and kept the old
+        // light, as bright dashes along their edges.
+        let screen_px = jitter_matrix(&screen, [0.5 / texels[0].max(1e-6), 0.5 / texels[1].max(1e-6)]);
         let pfw_raw = pixel_from_world(&screen_px, texels, dscale);
         // The raster scene was drawn moved by the jitter (texels): the
         // prepass follows, so depths and edges match the picture's.
@@ -2487,7 +2662,7 @@ impl GameRt {
         // Lights: the characters' three directional lights and ambient.
         let mut lights: Vec<RtLight> = Vec::new();
         let mut ambient = [0.5f32; 3];
-        let is_lit = |d: &&ModelDraw| !matches!(d.program, ModelProgram::Effect(_) | ModelProgram::Unlit | ModelProgram::LightMap | ModelProgram::LightMapClipped);
+        let is_lit = |d: &&ModelDraw| d.part.part & crate::items::MODEL_UNSEEN == 0 && !matches!(d.program, ModelProgram::Effect(_) | ModelProgram::Unlit | ModelProgram::LightMap | ModelProgram::LightMapClipped);
         let lit = if old_light_pick() {
             first_model.filter(|d| is_lit(d))
         } else {
@@ -2753,7 +2928,7 @@ impl GameRt {
                     continue;
                 }
                 let gk = if reuse {
-                    let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
+                    let key = hash64(&[d.part.instance as u64, d.part.seen().part as u64, mesh_word(d.mesh), 0x4d4f]);
                     let seen = occ_seen.entry(key).or_insert(0);
                     let occ = *seen;
                     *seen += 1;
@@ -2874,6 +3049,7 @@ impl GameRt {
                     let casts = self.tuning.prop_shadows || set.draws.iter().any(|d| d.joints.len() > 1);
                     // The path tracer shadows with everything.
                     let model_mask = if casts || pt { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
+                    let thing = set.draws.iter().all(|d| d.joints.len() <= super::people::THING_JOINTS);
                     // Parts the game draws with its specular light map.
                     let shiny: Vec<MeshKey> = set
                         .draws
@@ -2885,6 +3061,10 @@ impl GameRt {
                         if matches!(d.program, ModelProgram::LightMap | ModelProgram::LightMapClipped | ModelProgram::Effect(_)) || d.material.alpha_fail {
                             continue;
                         }
+                        // Out of the picture: traced only. They come in one
+                        // set, so each says for itself whether it casts.
+                        let unseen = d.part.part & crate::items::MODEL_UNSEEN != 0;
+                        let model_mask = if !unseen || pt || self.tuning.prop_shadows || d.joints.len() > 1 { model_mask } else { MASK_ALL & !MASK_SHADOW };
                         // As the skinning jobs above: spectators only with
                         // the crowd in ray tracing Full.
                         if crowd_mode != CROWD_RT_FULL && d.mesh.generation == 0xc20d_c20d {
@@ -2982,7 +3162,7 @@ impl GameRt {
                                 draws.push(PreDraw {
                                     model: place,
                                     params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
-                                    maps: self.maps.params(tex, d.material.repeat),
+                                    maps: sided(self.maps.params(tex.map(|t| self.game_id(t)), d.material.repeat), model_side(d.program)),
                                     _pad: pad,
                                 });
                             }
@@ -3021,7 +3201,7 @@ impl GameRt {
                         // Path tracing: the draw and which of its kind this
                         // is, for last frame's positions.
                         let motion = (pt && opaque_blend && (gpu_skin || d.program != ModelProgram::Unlit)).then(|| {
-                            let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
+                            let key = hash64(&[d.part.instance as u64, d.part.seen().part as u64, mesh_word(d.mesh), 0x4d4f]);
                             let seen = skinned_seen.entry(key).or_insert(0);
                             let occ = *seen;
                             *seen += 1;
@@ -3034,9 +3214,9 @@ impl GameRt {
                         // Hundreds of street people: lit like everyone, but
                         // not in the rays (as the flat ones they replace).
                         if opaque_blend && !crate::street::is_street(d.mesh) {
-                            let key = hash64(&[d.part.instance as u64, d.part.part as u64, mesh_word(d.mesh), 0x4d4f]);
+                            let key = hash64(&[d.part.instance as u64, d.part.seen().part as u64, mesh_word(d.mesh), 0x4d4f]);
                             let opaque = self.tuning.force_opaque || cutout_free;
-                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.part as u64]), geo.shape, tex, &|| skin_model(d, geo).0, indices) };
+                            let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.seen().part as u64]), geo.shape, tex, &|| skin_model(d, geo).0, indices) };
                             let _t = PartTimer::start(5);
                             if let Some(p) = placed {
                                 self.scene.set_dynamic_placed(key, &p, opaque, micromap);
@@ -3060,7 +3240,7 @@ impl GameRt {
                                 ..RtInstance::new(key, pid)
                             });
                         }
-                        if opaque_blend && d.program != ModelProgram::Unlit {
+                        if opaque_blend && !unseen && d.program != ModelProgram::Unlit {
                             // The vertices are made after the loop (on the
                             // pool, `vjobs`); their indices land here.
                             let mut first = idx_total;
@@ -3093,10 +3273,18 @@ impl GameRt {
                             let blend = pt && blend_cut && pad[0] >= 0.0 && soft_hair_on();
                             model_calls.push(ModelCall { draw: draws.len() as u32, skinned: placed.map(|p| p.first_vertex), first, count: indices.len() as u32, blend });
                             self.cut_pad(&d.material, tex, &mut pad);
+                            // A gate, a door: under real lights as light as
+                            // the walls around it, not as people.
+                            let mut kind = KIND_MODEL;
+                            if let (Some(_), true, Some(t)) = (room, thing, tex.and_then(|id| self.textures.get(&id))) {
+                                let lift = super::people::thing_lift(t.solid);
+                                pad[10] = -lift;
+                                kind = super::people::Figure { lift, body: true }.kind();
+                            }
                             draws.push(PreDraw {
                                 model: identity,
-                                params: [rough, metal, KIND_MODEL, is_shiny as u32 as f32],
-                                maps: self.maps.params(tex, d.material.repeat),
+                                params: [rough, metal, kind, is_shiny as u32 as f32],
+                                maps: sided(self.maps.params(tex.map(|t| self.game_id(t)), d.material.repeat), model_side(d.program)),
                                 _pad: pad,
                             });
                         }
@@ -3174,6 +3362,8 @@ impl GameRt {
                         if pt && room.is_none() && matches!(d.program, StageProgram::Lit | StageProgram::LitBackFace) {
                             stage_point_lights(&d.lights, &model, &mut point_lights);
                         }
+                        // (Relief sheets stand apart, each with its own back.)
+                        let side = if self.relief_src.contains_key(&d.mesh) { 0.0 } else { stage_side(d.program, &d.camera.ws) };
                         let ngroups = self.stages[&d.mesh].groups.len();
                         let eye_local = invert(&model).map(|inv| {
                             let e = xform(&inv, [eye[0], eye[1], eye[2], 1.0]);
@@ -3194,7 +3384,7 @@ impl GameRt {
                                 }
                                 let (_, rough, metal) = self.material(Some(id), true, false);
                                 stage_calls.push(StageCall { draw: draws.len() as u32, mesh: d.mesh, group: g, skip: 0, count });
-                                draws.push(PreDraw { model, params: [rough, metal, KIND_LEVEL, 0.0], maps: self.maps.params(Some(id), true), _pad: pad });
+                                draws.push(PreDraw { model, params: [rough, metal, KIND_LEVEL, 0.0], maps: sided(self.maps.params(Some(self.game_id(id)), true), side), _pad: pad });
                                 continue;
                             }
                             // A sky dome: big, and around the eye in all
@@ -3228,7 +3418,18 @@ impl GameRt {
                                 // Not drawn by the GS this frame.
                                 _ => continue,
                             };
-                            if !matches!(m.blend, Blend::Opaque) || m.alpha_fail {
+                            // Planks, bars and foliage the game draws twice
+                            // (this pass blends their edges and writes the
+                            // depth of the rest): surfaces like the others.
+                            // Left out, they kept the game's light beside
+                            // ray traced walls and let light through.
+                            let edges = matches!(m.blend, Blend::Alpha)
+                                && m.alpha_ref.is_some()
+                                && m.tcc
+                                && !opaque_blend_old()
+                                && cutout_prepass_on()
+                                && tex.and_then(|id| self.textures.get(&id)).is_some_and(|t| t.dense);
+                            if !(matches!(m.blend, Blend::Opaque) || edges) || m.alpha_fail {
                                 continue;
                             }
                             let (pid, rough, metal) = self.material(tex, true, false);
@@ -3240,9 +3441,13 @@ impl GameRt {
                             // Alpha-tested groups (foliage): see-through
                             // texels neither block rays nor fill the prepass.
                             let cutout = self.cut_pad(&m, tex, &mut pad) && !self.tuning.force_opaque;
+                            if edges && cutout {
+                                pad[9] = 0.5;
+                            }
                             // People that are part of the level, under real
                             // lights ([`people`]).
-                            let figure = room.and(tex).and_then(super::people::figure);
+                            let game_tex = tex.map(|t| self.game_id(t));
+                            let figure = room.and(game_tex).and_then(super::people::figure);
                             // A flat card would only shade itself and the
                             // row behind it: rays pass it by.
                             if !matches!(figure, Some(f) if !f.body) {
@@ -3260,7 +3465,7 @@ impl GameRt {
                             // Its own light (a bright window pane, or only
                             // the panes in a texture with other things):
                             // drawn, but the game's picture stays.
-                            let has = |l: &[u64]| tex.is_some_and(|t| l.contains(&t));
+                            let has = |l: &[u64]| game_tex.is_some_and(|t| l.contains(&t));
                             let shaded = match room {
                                 Some(a) if has(a.glow) => 0,
                                 Some(a) if has(a.panes) => shaded,
@@ -3282,7 +3487,7 @@ impl GameRt {
                                 draws.push(PreDraw {
                                     model,
                                     params: [rough, metal, kind, glows],
-                                    maps: self.maps.params(tex, m.repeat),
+                                    maps: sided(self.maps.params(tex.map(|t| self.game_id(t)), m.repeat), side),
                                     _pad: pad,
                                 });
                             }
@@ -3765,41 +3970,44 @@ impl GameRt {
     /// grew) and returns it.
     fn sync_albedo(&mut self, gpu: &mut dyn RtGpu) -> Image {
         let a = &mut self.albedo;
-        let want = (a.ids.len() as u32).max(1).next_power_of_two().max(8).min(albedo_slots().next_power_of_two());
+        let want = grown(a.ids.len() as u32, albedo_slots());
         if a.image.is_none() || a.image_cap < want {
             if let Some(old) = a.image.take() {
                 gpu.destroy_image(old);
             }
-            a.image = Some(gpu.create_image(&ImageDesc {
+            let desc = ImageDesc {
                 label: "pt albedo layers",
-                width: ALBEDO_LAYER,
-                height: ALBEDO_LAYER,
+                width: layer_side(),
+                height: layer_side(),
                 layers: want,
                 format: Format::Rgba8Unorm,
                 usage: ImageUsage { sampled: true, ..Default::default() },
-            }));
+            };
+            a.image = Some(gpu.create_image_mips(&desc, LAYER_MIPS));
             a.image_cap = want;
             a.dirty = (0..a.ids.len() as u32).collect();
         }
         let image = a.image.expect("made above");
         a.dirty.sort_unstable();
         a.dirty.dedup();
-        let n = ALBEDO_LAYER as usize;
-        for slot in a.dirty.drain(..) {
-            let Some(t) = self.textures.get(&a.ids[slot as usize]) else { continue };
-            // Nearest up to the layer size (keeps the PS2's texel look; the
-            // prepass samples it bilinearly).
-            let (w, h) = (t.full_w.max(1) as usize, t.full_h.max(1) as usize);
-            let mut layer = vec![0u8; n * n * 4];
-            for y in 0..n {
-                let sy = y * h / n;
-                for x in 0..n {
-                    let sx = x * w / n;
-                    let i = (sy * w + sx) * 4;
-                    layer[(y * n + x) * 4..(y * n + x) * 4 + 4].copy_from_slice(&t.full[i..i + 4]);
-                }
+        let side = layer_side();
+        let todo: Vec<(u32, &TexInfo)> = a.dirty.drain(..).filter_map(|slot| Some((slot, self.textures.get(&a.ids[slot as usize])?))).collect();
+        // After a load there are many at once: made side by side, a few at a
+        // time (each is over a megabyte).
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+        let make = &|t: &TexInfo| with_mips(stretch(t.full_w.max(1) as usize, t.full_h.max(1) as usize, &t.full, side), side, false);
+        for some in todo.chunks(threads) {
+            let made: Vec<Vec<u8>> = if let [(_, t)] = some {
+                vec![make(t)]
+            } else {
+                std::thread::scope(|sc| {
+                    let hs: Vec<_> = some.iter().map(|(_, t)| sc.spawn(move || make(t))).collect();
+                    hs.into_iter().map(|h| h.join().expect("a texture layer")).collect()
+                })
+            };
+            for (&(slot, _), chain) in some.iter().zip(&made) {
+                write_chain(gpu, image, slot, side, chain);
             }
-            gpu.write_image(image, slot, &layer);
         }
         image
     }
@@ -3823,7 +4031,7 @@ impl GameRt {
         let strip = reference::stage_strip(mesh);
         for g in 0..mesh.groups.len() as u32 {
             for vs in stage_tris(mesh, &strip, g).0 {
-                let n = normalize(cross(sub(vs[1].pos, vs[0].pos), sub(vs[2].pos, vs[0].pos)));
+                let n = front(normalize(cross(sub(vs[1].pos, vs[0].pos), sub(vs[2].pos, vs[0].pos))), vs[2]);
                 for v in vs {
                     let c = |x: u8| ((x as u32 * 2).min(255)) as u8;
                     out.push(PtVertex {
@@ -4372,14 +4580,15 @@ impl MapStore {
             if let Some(old) = self.image.take() {
                 gpu.destroy_image(old);
             }
-            self.image = Some(gpu.create_image(&ImageDesc {
+            let desc = ImageDesc {
                 label: "rt pack maps",
-                width: MAP_SIZE,
-                height: MAP_SIZE,
+                width: layer_side(),
+                height: layer_side(),
                 layers: self.cap * 2,
                 format: Format::Rgba8Unorm,
                 usage: ImageUsage { sampled: true, ..Default::default() },
-            }));
+            };
+            self.image = Some(gpu.create_image_mips(&desc, LAYER_MIPS));
             self.image_cap = self.cap;
             self.dirty = (0..self.layers.len() as u32).collect();
         }
@@ -4388,8 +4597,8 @@ impl MapStore {
         self.dirty.dedup();
         for slot in self.dirty.drain(..) {
             let [a, b] = &self.layers[slot as usize];
-            gpu.write_image(image, slot * 2, a);
-            gpu.write_image(image, slot * 2 + 1, b);
+            write_chain(gpu, image, slot * 2, layer_side(), a);
+            write_chain(gpu, image, slot * 2 + 1, layer_side(), b);
         }
         image
     }
@@ -4418,7 +4627,7 @@ impl MapStore {
         let PreparedMaps { layers: [a, b], bits, roughness, metallic, .. } = p;
         if !reuse && slot >= self.cap {
             // The GPU array is remade with every layer at the next sync.
-            self.cap = (self.cap * 2).max(8).min(max);
+            self.cap = grown(slot + 1, max);
         }
         self.dirty.push(slot);
         if reuse {
@@ -4934,7 +5143,7 @@ fn skin_key(d: &ModelDraw, fill: bool) -> u64 {
         z ^ (z >> 31)
     };
     let mut h = mix(0x534b_494e, mesh_word(d.mesh));
-    h = mix(h, ((d.part.instance as u64) << 32) | d.part.part as u64);
+    h = mix(h, ((d.part.instance as u64) << 32) | d.part.seen().part as u64);
     let flags = (d.program == ModelProgram::World) as u64 | ((d.program == ModelProgram::Unlit) as u64) << 1 | (fill as u64) << 2;
     h = mix(h, flags | (d.joints.len() as u64) << 8);
     for m in &d.joints {
@@ -5112,6 +5321,46 @@ mod tests {
         assert!(out.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
     }
 
+    /// The prepass drops the triangles the game's own back-face test drops.
+    #[test]
+    fn the_far_side_is_the_games_back_face() {
+        let v = |pos: [f32; 3], f: u8| crate::items::StageVertex { pos, uv: [0; 2], rgbf: [128, 128, 128, f] };
+        let mut seen = [0; 2];
+        for flip in [1.0f32, -1.0] {
+            for turn in 0..24 {
+                let (sn, cs) = (turn as f32 * 0.26 + 0.1).sin_cos();
+                // A camera at (30, 20, -10) looking along (sn, 0, cs).
+                let eye = [30.0f32, 20.0, -10.0];
+                let rows = [[cs * 500.0 * flip, 0.0, -sn * 500.0], [0.0, -500.0, 0.0], [0.0, 0.0, 1.0], [sn, 0.0, cs]];
+                let rows = rows.map(|r| [r[0], r[1], r[2], -(r[0] * eye[0] + r[1] * eye[1] + r[2] * eye[2])]);
+                let ws: Mat4 = std::array::from_fn(|c| std::array::from_fn(|r| rows[r][c]));
+                let at = |x: f32, y: f32| [eye[0] + sn * 100.0 + cs * x + sn * y, eye[1] + y, eye[2] + cs * 100.0 - sn * x + cs * y * 0.5];
+                for f in [0u8, 1] {
+                    let mesh = StageMesh { vertices: vec![v(at(-10.0, -5.0), 2), v(at(12.0, -8.0), 2), v(at(3.0, 15.0), f)], groups: vec![3] };
+                    let camera = crate::items::Camera { ws, ..Default::default() };
+                    let d = crate::items::StageDraw {
+                        part: Default::default(),
+                        mesh: MeshKey { addr: 1, generation: 1 },
+                        program: StageProgram::PrelitBackFace,
+                        camera,
+                        lights: Default::default(),
+                        alpha: 0x80,
+                        clip: false,
+                        groups: Vec::new(),
+                        target: crate::items::TargetKey { fbp: 0, fbw: 10, psm: 0, zbuf: None },
+                    };
+                    let p: [[f32; 3]; 3] = std::array::from_fn(|i| mesh.vertices[i].pos);
+                    let n = front(cross(sub(p[1], p[0]), sub(p[2], p[0])), &mesh.vertices[2]);
+                    let e = sub(eye, p[0]);
+                    let far = stage_side(d.program, &ws) * (n[0] * e[0] + n[1] * e[1] + n[2] * e[2]) < 0.0;
+                    assert_eq!(far, reference::stage_back_facing(&d, &mesh, 2), "flip {flip} turn {turn} f {f}");
+                    seen[far as usize] += 1;
+                }
+            }
+        }
+        assert_eq!(seen, [48, 48]);
+    }
+
     #[test]
     fn screen_matrix_takes_the_offset_off() {
         let ws: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [2048.0, 2048.0, 0.0, 1.0]];
@@ -5164,4 +5413,48 @@ struct GpuVolFrame {
 fn old_light_pick() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("SOR_RT_LIGHT_PICK").is_ok_and(|v| v.trim() == "old"))
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::{stretch, with_mips, LAYER_MIPS};
+
+    #[test]
+    fn small_textures_stretch_smoothly() {
+        // A checker of 2 x 2: every step between neighbours is small.
+        let c = |v: u8| [v, v, v, 255];
+        let src: Vec<u8> = [c(0), c(200), c(200), c(0)].concat();
+        let out = stretch(2, 2, &src, 64);
+        assert_eq!(out.len(), 64 * 64 * 4);
+        assert_eq!((out[0], out[63 * 4]), (0, 200), "the corners keep their colour");
+        for y in 0..64 {
+            for x in 0..63 {
+                let i = (y * 64 + x) * 4;
+                assert!(out[i].abs_diff(out[i + 4]) <= 8);
+                assert_eq!(out[i + 3], 255);
+            }
+        }
+        let same: Vec<u8> = (0..64u32 * 64 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        assert_eq!(stretch(64, 64, &same, 64), same);
+        // Not square.
+        assert!(stretch(5, 3, &[90; 5 * 3 * 4], 32).iter().all(|&v| v == 90));
+    }
+
+    #[test]
+    fn arrays_grow_before_they_hold_much() {
+        assert_eq!([0, 8, 9, 32, 33, 192].map(|n| super::grown(n, 192)), [8, 8, 32, 32, 192, 192]);
+        assert_eq!([1, 4].map(|n| super::grown(n, 4)), [4, 4]);
+    }
+
+    #[test]
+    fn mips_average_colours_but_not_strand_directions() {
+        let side = 64u32;
+        let len: usize = (0..LAYER_MIPS).map(|m| ((side >> m) * (side >> m) * 4) as usize).sum();
+        let src: Vec<u8> = (0..side * side).flat_map(|i| [if i % 2 == 0 { 0 } else { 100 }, 7, 9, if i % 2 == 0 { 40 } else { 255 }]).collect();
+        let m = with_mips(src.clone(), side, true);
+        assert_eq!(m.len(), len);
+        assert!(m[(side * side * 4) as usize..].chunks_exact(4).all(|t| t == [50, 7, 9, 40]));
+        let m = with_mips(src, side, false);
+        assert_eq!(m[(side * side * 4) as usize + 3], 148);
+    }
 }

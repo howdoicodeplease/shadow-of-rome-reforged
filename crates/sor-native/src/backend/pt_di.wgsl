@@ -46,19 +46,6 @@ fn di_exact(count: u32) -> bool {
     return pt_flag2(PT2_DI_EXACT) && count - dirs <= max(pt.counts.y, 1u);
 }
 
-// An area with real lights where each pixel traces its own strongest light
-// (always, so its shadow is sharp) and one of the others, picked by what
-// they give (`di_initial` leaves the strongest one's index + 1 in M).
-// Not where light comes in through windows: the cell is set up around its
-// first window's own ray, and its floor gets streaks without it.
-fn di_main(count: u32) -> bool {
-    return rt_room() && pt_flag2(PT2_DI_MAIN) && di_exact(count) && count > 1u && pt_lights[1].pos_dir.w < 1000.0;
-}
-
-// Below this share of a pixel's direct light, the light picked from the
-// others is traced only some of the time and counts for more when it is.
-const DI_FAINT: f32 = 0.1;
-
 struct DiRes {
     y: i32,
     w_sum: f32,
@@ -119,25 +106,6 @@ fn di_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     // An area with real lights: its sun and first window are traced in
     // every pixel by `di_spatial`; the rest are picked from here.
     let real = rt_room();
-    if di_main(count) {
-        var main = 0u;
-        var main_t = 0.0;
-        for (var i = 0u; i < count; i += 1u) {
-            var j = i;
-            var t = pt_di_target(s, i);
-            if t > main_t {
-                let last = main_t;
-                main_t = t;
-                t = last;
-                j = main;
-                main = i;
-            }
-            di_add(&r, i32(j), t, 0.0, t);
-        }
-        r.m = 1.0;
-        textureStore(out_di, p, vec4<f32>(f32(r.y), di_weight(r), f32(main + 1u), r.p));
-        return;
-    }
     let dirs = select(min(pt.counts3.x, count), min(2u, count), real);
     let points = count - dirs;
     let cand = max(pt.counts.y, 1u);
@@ -219,28 +187,6 @@ fn pt_skin_light(s: PtSurf, light: u32, w: f32, here: vec3<f32>) -> vec3<f32> {
     return out;
 }
 
-// Light `i` with its shadow, as diffuse and specular light,
-// both times `w`.
-struct DiLit {
-    diff: vec3<f32>,
-    spec: vec3<f32>,
-}
-
-fn di_light(s: PtSurf, i: u32, w: f32, skin: f32) -> DiLit {
-    var o = DiLit(vec3<f32>(0.0), vec3<f32>(0.0));
-    let ls = pt_light_at(i, s.pos);
-    let c = dot(s.n, ls.l);
-    if c > 0.0 && any(ls.li > vec3<f32>(0.0)) && pt_visible(s.pos, s.n, ls) {
-        o.diff = ls.li * (c * w);
-        o.spec = ls.li * pt_spec_brdf(s.n, s.v, ls.l, s.f0, s.rough) * w;
-    }
-    // (The sun and the first window never scattered under skin.)
-    if i > 1u && pt.counts3.y > 0u && skin > 0.02 {
-        o.diff = mix(o.diff, pt_skin_light(s, i, w, o.diff), skin);
-    }
-    return o;
-}
-
 @compute @workgroup_size(8, 8)
 fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = vec2<i32>(id.xy);
@@ -291,25 +237,7 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
 
     var diff = vec3<f32>(0.0);
     var spec = vec3<f32>(0.0);
-    let main = di_main(count);
-    if main {
-        let skin = 1.0 - textureLoad(g_albedo, p, 0).a;
-        let i = min(u32(max(q.z, 1.0)) - 1u, count - 1u);
-        let a = di_light(s, i, 1.0, skin);
-        diff = a.diff;
-        spec = a.spec;
-        // What the others give together, unshadowed (the pick's target
-        // times its weight).
-        let rest = q.w * q.y;
-        if i32(q.x) >= 0 && rest > 0.0 {
-            let odds = min(rest / (DI_FAINT * (rest + pt_di_target(s, i))), 1.0);
-            if pt_rand() < odds {
-                let b = di_light(s, min(u32(q.x), count - 1u), q.y / odds, skin);
-                diff += b.diff;
-                spec += b.spec;
-            }
-        }
-    } else if w > 0.0 {
+    if w > 0.0 {
         let ls = pt_light_at(u32(r.y), s.pos);
         let c = dot(s.n, ls.l);
         if c > 0.0 && pt_visible(s.pos, s.n, ls) {
@@ -322,7 +250,7 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             diff = mix(diff, pt_skin_light(s, u32(r.y), w, diff), skin);
         }
     }
-    if rt_room() && !main {
+    if rt_room() {
         // The small bright lights, whose shadows are sharp: a ray each.
         // Picked by chance they came out as sparse dots and the denoiser
         // smeared the shadows of the gate's bars away.

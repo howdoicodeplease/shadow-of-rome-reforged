@@ -144,6 +144,8 @@ struct Mesh {
     tsize: u64,
     /// Model meshes: the continuous strip (clipping programs) and its size.
     tris_cont: Option<(Buffer, u64)>,
+    /// Level meshes: the index buffer (`crate::indexed`).
+    indices: Option<Buffer>,
 }
 
 /// A wgpu target wrapped for our views.
@@ -231,8 +233,9 @@ const LEAK_MAX: u32 = 16384;
 
 enum Draw {
     /// `mat`: a material draw's group 2 (`fs_material`); `roots`: the
-    /// persistent path's root views; `fix`: the blend factor ([`Blend::AlphaFix`]).
-    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32, roots: Roots, fix: f32, instances: u32 },
+    /// persistent path's root views; `fix`: the blend factor ([`Blend::AlphaFix`]);
+    /// `index`: drawn through this index buffer from this index on.
+    Scene { pipe: PipeKey, sets: [DescriptorSet; 2], mat: Option<DescriptorSet>, count: u32, roots: Roots, fix: f32, instances: u32, index: Option<(D3D12_INDEX_BUFFER_VIEW, u32)> },
     Fx(fx::FxDraw),
     Shadow(Box<shadow::ShadowDraw>),
 }
@@ -512,7 +515,7 @@ impl Dx12Native {
             frames,
             ext_fence,
             ext_next: 1,
-            prep: Prep::default(),
+            prep: Prep { indexed: persist, ..Prep::default() },
             fx: None,
             shadow: None,
             gs: None,
@@ -526,7 +529,7 @@ impl Dx12Native {
     }
 
     fn device_buffer(&mut self, data: &[u8], name: &str) -> Buffer {
-        let b = Buffer::new(&self.ctx, data.len() as u64, BufferUsage::STORAGE | BufferUsage::COPY_DST, MemoryLocation::GpuOnly, name)
+        let b = Buffer::new(&self.ctx, data.len() as u64, BufferUsage::STORAGE | BufferUsage::INDEX | BufferUsage::COPY_DST, MemoryLocation::GpuOnly, name)
             .expect("native: device memory");
         self.uploads.push(Upload::Buffer { src: staging(&self.ctx, data), dst: b.raw.clone(), size: data.len() as u64 });
         b
@@ -536,7 +539,7 @@ impl Dx12Native {
         let v = self.device_buffer(verts, name);
         let t = self.device_buffer(tris, name);
         let tris_cont = cont.map(|c| (self.device_buffer(c, name), c.len() as u64));
-        Mesh { verts: v, tris: t, vsize: verts.len() as u64, tsize: tris.len() as u64, tris_cont }
+        Mesh { verts: v, tris: t, vsize: verts.len() as u64, tsize: tris.len() as u64, tris_cont, indices: None }
     }
 
     fn retire(&mut self, m: Mesh) {
@@ -544,7 +547,7 @@ impl Dx12Native {
         // to the GPU at the next encode, before the draws that would read
         // them): recorded later, they could copy into a buffer the slot
         // has already freed (as on Vulkan, vk-lifetimes-v5).
-        let gone: Vec<&ID3D12Resource> = [Some(&m.verts.raw), Some(&m.tris.raw), m.tris_cont.as_ref().map(|t| &t.0.raw)].into_iter().flatten().collect();
+        let gone: Vec<&ID3D12Resource> = [Some(&m.verts.raw), Some(&m.tris.raw), m.tris_cont.as_ref().map(|t| &t.0.raw), m.indices.as_ref().map(|b| &b.raw)].into_iter().flatten().collect();
         let mut i = 0;
         while i < self.uploads.len() {
             if matches!(&self.uploads[i], Upload::Buffer { dst, .. } if gone.contains(&dst)) {
@@ -559,6 +562,7 @@ impl Dx12Native {
         g.buffers.push(m.verts);
         g.buffers.push(m.tris);
         g.buffers.extend(m.tris_cont.map(|t| t.0));
+        g.buffers.extend(m.indices);
     }
 
     pub fn upload_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
@@ -568,17 +572,18 @@ impl Dx12Native {
             self.retire(old);
             self.forget_mesh(key);
         }
-        self.prep.model_tris.insert(key, (d.tri_count, d.tri_count_cont));
+        self.prep.note_model(key, mesh, &d);
     }
 
     pub fn upload_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
         let d = crate::stage_mesh_data(mesh);
-        let m = self.mesh(&d.verts, &d.tris, None, "native stage mesh");
+        let mut m = self.mesh(&d.verts, &d.tris, None, "native stage mesh");
+        m.indices = Some(self.device_buffer(&d.indices, "native stage indices"));
         if let Some(old) = self.stage_meshes.insert(key, m) {
             self.retire(old);
             self.forget_mesh(key);
         }
-        self.prep.stage_ranges.insert(key, d.ranges);
+        self.prep.note_stage(key, d);
     }
 
     pub fn has_mesh(&self, key: &MeshKey) -> bool {
@@ -597,12 +602,11 @@ impl Dx12Native {
                 self.retire(m);
                 self.forget_mesh(k);
             }
-            self.prep.model_tris.remove(&k);
             if let Some(m) = self.stage_meshes.remove(&k) {
                 self.retire(m);
                 self.forget_mesh(k);
             }
-            self.prep.stage_ranges.remove(&k);
+            self.prep.forget_mesh(&k);
         }
     }
 
@@ -1194,7 +1198,7 @@ impl Dx12Native {
                 cur_mv = mv;
             }
             match d {
-                Draw::Scene { pipe, sets, mat, count, roots, fix, instances } => {
+                Draw::Scene { pipe, sets, mat, count, roots, fix, instances, index } => {
                     let Some(p) = self.pipes.get(pipe) else { continue };
                     let (mut b_fix, mut b_sets) = (f32::NAN, [none; 3]);
                     match bound {
@@ -1218,8 +1222,17 @@ impl Dx12Native {
                     }
                     bound = Some((*pipe, *fix, want));
                     bind_roots(p, &cl, roots);
-                    // SAFETY: recording list with pipeline, root tables and targets set.
-                    unsafe { cl.DrawInstanced(*count, *instances, 0, 0) };
+                    // SAFETY: recording list with pipeline, root tables and
+                    // targets set; the index buffer is one of the mesh's.
+                    unsafe {
+                        match index {
+                            Some((view, first)) => {
+                                cl.IASetIndexBuffer(Some(view));
+                                cl.DrawIndexedInstanced(*count, *instances, *first, 0, 0);
+                            }
+                            None => cl.DrawInstanced(*count, *instances, 0, 0),
+                        }
+                    }
                 }
                 Draw::Fx(f) => {
                     bound = None;
@@ -1331,7 +1344,7 @@ impl Dx12Native {
                 pool.write_buffer(&set0, 3, BindKind::StorageRead, &ch[j.0], j.1, jb.len() as u64);
                 pool.write_buffer(&set0, 4, BindKind::StorageRead, &ch[pj.0], pj.1, pb.len() as u64);
                 let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots: ([(0, 0, 0); 4], 0), fix, instances: 1 })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots: ([(0, 0, 0); 4], 0), fix, instances: 1, index: None })
             }
             Rec::Stage { params, mesh, first, count, per, .. } => {
                 let set0 = self.alloc_set(1);
@@ -1345,7 +1358,7 @@ impl Dx12Native {
                 // The group's triangles from the view's start: D3D's
                 // SV_VertexID starts at 0 whatever the draw's start.
                 pool.write_buffer(&set0, 2, BindKind::StorageRead, &m.tris, *first as u64 * 4, *count as u64 * 4);
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots: ([(0, 0, 0); 4], 0), fix: 1.0, instances: 1 })
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots: ([(0, 0, 0); 4], 0), fix: 1.0, instances: 1, index: None })
             }
         }
     }
@@ -1405,7 +1418,7 @@ impl Dx12Native {
             _ => None,
         };
         match r {
-            Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
+            Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, indexed, .. } => {
                 let set0 = match self.persist.as_ref().and_then(|p| p.model.get(&(*mesh, *continuous)).cloned()) {
                     Some(s) => s,
                     None => {
@@ -1441,7 +1454,7 @@ impl Dx12Native {
                     rps.push(crate::RhiModelParams {
                         p: *params,
                         jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32],
-                        jmix: crate::RhiModelParams::jmix(*jlerp),
+                        jmix: crate::RhiModelParams::jmix(*jlerp, *indexed),
                     });
                     jb.extend_from_slice(j);
                     pb.extend_from_slice(p);
@@ -1455,9 +1468,14 @@ impl Dx12Native {
                     roots.1 += 1;
                 }
                 let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots, fix, instances: rps.len() as u32 })
+                let m = &self.meshes[mesh];
+                let index = indexed.then(|| match (&m.tris_cont, *continuous) {
+                    (Some((t, _)), true) => (t.index_view(true), 0),
+                    _ => (m.tris.index_view(true), 0),
+                });
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: *vertices, roots, fix, instances: rps.len() as u32, index })
             }
-            Rec::Stage { params, mesh, first, count, per, .. } => {
+            Rec::Stage { params, mesh, first, count, per, indexed, .. } => {
                 let set0 = match self.persist.as_ref().and_then(|p| p.stage.get(mesh).cloned()) {
                     Some(s) => s,
                     None => {
@@ -1474,7 +1492,8 @@ impl Dx12Native {
                 roots.0[roots.1 as usize] = (0, 0, addr(slot, u));
                 roots.0[roots.1 as usize + 1] = (0, 2, tris);
                 roots.1 += 2;
-                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots, fix: 1.0, instances: 1 })
+                let index = self.stage_meshes[mesh].indices.as_ref().filter(|_| *indexed).map(|b| (b.index_view(true), first * 3));
+                Some(Draw::Scene { pipe, sets: [set0, set1], mat, count: count * per, roots, fix: 1.0, instances: 1, index })
             }
         }
     }

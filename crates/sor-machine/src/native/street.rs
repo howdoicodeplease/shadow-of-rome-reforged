@@ -23,6 +23,8 @@ use sor_native::items::{
 use sor_native::street::{self as st, Assets, Block, Picture};
 use sor_native::{Item, NativeFrame};
 
+use crate::mem::Ram;
+
 static MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Turns the 3D street crowds on or off.
@@ -277,9 +279,9 @@ impl StreetPass {
         None
     }
 
-    pub fn apply(&mut self, frame: &mut NativeFrame, area: u16) {
+    pub fn apply(&mut self, frame: &mut NativeFrame, ram: &Ram, area: u16) {
         let t0 = std::time::Instant::now();
-        self.run(frame, area);
+        self.run(frame, ram, area);
         frame.forget.append(&mut self.gone);
         if self.trace {
             self.cost += t0.elapsed().as_secs_f64();
@@ -300,7 +302,7 @@ impl StreetPass {
         }
     }
 
-    fn run(&mut self, frame: &mut NativeFrame, area: u16) {
+    fn run(&mut self, frame: &mut NativeFrame, ram: &Ram, area: u16) {
         self.frame += 1;
         let now = self.frame;
         let on = enabled() && sor_native::frame::mesh_forget() && area >> 4 != ARENA_STAGE;
@@ -383,6 +385,7 @@ impl StreetPass {
         let mut draws: Vec<ModelDraw> = Vec::new();
         let mut swap: HashMap<MeshKey, MeshKey> = HashMap::new();
         let mut counts = Counts::default();
+        let borrow = super::lights::crowd_borrows();
         let t = now as f32 / 60.0;
         let mut next = self.next;
         let mut key = |addr: u32, generation: u32| {
@@ -418,6 +421,10 @@ impl StreetPass {
                     counts.draws += 1;
                     counts.near += if near { g.block.spots.len() } else { 0 };
                     counts.vertices += g.block.figures.iter().map(|&f| if near { &assets.figures[f].near } else { &assets.figures[f].far }.vertices.len()).sum::<usize>();
+                    // The light where they stand, not the first drawn
+                    // character's, which changed with who was in view.
+                    let mid = [0, 1, 2].map(|k| (g.block.lo[k] + g.block.hi[k]) * 0.5);
+                    let lights = Some(lights).filter(|_| borrow).or_else(|| super::lights::model_lights(ram, mid, super::lights::Pick::Place)).unwrap_or(lights);
                     draws.push(ModelDraw {
                         // One key per mesh: in-betweens blend a part's joints
                         // with its previous ones.
@@ -582,7 +589,8 @@ mod tests {
         let mut p = StreetPass::default();
         let mesh = || StageMesh { groups: Vec::new(), ..Default::default() };
         let key = |addr| MeshKey { addr, generation: 1 };
-        let run = |p: &mut StreetPass, area, n: u64| (0..n).for_each(|_| p.run(&mut NativeFrame::default(), area));
+        let ram = Box::new(Ram::new());
+        let run = |p: &mut StreetPass, area, n: u64| (0..n).for_each(|_| p.run(&mut NativeFrame::default(), &ram, area));
         run(&mut p, 0x30, 10);
         p.note_stage(key(1), &mesh()); // while the Forum loads
         run(&mut p, 0xa0, 50);

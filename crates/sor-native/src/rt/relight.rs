@@ -390,12 +390,10 @@ fn tune() -> Tune {
 }
 
 impl AreaLight {
-    /// The sun, then the windows, then the lamps nearest to `eye` (`more`
-    /// too), as many as a frame has room for. Which ones depends on where
-    /// the camera is, never on where it looks, and the last ones fade out,
-    /// so none pops in on the way there. `flicker`: a flame's strength and
-    /// wobble now, by its number.
-    pub fn lights(&self, eye: [f32; 3], more: &[Lamp], flicker: impl Fn(u32) -> (f32, [f32; 3])) -> Vec<RtLight> {
+    /// The sun, then the windows, then the lamps `picks` holds (`more`
+    /// too: their numbers follow the area's own). `flicker`: a flame's
+    /// strength and wobble now, by its number.
+    pub fn lights(&self, picks: &LampPicks, more: &[Lamp], flicker: impl Fn(u32) -> (f32, [f32; 3])) -> Vec<RtLight> {
         let t = tune();
         let mut v = vec![RtLight {
             kind: RtLightKind::Directional { to_light: self.to_sun, angular_radius: self.sun_size },
@@ -409,30 +407,8 @@ impl AreaLight {
             },
             color: w.sky.map(|c| c * t.win),
         }));
-        // By how much light they give around the camera: at the camera, and
-        // (less) at points around it in the room, every way alike, so a
-        // small lamp lighting the far end of a hall the camera looks down
-        // still gets a place. Never where the camera looks: turning it
-        // changes nothing. `SOR_RT_LAMP_PICK=eye`: at the camera only.
-        let probes = self.probes(eye);
-        let room = room_lights().saturating_sub(v.len());
-        let power = |l: &Lamp| l.color[0] + l.color[1] + l.color[2];
-        let mut near: Vec<(f32, usize, &Lamp)> = (self.lamps.iter().chain(more).enumerate()).map(|(i, l)| (power(l) * lamp_at(l, eye), i, l)).collect();
-        near.sort_by(|a, b| b.0.total_cmp(&a.0));
-        // The places left after the ones lighting the camera's own spot
-        // go by the light around it.
-        let own = if probes.len() > 1 { room * 5 / 8 } else { near.len() };
-        if near.len() > own {
-            let (_, rest) = near.split_at_mut(own);
-            for e in rest.iter_mut() {
-                e.0 = power(e.2) * probes.iter().map(|&(p, w)| w * lamp_at(e.2, p)).fold(0.0f32, f32::max);
-            }
-            rest.sort_by(|a, b| b.0.total_cmp(&a.0));
-        }
-        let cut = near.get(room).map_or(0.0, |l| l.0);
-        for (n, &(s, i, l)) in near.iter().take(room).enumerate() {
-            // Those hardly stronger than the first one left out fade.
-            let fade = if n < own && own < room { 1.0 } else if cut > 0.0 { ((s / cut - 1.0) / 0.5).clamp(0.0, 1.0) } else { 1.0 };
+        for (i, l) in self.lamps.iter().chain(more).enumerate() {
+            let Some(fade) = picks.weight(self.lamp_key(i, l)) else { continue };
             let (k, wob) = if l.fire { flicker(i as u32) } else { (1.0, [0.0; 3]) };
             // Embers glow redder when the flame drops.
             let ember = (1.0 - k).max(0.0) * 0.6;
@@ -445,7 +421,52 @@ impl AreaLight {
         v
     }
 
-    /// Where [`Self::lights`] weighs the lamps (place, weight): the camera,
+    /// The lamps (`more` too) that matter most around `at`, as many as a
+    /// frame has room for beside the sun and the windows, and how much of
+    /// each: the last ones are dimmed, so walking there brings them in
+    /// slowly.
+    fn pick(&self, at: [f32; 3], more: &[Lamp]) -> Vec<(LampKey, f32)> {
+        // By how much light they give around that place: there, and (less)
+        // at points around it in the room, every way alike, so a small lamp
+        // lighting the far end of a hall still gets a place. Never where
+        // the camera looks: turning it changes nothing.
+        // `SOR_RT_LAMP_PICK=eye`: at the camera only.
+        let probes = self.probes(at);
+        let room = self.room();
+        let power = |l: &Lamp| l.color[0] + l.color[1] + l.color[2];
+        let mut near: Vec<(f32, usize, &Lamp)> = (self.lamps.iter().chain(more).enumerate()).map(|(i, l)| (power(l) * lamp_at(l, at), i, l)).collect();
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // The places left after the ones lighting the camera's own spot
+        // go by the light around it.
+        let own = if probes.len() > 1 { room * 5 / 8 } else { near.len() };
+        if near.len() > own {
+            let (_, rest) = near.split_at_mut(own);
+            for e in rest.iter_mut() {
+                e.0 = power(e.2) * probes.iter().map(|&(p, w)| w * lamp_at(e.2, p)).fold(0.0f32, f32::max);
+            }
+            rest.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+        let cut = near.get(room).map_or(0.0, |l| l.0);
+        (near.iter().take(room).enumerate())
+            .map(|(n, &(s, i, l))| {
+                // Those hardly stronger than the first one left out fade.
+                let fade = if n < own && own < room { 1.0 } else if cut > 0.0 { ((s / cut - 1.0) / 0.5).clamp(0.0, 1.0) } else { 1.0 };
+                (self.lamp_key(i, l), fade)
+            })
+            .collect()
+    }
+
+    /// The lamp with number `i` of the area's own, then of the others.
+    fn lamp_key(&self, i: usize, l: &Lamp) -> LampKey {
+        if i < self.lamps.len() { LampKey::Own(i) } else { LampKey::Other(l.pos.map(f32::to_bits)) }
+    }
+
+    /// Lamps a frame has room for.
+    fn room(&self) -> usize {
+        room_lights().saturating_sub(1 + self.windows.len())
+    }
+
+    /// Where [`Self::pick`] weighs the lamps (place, weight): `eye`,
     /// then points 1500 and 3000 units from it along the level's axes,
     /// kept inside the area's box.
     fn probes(&self, eye: [f32; 3]) -> Vec<([f32; 3], f32)> {
@@ -480,6 +501,79 @@ impl AreaLight {
     }
 }
 
+/// Where the lamps are weighed from: the player the camera at `eye` follows
+/// (a camera circling them must not change which lamps light the place),
+/// else the camera (cutscenes). `up`: +1 where the level's up is +y.
+/// `SOR_RT_LAMP_PICK=camera`: always the camera.
+pub fn pick_place(eye: [f32; 3], players: &[[f32; 3]], up: f32) -> [f32; 3] {
+    const FOLLOWS: f32 = 1200.0;
+    let d = |p: &[f32; 3]| (0..3).map(|k| (p[k] - eye[k]).powi(2)).sum::<f32>();
+    match players.iter().min_by(|a, b| d(a).total_cmp(&d(b))) {
+        Some(p) if d(p) < FOLLOWS * FOLLOWS && !lamp_pick_camera() => [p[0], p[1] + 150.0 * up, p[2]],
+        _ => eye,
+    }
+}
+
+/// The lamps a relit area gives now, and how much of each. A lamp joins and
+/// leaves over [`LAMP_EASE`] seconds, never from one picture to the next.
+#[derive(Debug, Default)]
+pub struct LampPicks {
+    area: Option<u16>,
+    at: [f32; 3],
+    held: Vec<(LampKey, f32)>,
+}
+
+/// Which lamp: one of the area's own by its number (some stand in the same
+/// place), one of the game's other fires by its place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LampKey {
+    Own(usize),
+    Other([u32; 3]),
+}
+
+const LAMP_EASE: f32 = 0.8;
+/// A move further than this (world units) is a cut or a warp: the lamps of
+/// the new place are there at once.
+const LAMP_JUMP: f32 = 1000.0;
+
+impl LampPicks {
+    /// Moves on by `dt` seconds towards the lamps around `at`.
+    pub fn step(&mut self, a: &AreaLight, at: [f32; 3], more: &[Lamp], dt: f32) {
+        let want = a.pick(at, more);
+        let jump = (0..3).map(|k| (at[k] - self.at[k]).powi(2)).sum::<f32>() > LAMP_JUMP * LAMP_JUMP;
+        let new = self.area != Some(a.area) || jump;
+        (self.area, self.at) = (Some(a.area), at);
+        if new || lamp_pick_camera() {
+            self.held = want;
+            return;
+        }
+        let by = (dt / LAMP_EASE).clamp(0.0, 1.0);
+        self.held.retain_mut(|(key, w)| {
+            // One that went out (a fire of the game's) is gone at once.
+            let there = match key {
+                LampKey::Own(_) => true,
+                LampKey::Other(p) => more.iter().any(|o| o.pos.map(f32::to_bits) == *p),
+            };
+            let goal = want.iter().find(|(o, _)| o == key).map_or(0.0, |o| o.1);
+            *w += (goal - *w).clamp(-by, by);
+            there && (*w > 0.0 || goal > 0.0)
+        });
+        for (key, goal) in want {
+            // A full frame: the newcomers wait for one to fade out.
+            if self.held.len() >= a.room() {
+                break;
+            }
+            if goal > 0.0 && !self.held.iter().any(|h| h.0 == key) {
+                self.held.push((key, goal.min(by)));
+            }
+        }
+    }
+
+    fn weight(&self, l: LampKey) -> Option<f32> {
+        self.held.iter().find(|h| h.0 == l).map(|h| h.1)
+    }
+}
+
 /// A lamp's light at `p`, as `rt_lamp` falls off (never quite nothing).
 fn lamp_at(l: &Lamp, p: [f32; 3]) -> f32 {
     let d = (0..3).map(|k| (l.pos[k] - p[k]).powi(2)).sum::<f32>().sqrt();
@@ -494,7 +588,14 @@ fn room_lights() -> usize {
     *V.get_or_init(|| std::env::var("SOR_RT_ROOM_LIGHTS").ok().and_then(|v| v.trim().parse().ok()).map_or(FRAME_LIGHTS, |n: usize| n.min(FRAME_LIGHTS)))
 }
 
-/// `SOR_RT_LAMP_PICK=eye`: lamps weighed at the camera only, as before.
+/// `SOR_RT_LAMP_PICK=camera`: lamps picked around the camera instead of the
+/// player and switched at once (`=eye` does so too), as before.
+fn lamp_pick_camera() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| lamp_pick_eye() || std::env::var("SOR_RT_LAMP_PICK").is_ok_and(|v| v.trim() == "camera"))
+}
+
+/// `SOR_RT_LAMP_PICK=eye`: lamps weighed at one point only, as before.
 fn lamp_pick_eye() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("SOR_RT_LAMP_PICK").is_ok_and(|v| v.trim() == "eye"))
@@ -532,6 +633,90 @@ mod tests {
             }
         }
         assert!(find(0x0).is_none());
+    }
+
+    /// The lamps' light at `p` (no walls), from the lights a frame gets.
+    fn lamp_light(v: &[RtLight], p: [f32; 3]) -> f32 {
+        v.iter()
+            .map(|l| match l.kind {
+                RtLightKind::Point { position, range, radius } => {
+                    let c = l.color[0] + l.color[1] + l.color[2];
+                    c * lamp_at(&Lamp { pos: position, range, radius, color: l.color, fire: false }, p)
+                }
+                _ => 0.0,
+            })
+            .sum()
+    }
+
+    /// The camera circling the player (a few metres) must not switch lamps:
+    /// the light where the player stands, and around them, stays.
+    #[test]
+    fn a_circling_camera_keeps_the_light() {
+        let mut bad = Vec::new();
+        for area in 0..0x200u16 {
+            let Some(a) = find(area) else { continue };
+            if a.lamps.len() <= 16 {
+                continue;
+            }
+            let (mut worst_step, mut worst_all) = (0.0f32, 0.0f32);
+            // The player beside every lamp.
+            for l in a.lamps.iter() {
+                let pl = [l.pos[0] + 250.0, l.pos[1], l.pos[2] + 150.0];
+                let spots = [[0.0, 0.0], [600.0, 0.0], [-600.0, 0.0], [0.0, 600.0], [0.0, -600.0], [1500.0, 0.0], [-1500.0, 0.0]].map(|d| [pl[0] + d[0], pl[1], pl[2] + d[1]]);
+                let mut seen: Vec<Vec<f32>> = Vec::new();
+                let mut picks = LampPicks::default();
+                for deg in (0..360).step_by(3) {
+                    let (s, c) = (deg as f32).to_radians().sin_cos();
+                    let eye = [pl[0] + 400.0 * s, pl[1], pl[2] + 400.0 * c];
+                    picks.step(&a, pick_place(eye, &[pl], 1.0), &[], 1.0 / 60.0);
+                    let v = a.lights(&picks, &[], |_| (1.0, [0.0; 3]));
+                    seen.push(spots.iter().map(|&p| lamp_light(&v, p)).collect());
+                }
+                for k in 0..spots.len() {
+                    let hi = seen.iter().map(|r| r[k]).fold(0.0f32, f32::max);
+                    let lo = seen.iter().map(|r| r[k]).fold(f32::MAX, f32::min);
+                    if hi < 0.02 {
+                        continue;
+                    }
+                    worst_all = worst_all.max((hi - lo) / hi);
+                    for w in seen.windows(2) {
+                        worst_step = worst_step.max((w[0][k] - w[1][k]).abs() / hi);
+                    }
+                }
+            }
+            eprintln!("{area:03x} {} lamps {}: step {:.1}% circle {:.1}%", a.name, a.lamps.len(), worst_step * 100.0, worst_all * 100.0);
+            if worst_step > 0.0 || worst_all > 0.0 {
+                bad.push(area);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:x?}");
+    }
+
+    /// Walking past many lamps brings them in and out smoothly, and never
+    /// more than a frame has room for.
+    #[test]
+    fn walking_eases_the_lamps() {
+        for area in 0..0x200u16 {
+            let Some(a) = find(area).filter(|a| a.lamps.len() > 16) else { continue };
+            for w in a.lamps.windows(2) {
+                let (from, to) = (w[0].pos, w[1].pos);
+                let mut picks = LampPicks::default();
+                let mut old: Option<Vec<(LampKey, f32)>> = None;
+                let steps = ((0..3).map(|k| (to[k] - from[k]).powi(2)).sum::<f32>().sqrt() / 8.0) as u32 + 1;
+                for i in 0..steps.min(600) {
+                    let f = i as f32 / steps as f32;
+                    picks.step(&a, std::array::from_fn(|k| from[k] + (to[k] - from[k]) * f), &[], 1.0 / 60.0);
+                    assert!(picks.held.len() <= a.room(), "{area:x}");
+                    if let Some(old) = &old {
+                        for (l, w) in old {
+                            let now = picks.weight(*l).unwrap_or(0.0);
+                            assert!((now - w).abs() < 0.03, "{area:x}: {w} to {now} at step {i}, {l:?}");
+                        }
+                    }
+                    old = Some(picks.held.clone());
+                }
+            }
+        }
     }
 
     #[test]

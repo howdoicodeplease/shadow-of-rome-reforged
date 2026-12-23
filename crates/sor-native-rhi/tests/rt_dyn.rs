@@ -106,6 +106,7 @@ fn frame(gpu: &mut RtVk, mode: u8) -> (Vec<u8>, Vec<u8>) {
         points: vec![PointLight { pos: [0.0, 20.0, 60.0], start: 0.0, end: 100.0, color: [1.0, 0.5, 0.12], kind: LightKind::Fire, id: 0x1000 }],
         infinite: Vec::new(),
         area: 0,
+        players: Vec::new(),
     };
 
     let input: Vec<u8> = (0..w * h).flat_map(|_| [40u8, 40, 40, 200]).collect();

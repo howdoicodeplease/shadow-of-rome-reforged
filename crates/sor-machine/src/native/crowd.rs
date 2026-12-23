@@ -16,8 +16,8 @@
 //!
 //! The spectators are ordinary skinned model draws (no ray tracing, no
 //! effects) appended to a model set
-//! of the frame (the first lit character's, whose camera, lights and
-//! target they share), with their own meshes and textures sent with the
+//! of the frame (the first lit character's, whose target they share; the
+//! light is the arena's own), with their own meshes and textures sent with the
 //! frame (`NativeFrame::uploads`, `NativeFrame::textures`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sor_native::crowd::{self as cr, Assets, Card, Mood, Rig};
-use sor_native::items::{Mat4, MeshKey, ModelDraw, ModelProgram, PartKey, StageMesh, TexRef};
+use sor_native::items::{Blend, DepthTest, Filter, Mat4, Material, MeshKey, ModelDraw, ModelProgram, PartKey, StageMesh, TexFunc, TexRef};
 use sor_native::{Item, NativeFrame};
 use sor_native::frame::mesh_forget;
 
@@ -81,6 +81,22 @@ const ARENA_STAGES: [u32; 1] = [0x7];
 /// Spectator meshes' keys (no guest address is this high).
 const PERSON_ADDR: u32 = 0xc20d_0000;
 const PERSON_GEN: u32 = 0xc20d_c20d;
+
+/// How a spectator is drawn: solid. The first drawn character's material
+/// used to be taken, so the crowd was cut out, or blended, as that one was.
+const PERSON_MATERIAL: Material = Material {
+    texture: None,
+    filter: Filter::Linear,
+    tfx: TexFunc::Modulate,
+    tcc: false,
+    blend: Blend::Opaque,
+    depth_test: DepthTest::GreaterEqual,
+    depth_write: true,
+    alpha_ref: None,
+    fog: None,
+    repeat: true,
+    alpha_fail: false,
+};
 /// Level meshes with their near cards flattened.
 const FLAT_ADDR: u32 = 0xc20e_0000;
 const FLAT_GEN: u32 = 0xc20e_c20e;
@@ -607,6 +623,7 @@ impl CrowdPass {
         }
         // The reference character draw: camera (world to clip), lights,
         // target.
+        let picture = frame.entries.iter().find_map(|e| if let Item::Stage(set) = &e.item { set.draws.first().map(|d| d.target) } else { None });
         let mut reference: Option<(usize, ModelDraw)> = None;
         for (ei, e) in frame.entries.iter().enumerate() {
             let Item::Models(set) = &e.item else { continue };
@@ -614,10 +631,28 @@ impl CrowdPass {
                 matches!(d.program, ModelProgram::Base | ModelProgram::BackFace | ModelProgram::Clipped { .. })
                     && !d.joints.is_empty()
                     && d.material.texture.is_some()
+                    // In the picture itself: not in a side buffer (a model
+                    // fading out near the camera, a reflection).
+                    && (picture.is_none_or(|t| t == d.target) || super::lights::crowd_borrows())
             });
             if let Some(d) = d {
                 reference = Some((ei, d.clone()));
                 break;
+            }
+        }
+        // SOR_CROWD_LIGHT_LOG=1: that character's lights beside the ones
+        // read from the game's light list where the player stands (they
+        // agree, but for the few frames the game takes to fade a shade).
+        if super::env_set!("SOR_CROWD_LIGHT_LOG") {
+            use super::lights::{model_lights, Pick};
+            if let Some((_, d)) = &reference {
+                let l = |l: &sor_native::items::ModelLights| format!("lc {:.2?} lv {:.2?}", l.lc, l.lv);
+                eprintln!("crowd light: f{now} character {:08x}.{:x} {}", d.part.instance, d.part.part, l(&d.lights));
+                let w = rd32(ram, crate::coop::PLAYER_SLOTS);
+                let p = [0u32, 4, 8].map(|o| f32::from_bits(rd32(ram, w.wrapping_add(crate::PL_POS + o))));
+                for (n, k) in [("place", Pick::Place), ("sky", Pick::Sky)] {
+                    eprintln!("crowd light: f{now} {n} {:.0?} {}", p, model_lights(ram, p, k).map_or("none".into(), |v| l(&v)));
+                }
             }
         }
         // The crowd's world: the space of the stands themselves (the
@@ -869,7 +904,10 @@ impl CrowdPass {
         // The stands sit in the arena's haze: softer, greyer light than
         // the fighters' (the cards' picture is pale), so the spectators
         // do not glow orange against them.
-        let mut lights = rd.lights;
+        // The game's lights over the stands, not that character's own: the
+        // whole crowd went dark with the player in the shade of the wall.
+        let own = !super::lights::crowd_borrows();
+        let mut lights = Some(rd.lights).filter(|_| !own).or_else(|| super::lights::model_lights(ram, centre, super::lights::Pick::Sky)).unwrap_or(rd.lights);
         for (i, c) in lights.lc.iter_mut().enumerate() {
             let k = if i < 3 { 0.75 } else { 1.3 };
             let grey = (c[0] + c[1] + c[2]) / 3.0;
@@ -956,7 +994,7 @@ impl CrowdPass {
         };
         // No ray-tracing stand-ins: the spectators stay out of the rays
         // (and every other effect), to cost next to nothing.
-        let mut material = rd.material;
+        let mut material = if own { PERSON_MATERIAL } else { rd.material };
         if let Some(f) = fog {
             material.fog = f;
         }
@@ -1014,7 +1052,7 @@ impl CrowdPass {
                 camera: rd.camera,
                 lights,
                 alpha: alpha.unwrap_or(rd.alpha),
-                material: sor_native::items::Material { texture: Some(TexRef::Native(tex)), ..material },
+                material: Material { texture: Some(TexRef::Native(tex)), ..material },
                 target: rd.target,
             });
         }

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use sor_gs::draw::{Command, Draw, DrawKind, DrawState, NativeCtx, Vertex};
+use sor_gs::draw::{ClutFrom, Command, Draw, DrawKind, DrawState, NativeCtx, Vertex};
 use sor_gs::gs::{Context, Env, VertexRegs};
 use sor_gs::regs::*;
 use sor_gs::tex::{TexRef, Texture};
@@ -46,6 +46,8 @@ struct QVert {
 
 struct Asm<'a> {
     env: Env,
+    /// Which palettes the GS's buffer holds (both contexts share it).
+    clut: ClutFrom,
     vregs: VertexRegs,
     queue: Vec<QVert>,
     fan_first: Option<QVert>,
@@ -97,6 +99,7 @@ impl TableTex {
 pub(crate) fn assemble(list: &UiList, ctx: &NativeCtx, table: Option<(&Table, &mut TableTex)>) -> (Vec<Command>, u64) {
     let mut a = Asm {
         env: ctx.env,
+        clut: ctx.clut_from.clone(),
         vregs: ctx.vregs,
         queue: Vec::new(),
         fan_first: None,
@@ -120,6 +123,7 @@ pub(crate) fn assemble(list: &UiList, ctx: &NativeCtx, table: Option<(&Table, &m
 pub(crate) fn assemble_hud(list: &HudList, ctx: &NativeCtx, table: Option<(&Table, &mut TableTex)>) -> (Vec<Command>, Vec<u32>, u64) {
     let mut a = Asm {
         env: ctx.env,
+        clut: ctx.clut_from.clone(),
         vregs: ctx.vregs,
         queue: Vec::new(),
         fan_first: None,
@@ -239,11 +243,15 @@ impl Asm<'_> {
                 self.vertex((v & 0xffff) as u32, ((v >> 16) & 0xffff) as u32, (v >> 32) as u32, r == XYZ2)
             }
             FOG => self.vregs.fog = (v >> 56) as u8,
-            TEX0_1 | TEX0_2 => self.env.ctx[(r - TEX0_1) as usize].tex0 = Tex0(v),
+            TEX0_1 | TEX0_2 => {
+                self.env.ctx[(r - TEX0_1) as usize].tex0 = Tex0(v);
+                self.clut.write(Tex0(v));
+            }
             TEX2_1 | TEX2_2 => {
                 let i = (r - TEX2_1) as usize;
                 let mask: u64 = (0x3f << 20) | (!0u64 << 37);
                 self.env.ctx[i].tex0 = Tex0((self.env.ctx[i].tex0.0 & !mask) | (v & mask));
+                self.clut.write(self.env.ctx[i].tex0);
             }
             CLAMP_1 | CLAMP_2 => self.env.ctx[(r - CLAMP_1) as usize].clamp = Clamp(v),
             TEX1_1 | TEX1_2 => self.env.ctx[(r - TEX1_1) as usize].tex1 = Tex1(v),
@@ -338,7 +346,7 @@ impl Asm<'_> {
             return;
         }
         let (texture, palette, clut_hash) = if tme {
-            match self.ctx.texture(c.tex0.0) {
+            match self.ctx.texture_from(c.tex0.0, self.clut.of(c.tex0)) {
                 Some(t) => {
                     let held = self.table.as_mut().and_then(|(table, seen)| seen.get(table, c.tex0, self.env.texa, t.palette.as_deref()));
                     (Some(held.unwrap_or_else(|| t.texture.clone())), t.palette.clone(), t.clut_hash)
@@ -467,6 +475,7 @@ fn valid_setup(c: &Context, tme: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sor_gs::draw::NativeTex;
 
     #[test]
     fn a_reglist_sprite_assembles_like_the_gs() {
@@ -500,5 +509,40 @@ mod tests {
         assert_eq!((d.vertices[0].x, d.vertices[0].y), (10.0, 20.0));
         assert_eq!((d.vertices[4].x, d.vertices[4].y), (30.0, 40.0));
         assert_eq!(d.vertices[4].rgba, [0x10, 0x20, 0x40, 0x80]);
+    }
+
+    #[test]
+    fn a_picture_keeps_its_own_palette_beside_a_borrowed_one() {
+        // A sprite in the second context draws with the palette the first
+        // one's TEX0 just loaded; the splashes after it load their own.
+        // Same TEX0, two pictures (dark squares instead of blood).
+        let tex = |clut_from: u32| Texture { id: clut_from as u64, width: 1, height: 1, texels: vec![clut_from], tex0: Tex0(0) };
+        let blood = 0x2003_aa86_2141_2160u64;
+        let other = 0x2003_a186_2141_1fe0u64;
+        let entry = |t: u64, clut_from: u32| NativeTex {
+            tex0: Tex0(t),
+            tex1: Tex1(0),
+            clamp: Clamp(0),
+            clut_hash: clut_from as u64,
+            texture: Arc::new(TexRef::decoded(tex(clut_from))),
+            palette: None,
+            clut_from,
+        };
+        let (own, foreign) = (Tex0(blood).cbp(), Tex0(other).cbp());
+        let mut ctx = NativeCtx { textures: vec![entry(blood, foreign), entry(blood, own)], ..Default::default() };
+        ctx.env.prmodecont = true;
+        for c in &mut ctx.env.ctx {
+            c.frame = Frame(10 << 16);
+        }
+        let op = |reg: u8, lo: u64| UiOp { packed: false, reg, lo, hi: 0 };
+        let sprite = |prim: u64| [op(PRIM, prim), op(UV, 0), op(XYZ2, 0), op(XYZ2, 160 | 160 << 16)];
+        let mut ops = vec![op(TEX0_2, blood), op(TEX0_1, other)];
+        ops.extend(sprite(6 | 0x10 | 0x100 | 0x200));
+        ops.push(op(TEX0_1, blood));
+        ops.extend(sprite(6 | 0x10 | 0x100));
+        let (cmds, missing) = assemble(&UiList { ot: 0, ops }, &ctx, None);
+        assert_eq!(missing, 0);
+        let from: Vec<u64> = cmds.iter().map(|c| match c { Command::Draw(d) => d.state.clut_hash, _ => 0 }).collect();
+        assert_eq!(from, [foreign as u64, own as u64]);
     }
 }

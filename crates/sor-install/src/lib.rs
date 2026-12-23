@@ -22,6 +22,8 @@
 
 #![forbid(unsafe_code)]
 
+mod ahead;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -557,13 +559,22 @@ pub struct ExtractedDisc {
     m: Manifest,
     open: HashMap<usize, File>,
     system: Option<File>,
+    ahead: Option<&'static ahead::Ahead>,
 }
 
 impl ExtractedDisc {
     pub fn open(dir: &Path) -> Result<ExtractedDisc, String> {
         let m = installed(dir)?;
         let system = File::open(dir.join(SYSTEM_BIN)).ok();
-        Ok(ExtractedDisc { dir: dir.to_path_buf(), m, open: HashMap::new(), system })
+        Ok(ExtractedDisc { dir: dir.to_path_buf(), m, open: HashMap::new(), system, ahead: None })
+    }
+
+    /// Reads the files into memory in the background, so that the game does
+    /// not wait for the disk while playing (see `ahead`).
+    pub fn read_ahead(mut self) -> Self {
+        let files = self.m.files.iter().map(|f| f.path.clone()).collect();
+        self.ahead = ahead::start(self.dir.clone(), files);
+        self
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -605,6 +616,9 @@ impl Disc for ExtractedDisc {
             if lsn < e.lsn + e.sectors {
                 let off = u64::from(lsn - e.lsn) * SECTOR64;
                 let want = (e.bytes - off).min(SECTOR64) as usize;
+                if let Some(a) = self.ahead {
+                    a.game_reads(i - 1);
+                }
                 // One retry on a fresh handle: network and cloud-synced
                 // folders can fail a read now and then.
                 for attempt in 0..2 {

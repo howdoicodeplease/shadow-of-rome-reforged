@@ -285,6 +285,12 @@ impl Renderer {
         if self.efx.pending.as_ref().is_some_and(|p| p.1 != key) {
             self.efx_flush(enc, b, mem);
         }
+        // One picture for each `TEX0` in a set: the same one in another
+        // palette starts the next.
+        let other = |p: &(NativeCtx, Key, Vec<FxSet>)| d.texture.is_some() && p.0.texture(s.tex0.0).is_some_and(|t| t.clut_hash != s.clut_hash);
+        if self.efx.pending.as_ref().is_some_and(other) {
+            self.efx_flush(enc, b, mem);
+        }
         let size = d.texture.as_ref().map_or([1.0, 1.0], |t| [t.width as f32, t.height as f32]);
         let verts = vertices(d, size);
         let smoke = self.smoke_draw(i, d, &verts, mem);
@@ -307,6 +313,7 @@ impl Renderer {
                     clut_hash: s.clut_hash,
                     texture: Arc::clone(t),
                     palette: d.palette.clone(),
+                    clut_from: s.tex0.cbp(),
                 });
             }
         }

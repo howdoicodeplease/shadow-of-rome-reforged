@@ -18,6 +18,12 @@
 //!
 //! All shapes are given in sheet texels (the sheet's own coordinates).
 
+mod blur;
+pub mod coin;
+mod sharpen;
+
+pub use sharpen::sharpen;
+
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Mask, Paint, PathBuilder, Pixmap, Point, Rect,
     Shader, SpreadMode, Stroke, LineCap, LineJoin, Transform,
@@ -44,6 +50,23 @@ pub const REDRAWN: &[[u32; 4]] = &[
     // The two button bars (square, cross).
     [136, 56, 232, 72],
 ];
+
+/// Sheet rectangles sharpened with the item pictures on: the small
+/// pictures and ticks. (The digits, words and button icons have their own redraws; the parchment
+/// has no edges to sharpen.)
+const PICTURES: &[[u32; 4]] = &[
+    // A helmeted head, the red cross, the wreath, a column's foot.
+    [240, 0, 256, 24],
+    [232, 56, 256, 80],
+    [0, 112, 40, 156],
+    [48, 111, 72, 128],
+    // The ticks.
+    [128, 96, 256, 128],
+];
+
+/// Octavianus's item box (its left half; the game mirrors it), drawn here
+/// with the pictures.
+const SMALL_BOX: [u32; 4] = [64, 184, 128, 256];
 
 /// FNV-1a of the sheet's texels inside [`REDRAWN`] (as the game's sheet
 /// decodes them): the sheet is known by its life-bar art alone, so the
@@ -76,15 +99,27 @@ pub fn is_life_sheet(width: u32, height: u32, texels: &[u32]) -> bool {
 /// The 8x copy of the sheet (`SHEET * SCALE` square, RGBA8 as `u32`, alpha
 /// in the GS range: 0x80 opaque). `base` is the sheet to enlarge for the
 /// parts not drawn here (a texture pack's copy of any size, else the
-/// game's own `texels`).
-pub fn hires_sheet(texels: &[u32], base: Option<(u32, u32, &[u32])>) -> Vec<u32> {
+/// game's own `texels`). `pictures`: its small pictures sharp too, and the
+/// coin and Octavianus's item box drawn anew ([`sharpen`], [`coin`]).
+pub fn hires_sheet(texels: &[u32], base: Option<(u32, u32, &[u32])>, pictures: bool) -> Vec<u32> {
     let n = SHEET * SCALE;
     let mut out = match base {
         Some((w, h, t)) if w > 0 && h > 0 && t.len() == (w * h) as usize => resample(t, w, h, n, n),
         _ => resample(texels, SHEET, SHEET, n, n),
     };
+    if pictures {
+        let sharp = sharpen(texels, SHEET, SHEET, base, SCALE);
+        for r in PICTURES {
+            for y in r[1] * SCALE..r[3] * SCALE {
+                let row = (y * n + r[0] * SCALE) as usize..(y * n + r[2] * SCALE) as usize;
+                out[row.clone()].copy_from_slice(&sharp[row]);
+            }
+        }
+        coin::paint(&mut out, n, SCALE);
+    }
     // Clear the redrawn pieces, then draw them.
-    for r in REDRAWN {
+    let redrawn = || REDRAWN.iter().chain(pictures.then_some(&SMALL_BOX));
+    for r in redrawn() {
         for y in r[1] * SCALE..r[3] * SCALE {
             out[(y * n + r[0] * SCALE) as usize..(y * n + r[2] * SCALE) as usize].fill(0);
         }
@@ -92,12 +127,15 @@ pub fn hires_sheet(texels: &[u32], base: Option<(u32, u32, &[u32])>) -> Vec<u32>
     let mut pm = Pixmap::new(n, n).expect("pixmap");
     let mut clip = Mask::new(n, n).expect("mask");
     let mut pb = PathBuilder::new();
-    for r in REDRAWN {
+    for r in redrawn() {
         pb.push_rect(Rect::from_ltrb(r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32).expect("rect"));
     }
     clip.fill_path(&pb.finish().expect("path"), FillRule::Winding, false, Transform::from_scale(SCALE as f32, SCALE as f32));
     let mut a = Art { pm: &mut pm, ts: Transform::from_scale(SCALE as f32, SCALE as f32), mask: Some(&clip) };
     a.gauge();
+    if pictures {
+        a.small_box();
+    }
     grain(&mut pm, SCALE as f32);
     for (o, p) in out.iter_mut().zip(pm.pixels()) {
         if p.alpha() == 0 {
@@ -357,6 +395,79 @@ impl Art<'_, '_> {
                 self.fill(&rrect(x - 0.6, y + 1.0, x + 0.6, y + 3.3, 0.6), grad((x, y + 1.0), (x, y + 3.3), &[(0.0, SHINE), (1.0, MID)]));
             }
             x += 4.0;
+        }
+    }
+
+    /// Octavianus's item box (see [`SMALL_BOX`]): the left half of a pair
+    /// of frames under one rail, scrollwork down its side, beading and a
+    /// rounded slot below. Everything that meets the mirrored half runs
+    /// past the sheet's edge at 128.
+    fn small_box(&mut self) {
+        use std::f32::consts::FRAC_PI_2;
+        let end = 130.0;
+        // Behind the frame: the dark metal the scrolls sit on.
+        self.fill_c(&rect(76.0, 191.0, end, 238.5), c(42, 38, 30));
+        // The scrollwork, from the bottom up: a curled leaf, a volute, a
+        // boss between two leaves, and the stem to the big scroll.
+        self.band(&curve((77.6, 200.0), (72.6, 203.0), (77.4, 207.4), (76.4, 211.6)), 2.7, 2.2, false);
+        self.band(&curve((77.6, 219.6), (73.4, 221.6), (72.6, 224.6), (74.6, 228.4)), 2.2, 2.6, false);
+        self.band(&curve((77.6, 229.0), (74.2, 231.2), (73.6, 235.0), (77.2, 237.6)), 2.0, 2.0, false);
+        self.rosette((75.7, 226.4), 2.5, -FRAC_PI_2, 1.4, 1.0);
+        self.rosette((75.8, 234.6), 1.6, -FRAC_PI_2, 1.2, 1.0);
+        self.band(&curve((77.6, 210.8), (75.6, 211.2), (73.4, 211.4), (71.2, 211.4)), 1.8, 1.2, false);
+        self.band(&curve((77.6, 220.2), (75.6, 220.2), (73.4, 220.0), (71.2, 220.4)), 1.6, 1.1, false);
+        self.rosette((73.4, 215.8), 2.9, -FRAC_PI_2, 1.4, -1.0);
+        // The rail over both frames, wound into the big scroll.
+        self.bands(72.4, end, 188.0, &[c(42, 39, 32), c(98, 94, 80), c(56, 52, 41), c(38, 35, 28)]);
+        self.rosette((72.6, 194.7), 6.1, -FRAC_PI_2, 1.8, -1.0);
+        // The frame: its shadow, then four bevelled sides mitred at the
+        // corners.
+        let (x0, y0, x1, y1) = (78.0, 192.0, 124.0, 237.0);
+        let (i0, j0, i1, j1) = (85.0, 198.0, 117.0, 232.0);
+        self.fill_c(&rect(x0 - 0.9, y0 - 0.6, x1 + 0.9, y1 + 0.9), c(31, 26, 20));
+        let side = |p: [(f32, f32); 4]| {
+            let mut pb = PathBuilder::new();
+            pb.move_to(p[0].0, p[0].1);
+            for q in &p[1..] {
+                pb.line_to(q.0, q.1);
+            }
+            pb.close();
+            pb.finish().expect("side")
+        };
+        let metal = |v: &[Rgba]| -> Vec<(f32, Rgba)> {
+            let n = v.len() as f32;
+            v.iter().enumerate().flat_map(|(i, &r)| [((i as f32 + 0.2) / n, r), ((i as f32 + 0.8) / n, r)]).collect()
+        };
+        let left = metal(&[c(118, 113, 98), c(142, 140, 120), c(104, 98, 84), c(66, 61, 49), c(92, 88, 74), c(98, 92, 78), c(40, 36, 29)]);
+        let top = metal(&[c(120, 116, 100), c(124, 120, 104), c(116, 109, 95), c(112, 105, 91), c(50, 46, 35), c(31, 26, 20)]);
+        let right = metal(&[c(40, 36, 29), c(79, 75, 61), c(109, 103, 88), c(66, 61, 50), c(100, 94, 80), c(138, 134, 118), c(126, 121, 105)]);
+        let bottom = metal(&[c(34, 32, 23), c(60, 57, 46), c(89, 88, 75), c(100, 94, 80), c(107, 101, 86)]);
+        self.fill(&side([(x0, y1), (x1, y1), (i1, j1), (i0, j1)]), grad((0.0, j1), (0.0, y1), &bottom));
+        self.fill(&side([(x0, y0), (x1, y0), (i1, j0), (i0, j0)]), grad((0.0, y0), (0.0, j0), &top));
+        self.fill(&side([(x0, y0), (i0, j0), (i0, j1), (x0, y1)]), grad((x0, 0.0), (i0, 0.0), &left));
+        self.fill(&side([(x1, y0), (i1, j0), (i1, j1), (x1, y1)]), grad((i1, 0.0), (x1, 0.0), &right));
+        self.stroke_c(&rect(x0 + 0.25, y0 + 0.25, x1 - 0.25, y1 - 0.25), (168, 164, 144, 90), 0.4);
+        // Its see-through inside, shaded under the top and left sides.
+        let clear = Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Default::default() };
+        let inside = rect(i0, j0, i1, j1);
+        self.pm.fill_path(&inside, &clear, FillRule::Winding, self.ts, self.mask);
+        self.fill_c(&inside, BOX_IN);
+        self.fill(&rect(i0, j0, i1, j0 + 2.5), grad((0.0, j0), (0.0, j0 + 2.5), &[(0.0, (0, 0, 0, 110)), (1.0, (0, 0, 0, 0))]));
+        self.fill(&rect(i0, j0, i0 + 2.5, j1), grad((i0, 0.0), (i0 + 2.5, 0.0), &[(0.0, (0, 0, 0, 90)), (1.0, (0, 0, 0, 0))]));
+        // The post between the two frames.
+        self.vbands(192.0, 238.0, 124.6, &[c(31, 26, 20), c(47, 43, 35), c(64, 60, 49), c(70, 66, 54), c(64, 60, 49)]);
+        // The slot, open to the right, and the beading on its top edge.
+        self.fill_c(&rrect(71.0, 240.4, 140.0, 255.2, 4.6), OUTLINE);
+        self.fill(&rrect(71.6, 240.9, 140.0, 254.7, 4.1), grad((0.0, 240.9), (0.0, 254.7), &[(0.0, c(98, 94, 80)), (0.5, c(84, 80, 67)), (1.0, c(92, 90, 76))]));
+        let slot = rrect(73.6, 242.2, 140.0, 252.8, 2.9);
+        self.pm.fill_path(&slot, &clear, FillRule::Winding, self.ts, self.mask);
+        self.stroke_c(&slot, (22, 20, 15, 220), 0.6);
+        self.fill_c(&slot, SLOT_IN);
+        self.bands(77.0, end, 237.6, &[c(31, 26, 20), c(44, 40, 32), c(44, 40, 32), c(78, 73, 60)]);
+        let mut x = 82.0;
+        while x < 122.0 {
+            self.fill(&rrect(x - 0.8, 238.0, x + 0.8, 240.5, 0.75), grad((x, 238.0), (x, 240.5), &[(0.0, SHINE), (1.0, MID)]));
+            x += 3.7;
         }
     }
 
@@ -818,9 +929,67 @@ mod tests {
         let raw = std::fs::read(sheet).expect("sheet");
         let texels: Vec<u32> = raw.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         eprintln!("art hash {:#x} (known {:#x})", art_hash(&texels), LIFE_ART_HASH);
-        let hi = hires_sheet(&texels, None);
+        let hi = hires_sheet(&texels, None, true);
         let bytes: Vec<u8> = hi.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(std::path::Path::new(&dir).join("hires.rgba"), bytes).expect("write");
+    }
+
+    /// `SOR_HUDART_PICS=dir`: sharpens each `*.in` there (u32 width,
+    /// height, then RGBA8, alpha 0x80 opaque; a pack's copy as `*.base`)
+    /// into `*.out`, and draws the coin and the HUD sheet (`hud.sheet`).
+    #[test]
+    #[ignore]
+    fn pictures() {
+        let Some(dir) = std::env::var_os("SOR_HUDART_PICS") else { return };
+        let read = |p: &std::path::Path| -> Option<(u32, u32, Vec<u32>)> {
+            let v: Vec<u32> = std::fs::read(p).ok()?.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            Some((v[0], v[1], v[2..].to_vec()))
+        };
+        let write = |p: &std::path::Path, v: &[u32]| std::fs::write(p, v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).expect("write");
+        for f in std::fs::read_dir(&dir).expect("dir").flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "in")) {
+            let (w, h, t) = read(&f).expect("picture");
+            let base = read(&f.with_extension("base"));
+            let start = std::time::Instant::now();
+            let out = sharpen(&t, w, h, base.as_ref().map(|(w, h, t)| (*w, *h, t.as_slice())), SCALE);
+            eprintln!("{f:?}: {:?}", start.elapsed());
+            write(&f.with_extension("out"), &out);
+        }
+        if let Some((_, _, t)) = read(&std::path::Path::new(&dir).join("hud.sheet")) {
+            write(&std::path::Path::new(&dir).join("hud.raw"), &hires_sheet(&t, None, true));
+        }
+        let mut sheet = vec![0; (SHEET * SCALE * SHEET * SCALE) as usize];
+        let start = std::time::Instant::now();
+        coin::paint(&mut sheet, SHEET * SCALE, SCALE);
+        eprintln!("coin: {:?}", start.elapsed());
+        write(&std::path::Path::new(&dir).join("coin.raw"), &sheet);
+    }
+
+    #[test]
+    fn sharpening_keeps_the_picture() {
+        // A brown square on nothing.
+        let t: Vec<u32> = (0..32 * 32).map(|i| if (8..24).contains(&(i % 32)) && (8..24).contains(&(i / 32)) { 0x8020_4060 } else { 0 }).collect();
+        let out = sharpen(&t, 32, 32, None, SCALE);
+        assert_eq!(out.len(), 256 * 256);
+        assert_eq!(out[128 * 256 + 128], 0x8020_4060);
+        assert_eq!((out[0], out[128 * 256 + 48]), (0, 0));
+        // Its edge is where it was, and only a few pixels soft.
+        let row = &out[128 * 256..129 * 256];
+        let half = row.iter().filter(|v| **v >> 24 >= 64).count();
+        let soft = row.iter().filter(|v| (1..0x80).contains(&(**v >> 24))).count();
+        assert!((125..=131).contains(&half) && soft <= 12, "{half} {soft}");
+    }
+
+    #[test]
+    fn the_coin_stays_in_its_place() {
+        let n = SHEET * SCALE;
+        let mut out = vec![1u32; (n * n) as usize];
+        coin::paint(&mut out, n, SCALE);
+        let r = coin::RECT.map(|v| v * SCALE);
+        let inside = |i: usize| (r[0]..r[2]).contains(&(i as u32 % n)) && (r[1]..r[3]).contains(&(i as u32 / n));
+        assert!(out.iter().enumerate().all(|(i, v)| inside(i) || *v == 1));
+        // Clear at its corners, solid in the middle.
+        assert_eq!(out[(r[1] * n + r[0]) as usize], 0);
+        assert_eq!(out[((r[1] + r[3]) / 2 * n + (r[0] + r[2]) / 2) as usize] >> 24, 0x80);
     }
 
     #[test]
@@ -841,7 +1010,7 @@ mod tests {
             assert!(r[0] < r[2] && r[1] < r[3] && r[2] <= SHEET && r[3] <= SHEET);
         }
         let t = vec![0x8040_4040u32; (SHEET * SHEET) as usize];
-        let hi = hires_sheet(&t, None);
+        let hi = hires_sheet(&t, None, false);
         assert_eq!(hi.len(), (SHEET * SCALE * SHEET * SCALE) as usize);
         // Outside the pieces: the original, enlarged.
         assert_eq!(hi[(250 * SCALE * SHEET * SCALE + 250 * SCALE) as usize], 0x8040_4040);

@@ -31,6 +31,7 @@ mod depth_fx;
 pub mod effects;
 pub mod font;
 pub mod hud_art;
+pub mod item_art;
 pub mod prompts;
 pub mod thread;
 pub mod wide;
@@ -334,6 +335,9 @@ pub struct Settings {
     /// font sheet (see [`font`]), so it stays sharp at any resolution. Off
     /// gives the PS2's bitmap text.
     pub crisp_text: bool,
+    /// PC option: the HUD's weapon and item pictures with clean edges, and
+    /// its coin drawn in code (see [`item_art`], [`hud_art`]).
+    pub item_art: bool,
     /// PC option (Modern HUD style): the life bar's frame drawn from vector
     /// art (see [`hud_art`]) instead of the game's low-resolution sheet.
     pub hud_art: bool,
@@ -388,6 +392,7 @@ impl Default for Settings {
             haze: true,
             vram_budget_mb: DEFAULT_VRAM_BUDGET_MB,
             crisp_text: true,
+            item_art: true,
             hud_art: false,
             smooth_glow: true,
             effects: effects::Effects::NONE,
@@ -782,6 +787,7 @@ pub struct Renderer {
     /// High-resolution copies of the font sheet (crisp text).
     font: font::FontSwap,
     hud_art: hud_art::HudArt,
+    item_art: item_art::ItemArt,
     /// The button icon texture's redrawn copies (PC prompts).
     prompts: prompts::PromptSwap,
     /// The prompts to draw; `None` keeps the game's icons.
@@ -1333,6 +1339,7 @@ impl Renderer {
             textures: HashMap::new(),
             font: font::FontSwap::new(),
             hud_art: hud_art::HudArt::default(),
+            item_art: item_art::ItemArt::default(),
             prompts: prompts::PromptSwap::new(),
             prompt_set: None,
             vertex_shift: None,
@@ -3075,6 +3082,20 @@ impl Renderer {
                 {
                     uv_shift = sprite_uv_shift(&d.vertices, self.settings.scale);
                 }
+            } else if let Some((h, w, hh)) = self
+                .art_now
+                .clone()
+                .filter(|_| self.settings.crisp_text)
+                .and_then(|r| Some((d.texture.as_ref()?.get(mem), r)))
+                .and_then(|(t, r)| Some((self.font.picture(t, Some(&r), None, self.prompt_set.as_ref())?, t.width, t.height)))
+                .filter(|(h, _, _)| self.sheet_turn(h))
+            {
+                // A wide picture with words in it: the words redrawn.
+                self.upload(h.id, h.width, h.height, &h.texels);
+                tex_bind = TexBind::Cached(h.id);
+                u.sc[0] = h.width as f32 / w.max(1) as f32;
+                u.sc[1] = h.height as f32 / hh.max(1) as f32;
+                u.opt[2] = 1;
             } else if let Some((r, w, hh)) = self
                 .art_now
                 .clone()
@@ -3087,6 +3108,27 @@ impl Renderer {
                 tex_bind = TexBind::Cached(r.id);
                 u.sc[0] = r.width as f32 / w.max(1) as f32;
                 u.sc[1] = r.height as f32 / hh.max(1) as f32;
+                u.opt[2] = 1;
+            } else if let Some(h) = d.texture.as_ref().filter(|_| self.settings.hud_art && st.fst).and_then(|t| {
+                let t = t.get(mem);
+                self.hud_art.hires(t, self.texture_replacer.as_mut(), self.settings.crisp_text, self.settings.item_art, self.prompt_set.as_ref())
+            }).filter(|h| self.sheet_turn(h)) {
+                // The life-bar frame drawn from vector art, with the crisp
+                // digits and the button icons: the sheet's 8x copy, read through the upscaled-source path.
+                self.upload(h.id, h.width, h.height, &h.texels);
+                tex_bind = TexBind::Cached(h.id);
+                u.sc[0] = hud_art::SCALE as f32;
+                u.sc[1] = hud_art::SCALE as f32;
+                u.opt[2] = 1;
+            } else if let Some(h) = d.texture.as_ref().filter(|_| self.settings.item_art && d.path != 1).and_then(|t| {
+                let t = t.get(mem);
+                self.item_art.hires(t, self.texture_replacer.as_mut(), self.settings.crisp_text)
+            }).filter(|h| self.sheet_turn(h)) {
+                // The weapon and item pictures with clean edges.
+                self.upload(h.id, h.width, h.height, &h.texels);
+                tex_bind = TexBind::Cached(h.id);
+                u.sc[0] = item_art::SCALE as f32;
+                u.sc[1] = item_art::SCALE as f32;
                 u.opt[2] = 1;
             } else if let Some(h) = d
                 .texture
@@ -3133,17 +3175,6 @@ impl Renderer {
                 u.sc[0] = prompts::SCALE as f32;
                 u.sc[1] = prompts::SCALE as f32;
                 u.opt[2] = 1;
-            } else if let Some(h) = d.texture.as_ref().filter(|_| self.settings.hud_art && st.fst).and_then(|t| {
-                let t = t.get(mem);
-                self.hud_art.hires(t, self.texture_replacer.as_mut())
-            }).filter(|h| self.sheet_turn(h)) {
-                // The life-bar frame drawn from vector art: the sheet's 8x
-                // copy, read through the upscaled-source path.
-                self.upload(h.id, h.width, h.height, &h.texels);
-                tex_bind = TexBind::Cached(h.id);
-                u.sc[0] = hud_art::SCALE as f32;
-                u.sc[1] = hud_art::SCALE as f32;
-                u.opt[2] = 1;
             } else if let Some(h) = d
                 .texture
                 .as_ref()
@@ -3157,6 +3188,22 @@ impl Renderer {
                 tex_bind = TexBind::Cached(h.id);
                 u.sc[0] = font::SCALE as f32;
                 u.sc[1] = font::SCALE as f32;
+                u.opt[2] = 1;
+            } else if let Some((h, w, hh)) = d
+                .texture
+                .as_ref()
+                .filter(|_| self.settings.crisp_text && d.path != 1)
+                .and_then(|t| {
+                    let t = t.get(mem);
+                    Some((self.font.picture(t, None, self.texture_replacer.as_mut(), self.prompt_set.as_ref())?, t.width, t.height))
+                })
+                .filter(|(h, _, _)| self.sheet_turn(h))
+            {
+                // A picture with words in it: the words redrawn.
+                self.upload(h.id, h.width, h.height, &h.texels);
+                tex_bind = TexBind::Cached(h.id);
+                u.sc[0] = h.width as f32 / w.max(1) as f32;
+                u.sc[1] = h.height as f32 / hh.max(1) as f32;
                 u.opt[2] = 1;
             } else if let Some(h) = d.texture.as_ref().and_then(|t| {
                 let t = t.get(mem);
@@ -4207,26 +4254,30 @@ impl Renderer {
         // An upscaler's output-size picture stands in for the displayed
         // buffer (`upscale`).
         let shown_keys: Vec<u32> = (0..2).filter(|&i| en[i]).map(|i| tkey(circ[i].fbp, circ[i].fbw)).collect();
-        let up = self.upscale_for_present(&mut enc, &shown_keys);
+        let mut up = self.upscale_for_present(&shown_keys);
         // Effects set to Modern: the native post chain on the scene picture
         // (the HUD and menus are in their own layer, laid over later).
         let fx = self.settings.modern_effects;
         let strength = |e: effects::Effect| if fx.on(e) { self.settings.effect_strength[e as usize] } else { 0.0 };
+        let grade = self.grade_lut.clone().filter(|_| fx.on(effects::Effect::ColourGrading));
         let pp = post::Params {
             aa: strength(effects::Effect::EdgeSmoothing),
             bloom: strength(effects::Effect::Bloom),
             grain: strength(effects::Effect::FilmGrain),
-            grade: if fx.on(effects::Effect::ColourGrading) { self.grade_lut.as_ref() } else { None },
+            grade: grade.as_ref(),
             // The grain changes at a film's pace (30 a second), however
             // many pictures are shown.
             frame: (self.frame / 2) as u32,
         };
         let main_key = tkey(circ[main].fbp, circ[main].fbw);
+        let pp_any = pp.any();
+        if let Some(u) = up.as_mut().filter(|_| pp_any) {
+            self.upscale_finish(&mut enc, u);
+        }
         let post_src = match &up {
             Some(u) => Some(u.tex.clone()),
             None => self.targets.get(&main_key).map(|t| t.tex.clone()),
         };
-        let pp_any = pp.any();
         let post_view = match (pp.any(), post_src) {
             (true, Some(tex)) => {
                 let mut f = native_gs::fs_hook(&mut self.scene, &self.device, &self.queue);
@@ -4316,6 +4367,61 @@ impl Renderer {
             ],
             ..Default::default()
         };
+        pu.out = self.present_hdr_uniforms();
+        (pu.filt, pu.look) = access::present_fields();
+        if self.vr.hide_hud {
+            pu.filt[2] = 1.0;
+        }
+        let out_format = self.present_format();
+        // Frame generation: picture-sized targets for the HUD-less picture
+        // and the HUD layer (`framegen`).
+        let fg_targets = self.fg_targets(vp, out_format);
+        // An upscaled picture shown texel for texel, nothing but the HUD
+        // over it: one pass does the rest (`photo::Tonemap::show`).
+        let mut shown = None;
+        if let Some(u) = up.as_ref().filter(|u| !u.finished && self.one_show_ready()) {
+            let r = if main == 0 { pu.r1 } else { pu.r2 };
+            let plain = !pp_any
+                && movie.is_none()
+                && fill_share == 0.0
+                && fg_targets.is_none()
+                && self.vr.hud_to.is_none()
+                // Headings with a floor and a ceiling (`sor_ui`): the one
+                // pass has no room for those, and they would turn black.
+                && self.hud2d.as_ref().is_none_or(|h| h.bounds(&u.ui).is_none())
+                // No colour filter (y is its strength), HUD shown, no crosshair.
+                && [pu.filt[0], pu.filt[2], pu.filt[3]] == [0.0; 3]
+                && pu.look == [1.0, 1.0, 0.0, 0.0]
+                && (!(en[0] && en[1]) || pu.r1 == pu.r2);
+            if plain && shows_texels(r, vp, [u.tex.width(), u.tex.height()]) {
+                if let Some(tone) = self.show_tone() {
+                    let out = Self::out_texture(&self.device, &mut self.out, &mut self.out_full_logged, ow, oh, out_format);
+                    let dst = out.create_view(&Default::default());
+                    let s = photo::Show {
+                        src: &u.tex,
+                        sharpen: u.sharpen,
+                        rect: r,
+                        tone,
+                        hud: &u.ui,
+                        hud_map: [1.0 / u.k[0], 1.0 / u.k[1], u.origin[0], u.origin[1]],
+                        signal: pu.out,
+                        dst: &dst,
+                        size: [ow, oh],
+                        viewport: vp,
+                        format: out_format,
+                    };
+                    if let Some(mut hook) = native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) {
+                        if self.tonemap.show(&self.device, &mut enc, &mut hook, &s) {
+                            shown = Some(out);
+                        }
+                    }
+                }
+            }
+        }
+        let one_pass = shown.is_some();
+        if let Some(u) = up.as_mut().filter(|_| !one_pass) {
+            self.upscale_finish(&mut enc, u);
+        }
         // Tone mapping (`photo`): the scene picture through a filmic curve,
         // before the HUD layer is laid over.
         let tone_view = {
@@ -4325,16 +4431,11 @@ impl Renderer {
                 _ => self.targets.get(&main_key).map(|t| t.tex.clone()),
             };
             let r = if main == 0 { pu.r1 } else { pu.r2 };
-            match (src, movie.is_some()) {
+            match (src, movie.is_some() || one_pass) {
                 (Some(src), false) => self.tonemap_present(&mut enc, &src, r),
                 _ => None,
             }
         };
-        pu.out = self.present_hdr_uniforms();
-        (pu.filt, pu.look) = access::present_fields();
-        if self.vr.hide_hud {
-            pu.filt[2] = 1.0;
-        }
         self.vr.last_vp = Some(vp);
         if tone_view.is_some() && pu.out[0] > 0.0 {
             for i in 0..2 {
@@ -4354,13 +4455,9 @@ impl Renderer {
                 t.push(("floor", h.floor(self.ui.view(main_key)).texture().clone()));
                 t.push(("ceiling", h.ceiling(self.ui.view(main_key)).texture().clone()));
             }
-            self.dbg_present = Some((format!("present-dbg2 frame {} pp {} movie {} crop {crop} flat {flat} vp {vp:?} r1 {:?} r2 {:?} mode {:?} lin {:?} out {:?}",
+            self.dbg_present = Some((format!("present-dbg2 frame {} one pass {one_pass} pp {} movie {} crop {crop} flat {flat} vp {vp:?} r1 {:?} r2 {:?} mode {:?} lin {:?} out {:?}",
                 self.frame, pp_any, movie.is_some(), pu.r1, pu.r2, pu.mode, pu.lin, pu.out), t));
         }
-        let out_format = self.present_format();
-        // Frame generation: picture-sized targets for the HUD-less picture
-        // and the HUD layer (`framegen`).
-        let fg_targets = self.fg_targets(vp, out_format);
         let ubuf = self.device.create_buffer(&gpu::BufferDescriptor {
             label: Some("present uniforms"),
             size: std::mem::size_of::<PresentUniforms>() as u64,
@@ -4444,8 +4541,11 @@ impl Renderer {
                 },
             ],
         });
-        let out = Self::out_texture(&self.device, &mut self.out, &mut self.out_full_logged, ow, oh, out_format);
-        let native = {
+        let out = match shown {
+            Some(out) => out,
+            None => Self::out_texture(&self.device, &mut self.out, &mut self.out_full_logged, ow, oh, out_format),
+        };
+        let native = one_pass || {
             let view = out.create_view(&Default::default());
             match native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) {
                 Some(mut h) => {
@@ -5211,6 +5311,11 @@ impl Renderer {
     /// sheet.
     pub fn set_hud_art(&mut self, on: bool) {
         self.settings.hud_art = on;
+    }
+
+    /// Sharp item pictures or the game's (`Settings::item_art`).
+    pub fn set_item_art(&mut self, on: bool) {
+        self.settings.item_art = on;
     }
 
     pub fn set_crisp_text(&mut self, on: bool) {
@@ -6224,6 +6329,18 @@ fn edge_lines(d: &Draw, i: usize, w: f32, mem: &LocalMemory, out: &mut HashMap<(
 /// SOR_PRESENT_DEBUG=1 (tests): for 8 presents every 300 renderer
 /// frames, logs what the present showed and reads back how much of the
 /// source, the PC pictures and the output is not black (slow).
+/// Whether rectangle `r` of a picture of size `size` lands on viewport `vp`
+/// texel for texel, all of it inside the picture.
+fn shows_texels(r: [f32; 4], vp: [f32; 4], size: [u32; 2]) -> bool {
+    (0..2).all(|i| {
+        let shift = r[i] - vp[i];
+        (r[i + 2] - vp[i + 2]).abs() < 0.01
+            && (shift - shift.round()).abs() < 0.001
+            && r[i] > -0.01
+            && r[i] + r[i + 2] < size[i] as f32 + 0.01
+    })
+}
+
 fn present_debug(frame: u64) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

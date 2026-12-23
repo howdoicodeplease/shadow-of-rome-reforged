@@ -230,6 +230,9 @@ pub struct DynLights {
     lights: SceneLights,
     /// Seconds, for the flicker.
     time: f32,
+    /// The relit area's lamps in use, and the time they were picked.
+    picks: crate::rt::relight::LampPicks,
+    picked: f32,
     tuning: Option<DynTuning>,
     pipeline: Option<Pipeline>,
     /// Fast shadows: the quarter-rate trace and the full-size resolve.
@@ -391,7 +394,7 @@ impl GameRt {
     /// own ([`AreaLight::lights`](crate::rt::relight::AreaLight::lights)),
     /// flames flickering, and any fire of the game's list that has no lamp
     /// (one the game lit since).
-    pub(super) fn room_lights(&self, a: &crate::rt::relight::AreaLight, eye: [f32; 3]) -> Vec<RtLight> {
+    pub(super) fn room_lights(&mut self, a: &crate::rt::relight::AreaLight, eye: [f32; 3]) -> Vec<RtLight> {
         let tu = self.dynl.tuning.unwrap_or_default();
         let near = |p: &[f32; 3], q: &[f32; 3]| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f32>() < 200.0 * 200.0;
         let more: Vec<Lamp> = (self.dynl.lights.points.iter())
@@ -405,7 +408,12 @@ impl GameRt {
             })
             .collect();
         let bright = fire_brightness();
-        let mut out = a.lights(eye, &more, |i| self.flicker_now(LightKind::Fire, i.wrapping_mul(0x9e37_79b9)));
+        // Seconds since the last picture (a frozen clock: one tick).
+        let dt = self.dynl.time - self.dynl.picked;
+        self.dynl.picked = self.dynl.time;
+        let at = crate::rt::relight::pick_place(eye, &self.dynl.lights.players, self.up);
+        self.dynl.picks.step(a, at, &more, if dt > 0.0 { dt.min(0.1) } else { 1.0 / 60.0 });
+        let mut out = a.lights(&self.dynl.picks, &more, |i| self.flicker_now(LightKind::Fire, i.wrapping_mul(0x9e37_79b9)));
         for l in &mut out {
             if matches!(l.kind, RtLightKind::Point { .. }) {
                 l.color = l.color.map(|c| c * bright);

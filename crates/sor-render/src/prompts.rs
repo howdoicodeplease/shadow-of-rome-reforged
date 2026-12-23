@@ -26,13 +26,15 @@ pub const SCALE: u32 = 8;
 
 /// Which of the game's buttons an icon shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
+pub(crate) enum Slot {
     Cross,
     Circle,
     Square,
     Triangle,
     Start,
     R2,
+    L1,
+    R1,
 }
 
 /// A texture holding button icons: its size, a few texels that identify
@@ -128,6 +130,8 @@ pub struct PromptSet {
     pub triangle: Prompt,
     pub start: Prompt,
     pub r2: Prompt,
+    pub l1: Prompt,
+    pub r1: Prompt,
     /// The title screen's "Press Start Button", reworded for the device
     /// (such as "Press Enter").
     pub title: String,
@@ -143,6 +147,8 @@ impl PromptSet {
             triangle: Prompt::PsTriangle,
             start: Prompt::Tab("START".into()),
             r2: Prompt::Tab("R2".into()),
+            l1: Prompt::Tab("L1".into()),
+            r1: Prompt::Tab("R1".into()),
             title: "Press Start".into(),
         }
     }
@@ -155,10 +161,12 @@ impl PromptSet {
             Slot::Triangle => &self.triangle,
             Slot::Start => &self.start,
             Slot::R2 => &self.r2,
+            Slot::L1 => &self.l1,
+            Slot::R1 => &self.r1,
         }
     }
 
-    fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.hash(&mut h);
@@ -286,14 +294,41 @@ impl PromptSwap {
     fn build(&self, t: &Texture, atlas: &Atlas, set: &PromptSet, set_id: u64) -> Swapped {
         let s = SCALE;
         let (w, h) = (t.width * s, t.height * s);
-        // The original, enlarged; then each icon box is cleared and
-        // redrawn.
-        let mut out: Vec<u32> = (0..w * h)
-            .map(|i| {
-                let (x, y) = (i % w, i / w);
-                t.texels[((y / s) * t.width + x / s) as usize]
-            })
-            .collect();
+        // The original, enlarged smoothly (the art around an icon shares
+        // its sprite: the HUD's gauges); then the icons are redrawn.
+        let mut out = super::font::upscale_bilinear(t, s);
+        self.paint(&mut out, w, h, atlas, set);
+        Swapped {
+            hires: Arc::new(HiRes {
+                id: t.id ^ 0x7072_6f6d_0000_0000 ^ set_id.rotate_left(17),
+                width: w,
+                height: h,
+                texels: out,
+            }),
+            boxes: atlas.cells.iter().map(|c| c.0).collect(),
+            // A sprite that shows most of the disc (its edge may be cut).
+            inner: atlas.embedded.iter().map(|&((cx, cy, r), _)| (cx - r * 0.5, cy - r * 0.5, cx + r * 0.5, cy + r * 0.5)).collect(),
+            keep_out: atlas.keep_out.to_vec(),
+        }
+    }
+
+    /// Draws `set` into `out`, a copy of the HUD sheet `t` at [`SCALE`]
+    /// made by another redraw (`hud_art`), so that one copy holds the
+    /// drawn frame, the crisp numbers and the icons of the device in use.
+    pub fn paint_over(t: &Texture, out: &mut [u32], set: &PromptSet) {
+        if let Some(atlas) = Self::recognise(t) {
+            Self::new().paint(out, t.width * SCALE, t.height * SCALE, atlas, set);
+        }
+    }
+
+    /// The prompt for `slot`, `w` x `h` RGBA (0..1, straight alpha).
+    pub(crate) fn icon(set: &PromptSet, slot: Slot, w: u32, h: u32) -> Vec<[f32; 4]> {
+        Self::new().draw_box(set.get(slot), w, h)
+    }
+
+    /// Clears each icon box of the enlarged sheet `out` and draws its prompt.
+    fn paint(&self, out: &mut [u32], w: u32, h: u32, atlas: &Atlas, set: &PromptSet) {
+        let s = SCALE;
         for &((x0, y0, x1, y1), slot) in atlas.cells {
             let (bw, bh) = ((x1 - x0) * s, (y1 - y0) * s);
             for y in y0 * s..y1 * s {
@@ -302,7 +337,7 @@ impl PromptSwap {
                 }
             }
             let img = self.draw_box(set.get(slot), bw, bh);
-            blit(&mut out, w, h, x0 * s, y0 * s, bw, &img);
+            blit(out, w, h, x0 * s, y0 * s, bw, &img);
         }
         for &((cx, cy, r), slot) in atlas.embedded {
             // Clear the old disc, then draw the prompt over the art.
@@ -336,19 +371,7 @@ impl PromptSwap {
                     cur.push(c);
                 }
             }
-            blit(&mut out, w, h, ox, oy, n, &cur);
-        }
-        Swapped {
-            hires: Arc::new(HiRes {
-                id: t.id ^ 0x7072_6f6d_0000_0000 ^ set_id.rotate_left(17),
-                width: w,
-                height: h,
-                texels: out,
-            }),
-            boxes: atlas.cells.iter().map(|c| c.0).collect(),
-            // A sprite that shows most of the disc (its edge may be cut).
-            inner: atlas.embedded.iter().map(|&((cx, cy, r), _)| (cx - r * 0.5, cy - r * 0.5, cx + r * 0.5, cy + r * 0.5)).collect(),
-            keep_out: atlas.keep_out.to_vec(),
+            blit(out, w, h, ox, oy, n, &cur);
         }
     }
 
@@ -741,6 +764,8 @@ mod atlas_preview {
             triangle: Prompt::Mouse(1),
             start: Prompt::Key("Esc".into()),
             r2: Prompt::Key("R".into()),
+            l1: Prompt::Key("Q".into()),
+            r1: Prompt::Key("Shift".into()),
             title: "Press Enter".into(),
         };
         let set = if std::env::var_os("SOR_PROMPT_KB").is_some() { kb } else { PromptSet::playstation() };

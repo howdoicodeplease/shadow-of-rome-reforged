@@ -145,6 +145,29 @@ pub struct Timing {
     /// The slow line also names the slowest render frame and the game's
     /// HLE calls since the frame before (off in unit tests).
     slow_extras: bool,
+    /// What the player was doing and what held the game since the last game
+    /// frame, for the slow line.
+    pub doing: Doing,
+    /// The slow frame before, for the time between two.
+    last_slow: Option<Instant>,
+}
+
+/// What goes on around a game frame ([`Timing::doing`]).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Doing {
+    /// The camera is turned (mouse, stick or gyro).
+    pub turning: bool,
+    /// The left stick (or its keys) is pushed.
+    pub walking: bool,
+    /// A load warm-up held the game (`crate::load_warm`).
+    pub warm_up: bool,
+}
+
+impl Doing {
+    fn words(self) -> String {
+        let l: Vec<&str> = [(self.turning, "turning"), (self.walking, "walking"), (self.warm_up, "held for a load warm-up")].into_iter().filter(|(on, _)| *on).map(|(_, w)| w).collect();
+        l.join(", ")
+    }
 }
 
 /// Every game-frame and shown-frame interval of a perf test, with the
@@ -359,6 +382,8 @@ impl Timing {
             tick_parts: [Duration::ZERO; PARTS],
             slow_ms: std::env::var("SOR_PERF_SLOW_MS").ok().and_then(|v| v.trim().parse().ok()),
             slow_extras: true,
+            doing: Doing::default(),
+            last_slow: None,
             slow: Default::default(),
         }
     }
@@ -407,7 +432,8 @@ impl Timing {
 
     /// The `SOR_PERF_SLOW_MS` line for a game frame `ms` after the one
     /// before (None: not slow or not asked for); starts the next frame's sums.
-    fn slow_line(&mut self, ms: f32) -> Option<String> {
+    fn slow_line(&mut self, ms: f32, now: Instant) -> Option<String> {
+        let doing = std::mem::take(&mut self.doing);
         let parts = std::mem::replace(&mut self.tick_parts, [Duration::ZERO; PARTS]);
         let limit = self.slow_ms?;
         // Taken every frame, so a slow one names only its own.
@@ -430,6 +456,13 @@ impl Timing {
         let mut line = format!("perf slow tick: {ms:.1} ms");
         if let Some(t) = t {
             line += &format!(" at {t:.2} s");
+        }
+        // A steady time between spikes points at work on a timer.
+        if let Some(l) = self.last_slow.replace(now) {
+            line += &format!(" ({:.2} s after the one before)", now.saturating_duration_since(l).as_secs_f64());
+        }
+        if doing != Doing::default() {
+            line += &format!(" [{}]", doing.words());
         }
         let mut sum = Duration::ZERO;
         for (i, name) in NAMES.iter().enumerate() {
@@ -474,7 +507,7 @@ impl Timing {
                 self.intervals.pop_front();
             }
             let ms = (now - t).as_secs_f32() * 1000.0;
-            if let Some(line) = self.slow_line(ms) {
+            if let Some(line) = self.slow_line(ms, now) {
                 if !crate::slow_keep::quiet() {
                     println!("{line}");
                 }
@@ -608,19 +641,22 @@ mod tests {
     /// limit prints nothing, and each frame starts its sums afresh.
     #[test]
     fn slow_tick_line_names_the_parts() {
+        let t0 = Instant::now();
         let mut t = Timing::new();
         t.slow_ms = None;
         t.slow_extras = false;
         t.add(Part::Sim, Duration::from_millis(30));
-        assert_eq!(t.slow_line(40.0), None);
+        assert_eq!(t.slow_line(40.0, t0), None);
         t.slow_ms = Some(25.0);
         t.add(Part::Execute, Duration::from_millis(5));
-        assert_eq!(t.slow_line(20.0), None);
+        assert_eq!(t.slow_line(20.0, t0), None);
         t.add(Part::Sim, Duration::from_millis(30));
         t.add(Part::Execute, Duration::from_millis(4));
-        let l = t.slow_line(40.0).expect("slow");
-        assert_eq!(l, "perf slow tick: 40.0 ms sim 30.0 execute 4.0 other 6.0");
-        assert_eq!(t.slow_line(40.0).expect("slow"), "perf slow tick: 40.0 ms other 40.0");
+        t.doing = Doing { turning: true, walking: true, warm_up: false };
+        let l = t.slow_line(40.0, t0).expect("slow");
+        assert_eq!(l, "perf slow tick: 40.0 ms [turning, walking] sim 30.0 execute 4.0 other 6.0");
+        let later = t0 + Duration::from_millis(2100);
+        assert_eq!(t.slow_line(40.0, later).expect("slow"), "perf slow tick: 40.0 ms (2.10 s after the one before) other 40.0");
     }
 
     #[test]

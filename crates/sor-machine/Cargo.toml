@@ -14,6 +14,8 @@ sor-platform.workspace = true
 sor-audio.workspace = true
 sor-native = { workspace = true, features = ["gpu", "rt"] }
 sor-install.workspace = true
+# Stacks for the guest threads (fibers.rs): all unsafe code is inside it.
+corosensei = "0.3.2"
 
 [lints]
 workspace = true

@@ -220,6 +220,8 @@ struct Mesh {
     tris_cont: Option<Buffer>,
     /// Level meshes: meshlet bounding spheres (`meshlet_cull.wgsl`).
     clusters: Option<Buffer>,
+    /// Level meshes: the index buffer (`crate::indexed`).
+    indices: Option<Buffer>,
 }
 
 /// One stage draw's meshlet culling: its parameters, the mesh's spheres,
@@ -540,7 +542,7 @@ impl VkNative {
             shadow: None,
             fs: None,
             gs_data: None,
-            prep: Prep { joint_lerp: persist, ..Prep::default() },
+            prep: Prep { joint_lerp: persist, indexed: persist, ..Prep::default() },
             cull: None,
             cull_jobs: Vec::new(),
             persist: persist.then(Persist::default),
@@ -556,7 +558,7 @@ impl VkNative {
         let b = Buffer::new(
             &self.ctx,
             data.len() as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
             name,
         )
@@ -573,12 +575,13 @@ impl VkNative {
             tris: self.device_buffer(&d.tris, "native mesh triangles"),
             tris_cont: Some(self.device_buffer(&d.tris_cont, "native mesh triangles (continuous)")),
             clusters: None,
+            indices: None,
         };
         if let Some(old) = self.meshes.insert(key, m) {
             self.retire(old);
             self.forget_mesh(key);
         }
-        self.prep.model_tris.insert(key, (d.tri_count, d.tri_count_cont));
+        self.prep.note_model(key, mesh, &d);
     }
 
     pub fn upload_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
@@ -588,12 +591,13 @@ impl VkNative {
             tris: self.device_buffer(&d.tris, "native stage triangles"),
             tris_cont: None,
             clusters: Some(self.device_buffer(&d.clusters, "native stage meshlets")),
+            indices: Some(self.device_buffer(&d.indices, "native stage indices")),
         };
         if let Some(old) = self.stage_meshes.insert(key, m) {
             self.retire(old);
             self.forget_mesh(key);
         }
-        self.prep.stage_ranges.insert(key, d.ranges);
+        self.prep.note_stage(key, d);
     }
 
     fn retire(&mut self, m: Mesh) {
@@ -602,7 +606,7 @@ impl VkNative {
         // reads them. Recorded later, they would copy into a buffer the
         // slot may already have freed.
         let gone: Vec<vk::Buffer> =
-            [Some(&m.verts), Some(&m.tris), m.tris_cont.as_ref(), m.clusters.as_ref()].into_iter().flatten().map(|b| b.raw).collect();
+            [Some(&m.verts), Some(&m.tris), m.tris_cont.as_ref(), m.clusters.as_ref(), m.indices.as_ref()].into_iter().flatten().map(|b| b.raw).collect();
         let mut i = 0;
         while i < self.uploads.len() {
             if matches!(&self.uploads[i], Upload::Buffer { dst, .. } if gone.contains(dst)) {
@@ -622,6 +626,7 @@ impl VkNative {
         // still used them; wind-moved foliage replaces its mesh every frame
         // (Vulkan DEVICE_LOST, validation: copy into a destroyed VkBuffer).
         g.buffers.extend(m.clusters);
+        g.buffers.extend(m.indices);
     }
 
     pub fn has_mesh(&self, key: &MeshKey) -> bool {
@@ -644,12 +649,11 @@ impl VkNative {
                 self.retire(m);
                 self.forget_mesh(k);
             }
-            self.prep.model_tris.remove(&k);
             if let Some(m) = self.stage_meshes.remove(&k) {
                 self.retire(m);
                 self.forget_mesh(k);
             }
-            self.prep.stage_ranges.remove(&k);
+            self.prep.forget_mesh(&k);
         }
     }
 
@@ -660,7 +664,7 @@ impl VkNative {
                 self.retire(m);
                 self.forget_mesh(k);
             }
-            self.prep.model_tris.remove(&k);
+            self.prep.forget_mesh(&k);
         }
         let drop_s: Vec<MeshKey> = self.stage_meshes.keys().filter(|k| !keep(k)).copied().collect();
         for k in drop_s {
@@ -668,7 +672,7 @@ impl VkNative {
                 self.retire(m);
                 self.forget_mesh(k);
             }
-            self.prep.stage_ranges.remove(&k);
+            self.prep.forget_mesh(&k);
         }
     }
 
@@ -1199,7 +1203,7 @@ impl VkNative {
                 _ => None,
             };
             match r {
-                Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } if self.persist.is_some() => {
+                Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, indexed, .. } if self.persist.is_some() => {
                     let Some(m) = self.meshes.get(mesh) else { continue };
                     let t = if *continuous { m.tris_cont.as_ref().unwrap_or(&m.tris) } else { &m.tris };
                     let (verts, tris) = (m.verts.raw, t.raw);
@@ -1235,7 +1239,7 @@ impl VkNative {
                             Rec::Model { jlerp, .. } => *jlerp,
                             Rec::Stage { .. } => None,
                         };
-                        rps.push(crate::RhiModelParams { p: *params, jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32], jmix: crate::RhiModelParams::jmix(jlerp) });
+                        rps.push(crate::RhiModelParams { p: *params, jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32], jmix: crate::RhiModelParams::jmix(jlerp, *indexed) });
                         jb.extend_from_slice(j);
                         pb.extend_from_slice(p);
                     }
@@ -1277,7 +1281,7 @@ impl VkNative {
                         };
                         (s, [op, oj, opj])
                     };
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 }, shadow: None, indirect: None, dyn0: (dyn0, 3), dyn_mat, instances: g.len() as u32 });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix: if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 }, shadow: None, indirect: None, index: indexed.then_some(tris), dyn0: (dyn0, 3), dyn_mat, instances: g.len() as u32 });
                 }
                 Rec::Model { params, mesh, joints, prev_joints, vertices, continuous, .. } => {
                     let Some(m) = self.meshes.get(mesh) else { continue };
@@ -1305,10 +1309,11 @@ impl VkNative {
                     buf_infos.push((set0, 3, vk::DescriptorType::STORAGE_BUFFER, info(j, jb.len() as u64)));
                     buf_infos.push((set0, 4, vk::DescriptorType::STORAGE_BUFFER, info(pj, pb.len() as u64)));
                     let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix, shadow: None, indirect: None, dyn0: ([0; 3], 0), dyn_mat, instances: 1 });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: 0, count: *vertices, vb: None, fix, shadow: None, indirect: None, index: None, dyn0: ([0; 3], 0), dyn_mat, instances: 1 });
                 }
-                Rec::Stage { params, mesh, first, count, per, .. } => {
+                Rec::Stage { params, mesh, first, count, per, indexed, .. } => {
                     let Some(m) = self.stage_meshes.get(mesh) else { continue };
+                    let index = m.indices.as_ref().filter(|_| *indexed).map(|b| b.raw);
                     let (verts, tris) = (m.verts.raw, m.tris.raw);
                     let (vsize, tsize) = (m.verts.size, m.tris.size);
                     let spheres = m.clusters.as_ref().map(|c| (c.raw, c.size));
@@ -1342,7 +1347,7 @@ impl VkNative {
                         (s, ([0; 3], 0u8))
                     };
                     let mut indirect = None;
-                    if let Some(sp) = spheres.filter(|_| *count >= CULL_MIN_TRIS && sor_native::items::meshlets() && self.ctx.multi_draw_indirect) {
+                    if let Some(sp) = spheres.filter(|_| !*indexed && *count >= CULL_MIN_TRIS && sor_native::items::meshlets() && self.ctx.multi_draw_indirect) {
                         if self.cull_ready() {
                             let mt = crate::MESHLET_TRIS;
                             let clusters = (first + count).div_ceil(mt) - first / mt;
@@ -1360,7 +1365,7 @@ impl VkNative {
                             indirect = Some((first_cmd, clusters));
                         }
                     }
-                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None, indirect, dyn0, dyn_mat, instances: 1 });
+                    draws.push(Draw { pipe: DrawPipe::Scene(pipe), sets: [set0, set1], mat, first: first * per, count: count * per, vb: None, fix: 1.0, shadow: None, indirect, index, dyn0, dyn_mat, instances: 1 });
                 }
             }
         }
@@ -1629,6 +1634,11 @@ impl VkNative {
                         d.cmd_bind_vertex_buffers(cb, 0, &[buf], &[off]);
                     }
                     d.cmd_set_blend_constants(cb, &[dr.fix; 4]);
+                    if let Some(ib) = dr.index {
+                        d.cmd_bind_index_buffer(cb, ib, 0, vk::IndexType::UINT32);
+                        d.cmd_draw_indexed(cb, dr.count, dr.instances, dr.first, 0, 0);
+                        continue;
+                    }
                     match (dr.indirect, cull_buf) {
                         (Some((first, n)), Some(buf)) if cull_pipe.is_some() => d.cmd_draw_indirect(cb, buf, u64::from(first) * 16, n, 16),
                         _ => d.cmd_draw(cb, dr.count, dr.instances, dr.first, 0),
@@ -1708,6 +1718,8 @@ struct Draw {
     /// Meshlet culled: (first indirect command, commands) in the slot's
     /// cull buffer, in place of `first`/`count`.
     indirect: Option<(u32, u32)>,
+    /// Drawn through this index buffer (u32), `first` and `count` in it.
+    index: Option<vk::Buffer>,
     /// Persistent path: group 0's dynamic offsets (and how many), group
     /// 2's.
     dyn0: ([u32; 3], u8),
@@ -1852,13 +1864,13 @@ pub(crate) fn instance_groups(recs: &[Rec]) -> Groups {
     if !on {
         return Groups::singles(recs.len());
     }
-    type Key = (PipeKey, MeshKey, bool, Tex, usize);
+    type Key = (PipeKey, MeshKey, [bool; 2], Tex, usize);
     let key = |r: &Rec| -> Option<Key> {
         match r {
-            Rec::Model { pipe, mesh, continuous, tex, sampler, material: None, .. }
+            Rec::Model { pipe, mesh, continuous, indexed, tex, sampler, material: None, .. }
                 if pipe.blend == Blend::Opaque && matches!(pipe.depth, Some((_, true))) && !pipe.material =>
             {
-                Some((*pipe, *mesh, *continuous, *tex, *sampler))
+                Some((*pipe, *mesh, [*continuous, *indexed], *tex, *sampler))
             }
             _ => None,
         }

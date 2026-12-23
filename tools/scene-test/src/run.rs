@@ -443,6 +443,8 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     // Detailed models (the mods' hd-meshes) as F1 > Display > Detailed
     // models gives them: off unless SOR_HD_MODELS=1 (read by set_hd_models).
     r.set_hd_models(false);
+    // Fine strands off, as the game starts (`SOR_STRAND_HAIR=1` wins).
+    r.set_strand_hair(false);
     // SOR_LOOKS=id,id..: character looks turned on by mod id (imported
     // models, octavianus-female), as F1 > Display > Agrippa/Octavianus.
     if let Ok(v) = std::env::var("SOR_LOOKS") {
@@ -506,6 +508,22 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                     let on = (n[0] as u64) <= f && f < (n[0] + n[1]) as u64;
                     m.orbit = Some(sor_machine::OrbitIn { yaw: if on { n[2].to_radians() } else { 0.0 }, ..Default::default() });
                 }
+            }
+            // SOR_SCENE_LOOK=F:DEG,F:DEG..: the orbit camera's view turned on
+            // the spot by that much at those frames (straight in between).
+            // The place the picture is seen from stays the same, so all the
+            // scene's light must too.
+            if let Ok(v) = std::env::var("SOR_SCENE_LOOK") {
+                let n: Vec<(f32, f32)> = v.split(',').filter_map(|p| p.split_once(':')).filter_map(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))).collect();
+                let at = f as f32;
+                let mut deg = n.first().map_or(0.0, |p| p.1);
+                for w in n.windows(2) {
+                    if at >= w[0].0 {
+                        deg = w[0].1 + (w[1].1 - w[0].1) * ((at - w[0].0) / (w[1].0 - w[0].0).max(1e-3)).min(1.0);
+                    }
+                }
+                m.look_aside = Some(deg.to_radians());
+                m.orbit.get_or_insert_with(Default::default);
             }
             m.skip_event = scene.skip_events && buttons & 0x800 != 0;
             m.plat.pads.set_input(0, input);

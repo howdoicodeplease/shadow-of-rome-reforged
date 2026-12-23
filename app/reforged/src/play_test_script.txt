@@ -150,13 +150,16 @@ route boss-rush
   capture rush-boss-2
   until wave 3 240 mash SQUARE 0.3
   hunt off
+  # A boss fight's opening takes no pause: wait for play, then ask again
+  # until the pause menu is up.
+  until playing 120
+  wait 5
   # Back to the title through the pause menu (last row, then Yes).
-  press START
-  until pause 15
+  until pause 40 mash START 6
   menu-last
   maybe choice 8
   menu-last
-  until title-or-press 180 mash CROSS 2
+  until title-or-press 240 mash START 3
   watch 4
   expect-clear
 
@@ -364,3 +367,184 @@ route arena-maker-online
   friend online
   until playing 600 mash CROSS 1
   watch 30
+
+# Boss Rush lost: down at the first boss, the same boss again (a Boss
+# Rush has no game over: the fight starts over, the clock running), then
+# Quit from the pause menu.
+route boss-rush-fall
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  mode Boss Rush
+  until playing 600 mash CROSS 1
+  wait 3
+  press CROSS 4
+  fall on
+  hunt on
+  until loading 900
+  hunt off
+  fall off
+  until playing 600
+  capture rush-again
+  wait 5
+  until pause 40 mash START 6
+  menu-last
+  maybe choice 8
+  menu-last
+  until title-or-press 240 mash START 3
+  watch 4
+  expect-clear
+
+# Weekly Challenge lost: "You fell" card, try again from it, fall again,
+# then leave through the card to the week's page and the title.
+route weekly-fall
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  mode Weekly Challenge
+  until weekly-page 10
+  wait 1
+  press CROSS
+  until playing 600
+  wait 3
+  press CROSS 4
+  fall on
+  hunt on
+  until weekly-card 900
+  hunt off
+  fall off
+  wait 10
+  capture weekly-fell
+  press CROSS
+  until playing 300
+  wait 3
+  press CROSS 4
+  fall on
+  hunt on
+  until weekly-card 900
+  hunt off
+  fall off
+  wait 10
+  press DOWN
+  press CROSS
+  until weekly-page 60
+  wait 1
+  press TRIANGLE
+  wait 1
+  press TRIANGLE
+  until title 10
+  watch 3
+  expect-clear
+
+# Gladiator's Trial alone: a wave won, an ability picked, the next wave,
+# then down (the end card), Continue, down again, Quit.
+route trial
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  mode Gladiator's Trial
+  until assign 15
+  alone
+  until playing 600 mash CROSS 1
+  wait 3
+  press CROSS 4
+  watch 6
+  cheat god on
+  cheat onehit on
+  hunt on
+  until trial-pick 900 mash SQUARE 0.3
+  hunt off
+  capture trial-pick
+  wait 3
+  press CROSS
+  until playing 120
+  hunt on
+  # A card after every wave: the second pick, then wave 2 comes.
+  until trial-pick 900 mash SQUARE 0.3
+  hunt off
+  wait 3
+  press CROSS
+  until wave 2 300
+  cheat god off
+  cheat onehit off
+  watch 6
+  fall on
+  hunt on
+  until trial-over 600
+  capture trial-over
+  until menu 120
+  hunt off
+  fall off
+  menu-first
+  until playing 600
+  wait 3
+  press CROSS 4
+  watch 6
+  fall on
+  hunt on
+  until menu 600
+  hunt off
+  fall off
+  # Quit on the game over menu asks nothing more.
+  menu-last
+  until title-or-press 240 mash START 3
+  watch 4
+  expect-clear
+
+# Team Fights alone (computer gladiators fill both sides): a round won,
+# then down for a round lost, then Quit from the pause menu.
+route team-fights
+  boot
+  until title 180 mash START 3
+  title-line
+  until modes-open 15
+  mode Team Fights
+  until assign 15
+  alone
+  until playing 600 mash CROSS 1
+  wait 6
+  press CROSS 6
+  watch 6
+  cheat god on
+  cheat onehit on
+  hunt on
+  until team-over 900 mash SQUARE 0.3
+  hunt off
+  cheat god off
+  cheat onehit off
+  capture team-round
+  until playing 120
+  wait 3
+  fall on
+  until team-over 900
+  fall off
+  capture team-round-2
+  until playing 120
+  wait 5
+  until pause 40 mash START 6
+  menu-last
+  maybe choice 8
+  menu-last
+  until title-or-press 240 mash START 3
+  watch 4
+  expect-clear
+
+# The story's own Game Over (Agrippa falls in the arena fight): Quit plays
+# the opening movie, then the title (Start skips the movie).
+route story-game-over
+  snap tests/scenes/snapshots/arena-fight.sorsnap
+  wait 2
+  press CROSS 4
+  fall on
+  hunt on
+  until menu 900 mash SQUARE 0.3
+  hunt off
+  fall off
+  menu-last
+  until movie 60
+  until title-or-press 240 mash START 3
+  watch 4
+  expect-clear

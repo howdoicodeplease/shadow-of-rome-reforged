@@ -87,6 +87,16 @@ pub enum Cond {
     Pause,
     Menu,
     Choice,
+    /// Gladiator's Trial: the ability pick card is up.
+    TrialPick,
+    /// Gladiator's Trial: the run's end card.
+    TrialOver,
+    /// Boss Rush: the end card.
+    RushCard,
+    /// The co-op seats screen.
+    Assign,
+    /// Team Fights: a round has been decided.
+    TeamOver,
 }
 
 impl Cond {
@@ -107,6 +117,11 @@ impl Cond {
             "pause" => (Cond::Pause, false),
             "menu" => (Cond::Menu, false),
             "choice" => (Cond::Choice, false),
+            "trial-pick" => (Cond::TrialPick, false),
+            "trial-over" => (Cond::TrialOver, false),
+            "rush-card" => (Cond::RushCard, false),
+            "assign" => (Cond::Assign, false),
+            "team-over" => (Cond::TeamOver, false),
             _ => return None,
         })
     }
@@ -154,6 +169,11 @@ pub enum Cmd {
     Warp(Option<u16>, u8),
     ExpectClear,
     Note(String),
+    /// On the More Modes screen: put the cursor on this entry (its
+    /// name, any case) and confirm it.
+    Mode(String),
+    /// On the seats screen: begin with player 1 alone.
+    Alone,
 }
 
 impl Cmd {
@@ -283,7 +303,9 @@ pub fn parse_script(text: &str) -> Result<Vec<Route>, String> {
             "menu-last" => Cmd::MenuLast,
             "title-line" => Cmd::TitleLine,
             "friend" => Cmd::Friend(w.get(1) == Some(&"online"), w.get(2).and_then(|m| m.parse().ok())),
+            "alone" => Cmd::Alone,
             "maker" => Cmd::Maker(line[5..].trim().into()),
+            "mode" => Cmd::Mode(line[4..].trim().into()),
             "cheat" => {
                 let which = w.get(1).copied().filter(|x| matches!(*x, "god" | "onehit")).ok_or_else(|| err("cheat god|onehit on|off"))?;
                 Cmd::Cheat(which.into(), w.get(2) == Some(&"on"))

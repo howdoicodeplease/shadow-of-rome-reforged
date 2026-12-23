@@ -71,15 +71,53 @@ fn lerp2(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
-/// Areas whose walls and ground get relief (the game's area numbers).
-pub const AREAS: &[u16] = &[0x70, 0x71];
+/// Areas whose walls and ground get relief (the game's area numbers): where
+/// the story plays, each looked at all round. The rest are not checked.
+pub const AREAS: &[u16] = &[
+    0x10, 0x11, 0x12, 0x14, 0x15, 0x16, 0x20, 0x23, 0x24, 0x31, 0x40, 0x43,
+    0x45, 0x50, 0x51, 0x53, 0x56, 0x61, 0x62, 0x70, 0x71, 0x77, 0x81, 0x8b,
+    0x8c, 0x90, 0x93, 0xa0, 0xa2, 0xa4, 0xb5, 0xb7, 0xc0, 0xc1, 0xc2, 0xc5,
+    0xc9, 0xcf, 0xe9, 0x107, 0x108, 0x111, 0x117, 0x118,
+];
 
-/// Textures (by content id) that go less deep than the rest, and the share
-/// of the depth they keep. Weathered stone whose wide stains cannot be told
-/// from real dents looks melted at the full depth.
-const SHALLOW: &[(u64, f32)] = &[
-    // City Arena: the pale wall behind the gates.
-    (0x637680b1c30e95be, 0.3),
+/// How deep walls go, as a share of the full depth, unless their texture is
+/// one of [`ROUGH`]. Plaster, planks and carved marble are nearly smooth, and
+/// their pictures hold painted mouldings, windows and stains: at the full
+/// depth a skirting turns to rubble, a moulding gets teeth, and in a low sun
+/// every stain is a dent. Only clear grooves go in, and those not far.
+const FINISHED: f32 = 0.3;
+
+/// Longest side of a face without relief in one piece, in [`Options::chunk`]s.
+const FLAT_PIECES: f32 = 32.0;
+
+/// A flat patch as large as a square of this side is the sea, not ground:
+/// the widest ground (the burning street) comes to 18,000, the smallest sea
+/// to 30,000. Dented, it would be frozen waves in fifty thousand pieces.
+const SEA: f32 = 22_000.0;
+
+/// Textures (by content id, in order) of rough stone, brick and rock, picked
+/// by eye from every area of the story: these go to the full depth on walls.
+/// All of the City Arena's and the cells' are here but the pale wall behind
+/// the gates, whose wide stains look like dents. Walls with joints lighter
+/// than their stones do not belong here: to a height map made from the
+/// picture the stones are the holes.
+const ROUGH: &[u64] = &[
+    0x00410e1400082faf, 0x01465583479ccf7e, 0x0a2973902dca2f87, 0x0b61f5820fca38a6, 0x117c0f13d1a78347,
+    0x130257787ac90365, 0x139816083baacd76, 0x1b210a3ed9d3f968, 0x1c58673f630c4097, 0x1c80c65852055753,
+    0x1d0ad60492450944, 0x1d527069f5d9f5ed, 0x1e86382c225d433f, 0x20bf7bff79674394, 0x225a7ad9a0011cbf,
+    0x22712f94461b3e0f, 0x231fb5d9f5db89cc, 0x28c0c39ad22fc7b7, 0x2937f0229de2780e, 0x2fad7ab2d67beb45,
+    0x373288583a5f86f1, 0x3c17dc6d1ec85694, 0x3f908698214a586b, 0x42174f7993a5df96, 0x4611743d088a913c,
+    0x463da506e59c0273, 0x474f421c5c8358b4, 0x4b9e3b7eea21a241, 0x4bc0b53271cec5fe, 0x4dfaddd0e1690c7b,
+    0x563201b7be162ef1, 0x56979717eafde246, 0x5915a5d9f9af36e3, 0x595f52cd4e51427f, 0x5bc37d43fde4de7f,
+    0x5fcfdd074c44b43d, 0x600623a8967b9099, 0x64a58e791ce85738, 0x71de71c5a221cf1a, 0x7fb722d66eefe7fb,
+    0x80198c1e7fad1163, 0x885d1c22b80cd0b2, 0x898e65bf628698f8, 0x8b150522be9d7336, 0x9088f134c9876d94,
+    0x9e8b8c3dcf663f3d, 0x9f26c1ded780aa91, 0xa6a311aa4952a996, 0xa855703fa1c29d4d, 0xa908e3ae4135d979,
+    0xac75e543d0f3b6bb, 0xb17bd707f2e4b6e5, 0xb2e34406113119ed, 0xb7e5797b68768134, 0xb81e32d3be223925,
+    0xb83af41d78c29d58, 0xbee8222602274bce, 0xc72ec5ec121d33d6, 0xc90a808aabc64b2e, 0xca492aa4faa17959,
+    0xcbb2399f055a849c, 0xcc26c73e04879236, 0xce17223d9814c210, 0xcefd3deb0a950f22, 0xcf9b7caec9ac7748,
+    0xd069e3ad335c9061, 0xd4cc071a500414a6, 0xd5e109d05596a6b5, 0xd8880983dc4ad216, 0xda6aac3ff372c78d,
+    0xda6daba206c393d8, 0xe2e96b4f6e728815, 0xe36b56e99a02d4e6, 0xe922d00fc9de5f8b, 0xe9c7719e07294ae4,
+    0xec3e1b0c1d50e095, 0xefb0a94b0337ac47, 0xf81cefdeb35634c4, 0xf9885fe8296d36ee, 0xfa82318a0a8d39a2,
 ];
 
 /// Side of a [`Relief`] in texels, at most: about one per world unit on
@@ -95,7 +133,13 @@ pub struct Relief {
     depth: Vec<f32>,
     /// The same for ground, whose dents count wherever they are.
     ground: Vec<f32>,
+    /// Only clear grooves (joints, the edges of panels), for finished walls.
+    grooves: Vec<f32>,
     slopes: f32,
+    /// Soil, pebbles or moss of a forest: their patches meet in hard joins
+    /// that are drawn over at the level's own height ([`crate::seams`]), so
+    /// a part that has any stays as it is.
+    loose: bool,
 }
 
 fn blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
@@ -192,7 +236,10 @@ impl Relief {
         let ground = blur(&depth, w, h, (w.min(h) / 256).max(1));
         let depth: Vec<f32> = depth.iter().zip(&busy).map(|(d, b)| d * (0.15 + 0.85 * ((b - 0.02) / 0.02).clamp(0.0, 1.0))).collect();
         let depth = blur(&depth, w, h, (w.min(h) / 256).max(1));
-        Relief { w, h, depth, ground, slopes: 1.0 }
+        // A stain is a faint dip, a joint a clear one.
+        let grooves: Vec<f32> = closed.iter().zip(&a).map(|(c, a)| ((c - a - 0.1) / 0.25).clamp(0.0, 1.0)).collect();
+        let grooves = blur(&grooves, w, h, (w.min(h) / 256).max(1));
+        Relief { w, h, depth, ground, grooves, slopes: 1.0, loose: false }
     }
 
     /// How much of the relief's slopes ray tracing gets as normals: less
@@ -201,10 +248,11 @@ impl Relief {
         Relief { slopes, ..self }
     }
 
-    /// As deep as this texture may go ([`SHALLOW`]).
+    /// As deep as this texture goes on walls ([`ROUGH`], [`FINISHED`]).
     pub fn of_texture(mut self, id: u64) -> Relief {
-        if let Some(&(_, share)) = SHALLOW.iter().find(|s| s.0 == id) {
-            self.depth.iter_mut().chain(&mut self.ground).for_each(|d| *d *= share);
+        self.loose = crate::seams::ground(id).is_some();
+        if ROUGH.binary_search(&id).is_err() {
+            self.depth = self.grooves.iter().map(|g| g * FINISHED).collect();
         }
         self
     }
@@ -483,7 +531,7 @@ const CHIP: f32 = 1.0;
 
 enum Side {
     Fixed,
-    /// Two faces: each one's normal, depth, group and texture coordinates
+    /// Two faces: each one's normal, depth, relief ([`Face::map`]) and texture coordinates
     /// at the side's two ends (ends in weld-id order); and the faces.
     Shared([(V3, f32, u32, [[f32; 2]; 2]); 2], [u32; 2]),
 }
@@ -540,11 +588,12 @@ impl Built {
             flat.extend_from_slice(&self.flat[at..to]);
             at = to;
             for (_, t, n) in self.back.iter().filter(|b| b.0 == g as u32) {
+                // Not for the picture (`rt::game::prepare_relief`).
                 for (i, v) in t.iter().enumerate() {
                     let mut v = *v;
                     v.rgbf[3] = v.rgbf[3] & !3 | if i < 2 { 2 } else { 0 };
                     m.vertices.push(v);
-                    normals.push(*n);
+                    normals.push([0.0; 3]);
                     flat.push(*n);
                 }
             }
@@ -580,6 +629,12 @@ impl Face {
     fn turned(&self) -> [V3; 3] {
         let c = self.c.map(|c| c.pos);
         if self.parity { c } else { [c[0], c[2], c[1]] }
+    }
+
+    /// Which of a part's reliefs it has: its texture's as a wall, or (after
+    /// all `groups` of those) as ground.
+    fn map(&self, groups: usize) -> u32 {
+        self.group + if self.n[1] > 0.7 { groups as u32 } else { 0 }
     }
 
     /// The deepest the face may go at a place on it.
@@ -706,10 +761,11 @@ fn ends_on(f: &Face, sides: &[Side], edges: &[(V3, V3, V3)]) -> Vec<(V3, V3)> {
 
 impl Topology {
     /// `relief` per texture group (None: the group stays as it is). None
-    /// when nothing in the part gets relief.
+    /// when nothing in the part gets relief, or it holds loose ground
+    /// ([`crate::seams::GROUNDS`]).
     /// `near`: the open edges of the parts around it.
     pub fn new(mesh: &StageMesh, relief: Vec<Option<Arc<Relief>>>, near: &[&Borders], opt: &Options) -> Option<Topology> {
-        if relief.len() != mesh.groups.len() || relief.iter().all(Option::is_none) {
+        if relief.len() != mesh.groups.len() || relief.iter().all(Option::is_none) || relief.iter().flatten().any(|r| r.loose) {
             return None;
         }
         // 1. Triangles, welded.
@@ -765,13 +821,10 @@ impl Topology {
                 }
             }
         }
-        // Textures that mostly lie on the ground.
-        let mut lying = vec![0.0f32; relief.len()];
-        for f in &faces {
-            let up = cross(sub(f.c[1].pos, f.c[0].pos), sub(f.c[2].pos, f.c[0].pos));
-            lying[f.group as usize] += if f.n[1] > 0.7 { len(up) } else { -len(up) };
-        }
-        let relief: Vec<_> = relief.into_iter().zip(lying).map(|(r, l)| if l > 0.0 { r.map(|r| Arc::new(r.on_ground())) } else { r }).collect();
+        // Each texture as it is on walls, then all of them as ground.
+        let ground: Vec<_> = relief.iter().map(|r| r.as_ref().map(|r| Arc::new(r.on_ground()))).collect();
+        let groups = relief.len();
+        let relief: Vec<_> = relief.into_iter().chain(ground).collect();
         for f in 0..faces.len() {
             let patch = find(&mut root, f as u32) as usize;
             let a = area[patch].sqrt();
@@ -798,7 +851,7 @@ impl Topology {
             // Depth follows the scale of the picture; one stretched over a
             // huge area is painted distance, not a wall.
             face.repeat = repeat;
-            face.amp = full.min(0.08 * repeat) * ((a - 40.0) / 80.0).clamp(0.0, 1.0) * if repeat > 900.0 { 0.0 } else { 1.0 };
+            face.amp = full.min(0.08 * repeat) * ((a - 40.0) / 80.0).clamp(0.0, 1.0) * if repeat > 900.0 || a > SEA { 0.0 } else { 1.0 };
             // Door frames, posts and mouldings are cut stone, often with a
             // piece of the wall's own picture on them: nearly smooth. Dented
             // like the wall they look crumpled.
@@ -832,7 +885,7 @@ impl Topology {
                 let face = &faces[f as usize];
                 let (a, b) = (&face.c[s as usize], &face.c[(s as usize + 1) % 3]);
                 let uv = if a.id < b.id { [a.uv, b.uv] } else { [b.uv, a.uv] };
-                (face.n, face.amp, face.group, uv)
+                (face.n, face.amp, face.map(groups), uv)
             };
             let shared = on.len() == 2 && on.iter().all(|&(f, _)| faces[f as usize].amp > 0.0);
             let id = sides.len() as u32;
@@ -868,7 +921,7 @@ impl Topology {
         }
         let mut planes: Vec<Vec<(V3, f32)>> = vec![Vec::new(); corner_n];
         for f in &faces {
-            let Some(r) = &relief[f.group as usize] else { continue };
+            let Some(r) = &relief[f.map(groups) as usize] else { continue };
             for c in &f.c {
                 let d = (r.sample(c.uv) * f.amp).min(f.cap(c.pos));
                 match planes[c.id as usize].iter_mut().find(|p| dot(p.0, f.n) > 0.995) {
@@ -900,10 +953,13 @@ impl Topology {
         let mut t = Topology { faces, sides, corners, backs, relief, groups: mesh.groups.len(), pieces: Vec::new(), bounds: Vec::new() };
         let mut at: HashMap<[i32; 3], usize> = HashMap::new();
         for f in 0..t.faces.len() {
+            // The sea and far hills carry no relief: in pieces of the usual
+            // size a quay's sea alone would be fifty thousand.
+            let longest = if t.faces[f].amp > 0.0 { opt.chunk * 0.5 } else { opt.chunk * FLAT_PIECES };
             let mut stack = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
             while let Some(tri) = stack.pop() {
                 let p = tri.map(|b| t.base(f, b));
-                let cut = [0, 1, 2].map(|k| len(sub(p[k], p[(k + 1) % 3])) > opt.chunk * 0.5);
+                let cut = [0, 1, 2].map(|k| len(sub(p[k], p[(k + 1) % 3])) > longest);
                 if cut.iter().any(|&c| c) {
                     subdivide(tri, cut, &mut |t| stack.push(t));
                     continue;
@@ -991,8 +1047,9 @@ impl Topology {
         )
     }
 
-    fn depth(&self, group: u32, uv: [f32; 2]) -> f32 {
-        self.relief[group as usize].as_ref().map_or(0.0, |r| r.sample(uv))
+    /// `map`: [`Face::map`].
+    fn depth(&self, map: u32, uv: [f32; 2]) -> f32 {
+        self.relief[map as usize].as_ref().map_or(0.0, |r| r.sample(uv))
     }
 
     /// Where a point of face `f` ends up, and how deep that is (0..1).
@@ -1030,7 +1087,7 @@ impl Topology {
             };
         }
         let (p, uv, _) = self.flat(f, b);
-        let d = (self.depth(face.group, uv) * face.amp).min(face.cap(p));
+        let d = (self.depth(face.map(self.groups), uv) * face.amp).min(face.cap(p));
         (add(p, mul(face.n, -d)), d / face.amp.max(1e-3))
     }
 
@@ -1039,7 +1096,7 @@ impl Topology {
     /// path tracer's rays into the wall (black shards on far walls).
     fn normal(&self, f: usize, b: [f64; 3], lod: &Lod) -> V3 {
         let face = &self.faces[f];
-        let Some(r) = self.relief[face.group as usize].as_ref().filter(|r| r.slopes > 0.0 && face.amp > 0.0) else { return face.n };
+        let Some(r) = self.relief[face.map(self.groups) as usize].as_ref().filter(|r| r.slopes > 0.0 && face.amp > 0.0) else { return face.n };
         // On walls the light grazes the stones, and the normal maps alone
         // stay flat there.
         let slopes = if face.n[1] > 0.7 { r.slopes } else { r.slopes.max(1.0) };

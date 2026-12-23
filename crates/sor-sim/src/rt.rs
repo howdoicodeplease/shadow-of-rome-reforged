@@ -44,6 +44,32 @@ pub fn set_loop_budget(budget: u64) {
     BUDGET.with(|b| b.set(budget));
 }
 
+/// The state translated calls keep per host thread ([`set_frame_region`],
+/// [`set_loop_budget`] and the calls active), for a runtime that runs
+/// several guest threads on one host thread.
+#[derive(Clone, Copy)]
+pub struct FrameState {
+    depth: u32,
+    budget: u64,
+    region: (u32, u32),
+}
+
+impl Default for FrameState {
+    /// As on a new host thread.
+    fn default() -> FrameState {
+        FrameState { depth: 0, budget: LOOP_BUDGET, region: (FRAME_BASE, 15) }
+    }
+}
+
+/// Puts `next` in place on this host thread; returns what was there.
+pub fn swap_frame_state(next: FrameState) -> FrameState {
+    FrameState {
+        depth: DEPTH.with(|d| d.replace(next.depth)),
+        budget: BUDGET.with(|b| b.replace(next.budget)),
+        region: REGION.with(|r| r.replace(next.region)),
+    }
+}
+
 /// Translated calls active on this host thread.
 pub fn depth() -> u32 {
     DEPTH.with(|d| d.get())

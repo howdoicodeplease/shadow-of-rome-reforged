@@ -26,13 +26,20 @@
 //! both can take many ticks' worth of time. `SOR_RTMUSIC_SYNC=1` does them
 //! in the tick (repeatable `.wav` checks).
 //!
+//! The rest of the file (a few MB) is then read once, from the play position
+//! on, by one reader thread ([`reader`]). Neither the tick nor the sound
+//! device waits for the disk: on a hard disk one read can take longer than a
+//! picture. It helps the game's own copy of the stream too. That one reads
+//! 96 sectors every four seconds, in the tick, and now finds them in the
+//! operating system's file cache.
+//!
 //! File layout (`CShd`, 0x80 bytes, then `CSbd` data): `+0x10` loop begin,
 //! `+0x14` loop end, `+0x18` the two ADPCM levels at the loop begin,
 //! `+0x1c` samples, `+0x20` sample rate.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
 
 use sor_platform::cdvd::{Disc, SECTOR};
@@ -46,8 +53,10 @@ const HANDLES: u32 = 0x0052_49a0;
 const HANDLE_SIZE: u32 = 0x15c;
 const HANDLE_COUNT: u32 = 6;
 const HEADER: u32 = 0x80;
-/// Sectors read ahead of the play position (about 2.7 s of stereo music).
-const AHEAD: u32 = 64;
+/// Sectors a track starts with (about 2.7 s of stereo music).
+const AHEAD: usize = 64;
+/// Sectors asked of the reader at a time.
+const BATCH: usize = 256;
 /// A game position this far from the expected one is a seek (or a
 /// snapshot load): the player jumps to it.
 const SEEK_FRAMES: i64 = 48_000 * 3;
@@ -153,6 +162,10 @@ struct Track {
     /// queued still holds the game's own copy of the music.
     delay: u32,
     sectors: HashMap<u32, Box<[u8; SECTOR]>>,
+    /// The reader has a batch of this track to read.
+    asked: bool,
+    /// Every sector is here.
+    whole: bool,
 }
 
 impl Track {
@@ -171,12 +184,18 @@ impl Track {
         }
     }
 
-    /// Drops the sectors no longer near the play position and lists the
-    /// ones missing from it on.
-    fn wanted(&mut self) -> Vec<u32> {
-        let (first, _, _) = self.data_lsn(self.pos);
-        self.sectors.retain(|&l, _| l + 4 >= first && l < first + AHEAD * 2);
-        (first..first + AHEAD).filter(|l| !self.sectors.contains_key(l)).collect()
+    /// Up to `max` sectors still missing, in the order they are played: from
+    /// the play position to the end, then from where it loops back to (or
+    /// from the start, for a track that does not loop).
+    fn missing(&self, max: usize) -> Vec<u32> {
+        let end = if self.looping { self.h.end } else { self.h.nsamp };
+        if end == 0 {
+            return Vec::new();
+        }
+        let last = self.data_lsn(end - 1).0;
+        let here = self.data_lsn(self.pos.min(end - 1)).0;
+        let back = if self.looping { self.data_lsn(self.h.begin.min(end - 1)).0 } else { self.base };
+        (here..=last).chain(back..here).filter(|l| !self.sectors.contains_key(l)).take(max).collect()
     }
 
     /// True when the game's position is not where playing on (or looping)
@@ -235,12 +254,8 @@ impl Track {
             self.st = [(self.h.lvl[0], 0), (self.h.lvl[1], 0)];
         }
         let (lsn, off, hi) = self.data_lsn(self.pos);
-        let b = self.sectors.get(&lsn).map(|s| s[off]).or_else(|| {
-            let s = read_sector(lsn)?;
-            let b = s[off];
-            self.sectors.insert(lsn, s);
-            Some(b)
-        })?;
+        // Never read here: the sound device and the tick wait on this.
+        let b = self.sectors.get(&lsn)?[off];
         let [(ref mut ll, ref mut lp), (ref mut rl, ref mut rp)] = self.st;
         let out = if self.stereo {
             step(ll, lp, b >> 4);
@@ -532,12 +547,13 @@ fn prepare(d: &Desc, base: Option<(u32, Header)>, lsns: &[u32], steps: Steps, li
         played: 0,
         delay: 0,
         sectors: HashMap::new(),
+        asked: false,
+        whole: false,
     };
     // Not told yet where to join: somewhere before it, to catch up from.
     let at = join_at(&t, &steps, lineup).map_or(d.pos.saturating_sub(2 * BEHIND), |(at, _)| at);
     t.start_with(at, read);
-    let need = t.wanted();
-    for l in need {
+    for l in t.missing(AHEAD) {
         if let Some(s) = read(l) {
             t.sectors.insert(l, s);
         }
@@ -545,9 +561,51 @@ fn prepare(d: &Desc, base: Option<(u32, Header)>, lsns: &[u32], steps: Steps, li
     Some(t)
 }
 
+/// `SOR_RTMUSIC_SYNC=1`: all reads happen in the tick.
+fn in_tick() -> bool {
+    static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SYNC.get_or_init(|| std::env::var_os("SOR_RTMUSIC_SYNC").is_some())
+}
+
+/// Sectors to read for the track `key` of stream `idx`.
+struct Batch {
+    idx: usize,
+    key: Key,
+    lsns: Vec<u32>,
+}
+
+/// Reads a batch and hands over each sector as it comes. Holds the players'
+/// lock only for that, never while reading.
+fn read_batch(b: &Batch, read: impl Fn(u32) -> Option<Box<[u8; SECTOR]>>) {
+    let with = |f: &mut dyn FnMut(&mut Track)| {
+        let Ok(mut g) = SHARED.lock() else { return false };
+        let t = g.as_mut().and_then(|s| s.tracks[b.idx].as_mut()).filter(|t| t.key == b.key);
+        t.map(f).is_some()
+    };
+    for &l in &b.lsns {
+        let mut got = read(l);
+        // The stream has been dropped: nobody wants the rest.
+        if !with(&mut |t| t.sectors.extend(got.take().map(|s| (l, s)))) {
+            return;
+        }
+    }
+    with(&mut |t| t.asked = false);
+}
+
+/// The thread that reads the tracks' sectors (`None`: it could not start).
+fn reader() -> Option<&'static Sender<Batch>> {
+    static READER: std::sync::OnceLock<Option<Sender<Batch>>> = std::sync::OnceLock::new();
+    READER
+        .get_or_init(|| {
+            let (tx, rx) = channel::<Batch>();
+            let run = move || rx.iter().for_each(|b| read_batch(&b, read_sector));
+            std::thread::Builder::new().name("rtmusic read".into()).spawn(run).ok().map(|_| tx)
+        })
+        .as_ref()
+}
+
 /// Starts [`prepare`] on its own thread (`SOR_RTMUSIC_SYNC=1`: runs it now).
 fn start_job(d: Desc, base: Option<(u32, Header)>, lsns: Vec<u32>, steps: Steps, lineup: Option<(u64, u32)>) -> Option<Job> {
-    static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (tx, rx) = channel();
     let alive = Arc::new(());
     let wanted = Arc::downgrade(&alive);
@@ -556,7 +614,7 @@ fn start_job(d: Desc, base: Option<(u32, Header)>, lsns: Vec<u32>, steps: Steps,
         // A stream dropped meanwhile has no receiver left.
         let _ = tx.send(prepare(&d, base, &lsns, steps, lineup, &wanted));
     };
-    if *SYNC.get_or_init(|| std::env::var_os("SOR_RTMUSIC_SYNC").is_some()) {
+    if in_tick() {
         run();
     } else {
         std::thread::Builder::new().name("rtmusic".into()).spawn(run).ok()?;
@@ -657,7 +715,7 @@ pub fn sync(
         let iops: Vec<(u8, bool, i32)> = (0..STREAMS).map(&iop).collect();
         eprintln!("rtmusic on {on} descs {descs:x?} iop {iops:x?} reads {:?}", sor_platform::cdvd::recent_reads().last());
     }
-    let mut prefetch = Vec::new();
+    let mut batches = Vec::new();
     for idx in 0..STREAMS {
         let Some(d) = want[idx] else {
             sh.tracks[idx] = None;
@@ -686,20 +744,24 @@ pub fn sync(
         let bus = if idx == 0 || is_music(idx) { mix::Bus::Music } else { mix::Bus::Voice };
         t.target = (vol >> 8) as f32 / 65536.0 * master as f32 / 0x3fff as f32 * mix::gain(bus);
         CLAIMED[idx].store(true, Ordering::Relaxed);
-        // Sectors to have ready: from the play position on.
-        let need = t.wanted();
-        if !need.is_empty() {
-            prefetch.push((idx, key, need));
+        // The sectors not here yet, a batch at a time.
+        if !t.asked && !t.whole {
+            let lsns = t.missing(BATCH);
+            t.whole = lsns.is_empty();
+            t.asked = !t.whole;
+            if t.asked {
+                batches.push(Batch { idx, key, lsns });
+            }
         }
     }
     drop(g);
-    // Disc reads outside the lock, so the audio thread never waits on them.
-    for (idx, key, need) in prefetch {
-        let got: Vec<(u32, Box<[u8; SECTOR]>)> = need.into_iter().filter_map(|l| Some((l, read_sector(l)?))).collect();
-        if let Ok(mut g) = SHARED.lock() {
-            if let Some(t) = g.as_mut().and_then(|s| s.tracks[idx].as_mut()).filter(|t| t.key == key) {
-                t.sectors.extend(got);
-            }
+    for b in batches {
+        let unsent = match reader().filter(|_| !in_tick()) {
+            Some(tx) => tx.send(b).err().map(|e| e.0),
+            None => Some(b),
+        };
+        if let Some(b) = unsent {
+            read_batch(&b, read_sector);
         }
     }
 }
@@ -764,7 +826,50 @@ mod tests {
             played: 0,
             delay: 0,
             sectors,
+            asked: false,
+            whole: false,
         }
+    }
+
+    #[test]
+    fn missing_sectors_come_in_playing_order() {
+        // 6000 frames after a 0x80 header: sectors 0 to 2; the loop is
+        // frames 1000 to 5000, sectors 0 to 2.
+        let data = file(6000, 1000, 5000);
+        let mut t = track(&data, true);
+        t.pos = 2500;
+        assert_eq!(t.missing(9), Vec::<u32>::new());
+        t.sectors.clear();
+        assert_eq!(t.missing(9), [1, 2, 0]);
+        assert_eq!(t.missing(2), [1, 2]);
+        // At the loop end the loop begin is next, not the rest of the file.
+        t.pos = 5000;
+        assert_eq!(t.missing(9), [2, 0, 1]);
+        // Nothing is read from here: no sector, no frame, and no move.
+        assert_eq!((t.next_raw(), t.pos), (None, 1000));
+    }
+
+    #[test]
+    fn a_batch_reaches_its_track_only() {
+        let data = file(6000, 1000, 5000);
+        let whole = track(&data, true);
+        let mut t = track(&data, true);
+        t.sectors.clear();
+        t.asked = true;
+        SHARED.lock().unwrap().get_or_insert_with(Shared::default).tracks[7] = Some(t);
+        let reads = std::cell::Cell::new(0);
+        let read = |l: u32| {
+            // The lock is free while the disk is read.
+            assert!(SHARED.try_lock().is_ok());
+            reads.set(reads.get() + 1);
+            whole.sectors.get(&l).cloned()
+        };
+        // Another track plays there now: stops at once.
+        read_batch(&Batch { idx: 7, key: (9, 9), lsns: vec![0, 1, 2] }, read);
+        assert_eq!(reads.get(), 1);
+        read_batch(&Batch { idx: 7, key: (1, 0), lsns: vec![0, 1, 2] }, read);
+        let t = SHARED.lock().unwrap().as_mut().unwrap().tracks[7].take().unwrap();
+        assert!(!t.asked && t.missing(9).is_empty() && t.sectors == whole.sectors);
     }
 
     #[test]

@@ -219,6 +219,10 @@ pub(crate) enum Item {
     PauseScreen,
     Movies,
     Text,
+    /// Button icons of the device in use, or the PS2's (`Display::button_icons`).
+    ButtonIcons,
+    /// The HUD's weapon and item pictures sharp, or the game's (`Display::item_pictures`).
+    ItemPictures,
     /// HUD and menus on their own renderer or the PS2 path (`Display::hud_native`).
     HudRenderer,
     /// Exact (the game's HUD pictures) or Modern (HUD parts drawn by the
@@ -560,7 +564,7 @@ fn advanced_group(item: Item) -> Option<&'static str> {
     Some(match item {
         SeamlessTravel | InstantFades | FastTransitions | FastDecompress | SkipLogos | CardMessages => "Loading",
         Skip | MoreSaves => "Cutscenes and saves",
-        Confirm | OptionsScreen | Text | Shape2d | TitleScreen | PauseScreen | Menus | Movies | HudStyle => "Menus and screens",
+        Confirm | OptionsScreen | Text | ButtonIcons | ItemPictures | Shape2d | TitleScreen | PauseScreen | Menus | Movies | HudStyle => "Menus and screens",
         Hz | Delta => "Game speed",
         GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | TextureCompression | DebugTools => "Renderer",
         StableLighting | DynShadows | OpacityMicromaps => "Ray tracing tuning",
@@ -647,7 +651,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
     use Item::*;
     match tab {
         0 => Some(match item {
-            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | PauseScreen | Movies | Text => "Screen",
+            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | PauseScreen | Movies | Text | ButtonIcons | ItemPictures => "Screen",
             Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | EvenPace | FrameGen => "Frame rate",
             HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets | TextureCompression => "Renderer",
             SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
@@ -1032,6 +1036,8 @@ fn gfx_preset_sets(item: Item) -> bool {
             | PauseScreen
             | Movies
             | Text
+            | ButtonIcons
+            | ItemPictures
             | HudRenderer
             | TextureSource
             | Renderer3d
@@ -1116,7 +1122,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, EvenPace, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, ButtonIcons, ItemPictures, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, EvenPace, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             // One row per enemy/NPC with an imported model.
             if let Some(i) = v.iter().position(|x| matches!(x, OctavianusLook)) {
@@ -2084,6 +2090,11 @@ impl SettingsMenu {
             }
             Item::Text => {
                 d.crisp_text = !d.crisp_text;
+                fx.crisp = true;
+            }
+            Item::ButtonIcons => d.button_icons = !d.button_icons,
+            Item::ItemPictures => {
+                d.item_pictures = !d.item_pictures;
                 fx.crisp = true;
             }
             Item::HudStyle => {
@@ -4453,6 +4464,8 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::PauseScreen
         | Item::Movies
         | Item::Text
+        | Item::ButtonIcons
+        | Item::ItemPictures
         | Item::HudRenderer
         | Item::HudStyle
         | Item::TextureSource
@@ -4612,6 +4625,8 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::PauseScreen => "Pause menu".into(),
         Item::Movies => "Movies".into(),
         Item::Text => "Text".into(),
+        Item::ButtonIcons => "Button icons".into(),
+        Item::ItemPictures => "Item pictures".into(),
         Item::HudRenderer => "HUD and menus".into(),
         Item::HudStyle => "HUD style".into(),
         Item::TextureSource => "Texture source".into(),
@@ -4848,6 +4863,8 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         }
         .into(),
         Item::Text => if d.crisp_text { "Crisp" } else { "Original" }.into(),
+        Item::ButtonIcons => if d.button_icons { "Your device" } else { "Original PS2" }.into(),
+        Item::ItemPictures => if d.item_pictures { "Sharp" } else { "Original PS2" }.into(),
         Item::HudRenderer => if !d.hud_native { "Original" } else if d.hud_pc { "PC" } else { "Native" }.into(),
         Item::HudStyle => if d.hud_modern { "Modern" } else { "Exact" }.into(),
         Item::TextureSource => if !d.tex_store { "PS2 memory" } else if d.tex_table { "Loaded once" } else { "PC store" }.into(),
@@ -5149,7 +5166,9 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::PauseScreen => "Modern draws the pause menu at your screen's resolution, in the same style as these settings. Every line does what it always did. Original shows the game's own menu.".into(),
         Item::TitleScreen => "Modern 16:9 draws the title screen at your screen's resolution: the picture fills a wide screen from the first frame, \"Shadow of Rome\" is drawn as sharp metal letters, and the menu lines are spaced so they never overlap. Original shows the game's own title (its 4:3 picture and sprite menu).".into(),
         Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
-        Item::Text => "Crisp redraws the game's text with a sharp font at any size. F8 also switches.".into(),
+        Item::Text => "Crisp redraws the game's text with a sharp font at any size, in messages, on the HUD and in the game's pictures. F8 also switches.".into(),
+        Item::ButtonIcons => "Your device shows sharp icons for what you are playing with: PlayStation, Xbox or Nintendo buttons, or your keys and mouse. Original PS2 shows the game's own button pictures whatever you play with.".into(),
+        Item::ItemPictures => "Sharp gives the small pictures on the HUD clean edges: the weapons, shields, food and other things you hold, and with the Modern HUD style the coin (drawn anew) and Octavianus's item box. The pictures stay the same. Original PS2 shows the game's own, or your texture set's.".into(),
         Item::TextureSource => "Loaded once reads each texture from the game's own texture files once, when the area loads, the way a PC game does. PC store reads them from the uploads the game repeats every frame, kept as PC images. PS2 memory decodes them from the emulated PS2 graphics memory, as the PS2 did. The picture is the same in all three.".into(),
         Item::HudStyle => "Modern draws the arena's crowd meter in code, sharp at any size: it shows the crowd's true excitement (the game's own bar jitters a few pixels every frame), moves smoothly, glows as the crowd nears its peak, pulses when it is full and rolls the salvo total up with a +N for each new salvo. Exact keeps the game's own HUD pictures.".into(),
         Item::HudRenderer => "PC draws the HUD, menus and text with their own renderer, and the gameplay HUD straight from the game's HUD parts (life gauge, item box, crowd meter, icons), each kept at its own edge of the screen or over what it points at. Native uses the same renderer but places the HUD by looking at the picture. Both stay apart from the 3D picture so anti-aliasing and upscalers never blur them. Original draws them like the PS2 did, into the picture (the motion blur then smears them faintly, as on the console).".into(),
@@ -5166,7 +5185,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, Enhanced/Remastered textures that repeat (sand floors, walls) are joined back up where each copy meets the next, and the rest blend their outermost texels back to the game's own colour so neighbouring textures line up again. In the forest, pieces of ground that met in a straight cut line (pebbles, soil, leaves, moss) grow into each other stone by stone. Only borders change. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs and the forest ground exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
         Item::FullFont => "Where the game's messages are reworded for the PC (save folder instead of memory card, keyboard keys instead of PS2 buttons), the new words may use every letter of the game's font. List only uses just the letters that message list already contains, so some messages keep their PS2 wording (how the port worked before). Applies to messages loaded after the change.".into(),
-        Item::Relief => "Joints between stones, planks and cobbles become real shapes instead of a trick of the texture: they stand out at edges and corners and catch light and shadow, with ray tracing too. Replaces Parallax surfaces where it draws. Only the picture changes: walking and hits stay the same. A trial: so far only the city arena and the cells under it. Costs memory and some speed.".into(),
+        Item::Relief => "Joints between stones, planks and cobbles become real shapes instead of a trick of the texture: they stand out at edges and corners and catch light and shadow, with ray tracing too. Replaces Parallax surfaces where it draws. Only the picture changes: walking and hits stay the same. Rough stone, brick and rock go deep; plaster, wood and marble only a little. Works in the areas of the story. Costs memory and some speed.".into(),
         Item::Foliage => "Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.".into(),
         Item::CrowdRt => "How the detailed crowd's spectators take part in ray tracing and path tracing (their shadows, bounce light and reflections). Full traces every spectator in their exact pose, rebuilt every frame: the most exact, and very heavy on the processor with a full arena. Instanced traces each spectator as the nearest of a few shared canned poses, placed like a copy: far faster, and only their shadows can be a beat behind their movement. Off leaves the crowd out of the rays. The crowd you see on screen is the same in all three.".into(),
         Item::StreetCrowd => "The crowds in streets and squares, such as the Forum at night. 3D: real people stand where the game has flat cut-outs and crude folded figures. They are the game's own townspeople and legionaries, in the same clothes as the people in front of them; they shift their weight and look around, and are lit like everyone else, with ray tracing too. Only the picture changes: the game plays exactly as before. Costs some graphics card time in a full square. Flat: the crowd as the game draws it; the Original effects preset picks this.".into(),

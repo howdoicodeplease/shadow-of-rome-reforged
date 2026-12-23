@@ -23,6 +23,8 @@ const PAD_CROSS: usize = 0;
 const PAD_CIRCLE: usize = 1;
 const PAD_SQUARE: usize = 2;
 const PAD_TRIANGLE: usize = 3;
+const PAD_L1: usize = 4;
+const PAD_R1: usize = 5;
 const PAD_R2: usize = 7;
 const PAD_START: usize = 10;
 /// `Controls` action indices of Start and the other buttons the messages
@@ -67,6 +69,8 @@ pub fn prompt_set(c: &Controls, device: Option<PadKind>, in_menu: bool) -> Promp
                 // Esc is always Start.
                 start: Prompt::Key("Esc".into()),
                 r2: key(R2, 0).unwrap_or_else(|| Prompt::Key("?".into())),
+                l1: key(L1, 0).unwrap_or_else(|| Prompt::Key("?".into())),
+                r1: key(R1, 0).unwrap_or_else(|| Prompt::Key("?".into())),
                 title: title_words(c.bindings(START).first().map(|&i| display_name(i)).unwrap_or_else(|| "Esc".into())),
             }
         }
@@ -82,6 +86,8 @@ pub fn prompt_set(c: &Controls, device: Option<PadKind>, in_menu: bool) -> Promp
                 triangle: if modern { p(PAD_CIRCLE) } else { p(PAD_TRIANGLE) },
                 start: p(PAD_START),
                 r2: p(PAD_R2),
+                l1: p(PAD_L1),
+                r1: p(PAD_R1),
                 title: title_words(button_label(m[PAD_START], Some(kind))),
             }
         }

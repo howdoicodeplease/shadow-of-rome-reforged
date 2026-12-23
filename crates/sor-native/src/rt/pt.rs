@@ -341,13 +341,13 @@ const FLAG_GI_HALF_CHECK: u32 = 2048;
 
 /// Second flag word (`counts3.w`, `pt_flag2`).
 const FLAG2_DI_EXACT: u32 = 1;
-const FLAG2_DI_MAIN: u32 = 32;
 const FLAG2_SHARC_LEAN: u32 = 2;
 const FLAG2_GI_QUARTER: u32 = 4;
 const FLAG2_GI_QUAD: u32 = 8;
 /// An in-between frame that keeps last frame's bounce samples
 /// (`gi_between_keep`).
 const FLAG2_GI_KEEP: u32 = 16;
+const FLAG2_SPEC_HALF: u32 = 32;
 /// Bits 8-9: the turn of the frames that trace new bounce samples.
 const FLAG2_GI_TURN: u32 = 8;
 
@@ -358,9 +358,9 @@ const FLAG2_GI_TURN: u32 = 8;
 /// - `SOR_PT_SHARC_LEAN`: settled radiance cache cells train on 1 in 16
 ///   hits instead of 1 in 4;
 /// - `SOR_PT_GI_QUAD`: bounce-light neighbours one per quarter of the disc;
-/// - `SOR_PT_DI_MAIN`: in areas with real lights, a shadow ray for each
-///   pixel's own strongest light and one for the rest, instead of one for
-///   the first two lights of the area and one for the rest.
+/// - `SOR_PT_SPEC_HALF`: with "Bounce light rays" on Half, reflections on
+///   rough-ish surfaces are traced anew in half of the blocks per frame, a
+///   quarter where rougher (`spec_keeps`).
 ///
 /// `SOR_PT_GI_QUARTER=1` (off: about a fifth more noise) traces new bounce
 /// rays in a quarter of the blocks per frame instead of half.
@@ -369,7 +369,7 @@ fn flags2() -> u32 {
     *ENV.get_or_init(|| {
         let is = |name: &str, v: &str| std::env::var(name).is_ok_and(|x| x == v);
         let mut f = 0;
-        for (name, bit) in [("SOR_PT_DI_EXACT", FLAG2_DI_EXACT), ("SOR_PT_SHARC_LEAN", FLAG2_SHARC_LEAN), ("SOR_PT_GI_QUAD", FLAG2_GI_QUAD), ("SOR_PT_DI_MAIN", FLAG2_DI_MAIN)] {
+        for (name, bit) in [("SOR_PT_DI_EXACT", FLAG2_DI_EXACT), ("SOR_PT_SHARC_LEAN", FLAG2_SHARC_LEAN), ("SOR_PT_GI_QUAD", FLAG2_GI_QUAD), ("SOR_PT_SPEC_HALF", FLAG2_SPEC_HALF)] {
             if !is(name, "0") {
                 f |= bit;
             }

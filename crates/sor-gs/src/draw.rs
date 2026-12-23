@@ -150,6 +150,8 @@ pub struct NativeCtx {
     /// before them left).
     pub env: crate::gs::Env,
     pub vregs: crate::gs::VertexRegs,
+    /// The palettes in the GS's buffer at the mark.
+    pub clut_from: ClutFrom,
     /// The GIF path the owned data came in on.
     pub path: u8,
     /// Offsets keep whole lines only (the stable-fields fix, interlaced).
@@ -172,15 +174,87 @@ pub struct NativeTex {
     pub clut_hash: u64,
     pub texture: std::sync::Arc<crate::tex::TexRef>,
     pub palette: Option<std::sync::Arc<[u32; 256]>>,
+    /// Which palette the GS's buffer held for it ([`ClutFrom::of`]).
+    pub clut_from: u32,
+}
+
+/// Where each 16-entry part of the GS's palette buffer was loaded from
+/// (`CBP`; `u32::MAX`: not known).
+///
+/// Both contexts share the one buffer, so a primitive can draw with a
+/// palette its own `TEX0` does not name: two primitives with the same
+/// `TEX0` then have different texels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClutFrom {
+    parts: [u32; 32],
+    /// `CBP0` and `CBP1`, for `CLD` 2 to 5.
+    last: [u32; 2],
+}
+
+impl Default for ClutFrom {
+    fn default() -> Self {
+        Self { parts: [u32::MAX; 32], last: [u32::MAX; 2] }
+    }
+}
+
+impl ClutFrom {
+    /// The parts of the buffer `t` uses.
+    fn range(t: Tex0) -> std::ops::Range<usize> {
+        let wide = t.cpsm() == crate::regs::psm::CT32 || t.cpsm() == crate::regs::psm::CT24;
+        match (matches!(t.psm(), crate::regs::psm::T8 | crate::regs::psm::T8H), wide) {
+            (true, _) => 0..16,
+            (false, true) => (t.csa() as usize & 15)..(t.csa() as usize & 15) + 1,
+            (false, false) => (t.csa() as usize & 31)..(t.csa() as usize & 31) + 1,
+        }
+    }
+
+    /// `TEX0` or `TEX2` was written.
+    pub fn write(&mut self, t: Tex0) {
+        if !crate::regs::psm::is_palettized(t.psm()) {
+            return;
+        }
+        let load = match t.cld() {
+            1 => true,
+            n @ (2 | 3) => {
+                self.last[n as usize - 2] = t.cbp();
+                true
+            }
+            n @ (4 | 5) => std::mem::replace(&mut self.last[n as usize - 4], t.cbp()) != t.cbp(),
+            _ => false,
+        };
+        if load {
+            self.parts[Self::range(t)].fill(t.cbp());
+        }
+    }
+
+    /// Where the palette a primitive with `t` draws with came from.
+    pub fn of(&self, t: Tex0) -> u32 {
+        if crate::regs::psm::is_palettized(t.psm()) { self.parts[Self::range(t).start] } else { u32::MAX }
+    }
 }
 
 impl NativeCtx {
+    /// [`NativeCtx::texture`] in the palette loaded from `from`. Without
+    /// one, in the palette `tex0` names; else the first.
+    pub fn texture_from(&self, tex0: u64, from: u32) -> Option<&NativeTex> {
+        let own = Tex0(tex0).cbp();
+        let mut best: Option<(u8, &NativeTex)> = None;
+        for t in self.textures.iter().filter(|t| (t.tex0.0 ^ tex0) & Self::KEY == 0) {
+            let rank = if t.clut_from == from { 2 } else { u8::from(t.clut_from == own) };
+            if best.is_none_or(|b| rank > b.0) {
+                best = Some((rank, t));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    // TBP0, TBW, PSM, TW, TH (bits 0-33) and CBP, CPSM, CSM, CSA (bits
+    // 37-60).
+    const KEY: u64 = 0x0000_0003_ffff_ffff | (0x00ff_ffffu64 << 37);
+
     /// The texture with these addresses and formats (`TEX0` without the
     /// function, alpha and CLUT-load bits, which do not change texels).
     pub fn texture(&self, tex0: u64) -> Option<&NativeTex> {
-        // TBP0, TBW, PSM, TW, TH (bits 0-33) and CBP, CPSM, CSM, CSA
-        // (bits 37-60).
-        const KEY: u64 = 0x0000_0003_ffff_ffff | (0x00ff_ffffu64 << 37);
-        self.textures.iter().find(|t| (t.tex0.0 ^ tex0) & KEY == 0)
+        self.textures.iter().find(|t| (t.tex0.0 ^ tex0) & Self::KEY == 0)
     }
 }

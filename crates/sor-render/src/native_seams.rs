@@ -244,6 +244,9 @@ impl NativeScene {
         self.seams.meet(d, ids, &self.foliage, frame);
         for (m, id) in d.groups.iter().zip(ids) {
             let (Some(g), Some(TexRef::Native(k))) = (id.and_then(seams::ground), m.texture) else { continue };
+            if seams::GROUNDS[g as usize].kind == seams::Kind::Root {
+                continue;
+            }
             if let Some(r) = self.rhi.as_mut() {
                 r.prep().grounds.insert(k, g);
             }

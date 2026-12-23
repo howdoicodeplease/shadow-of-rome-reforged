@@ -32,7 +32,8 @@ struct PreDraw {
     // roughness, metallic, kind (0.5 = character/object, 1 = level), shiny.
     params: vec4<f32>,
     // Texture-pack maps: slot (-1 none), bits (1 normal, 2 roughness,
-    // 4 metal, 8 ao), 1 when the texture clamps to its edge.
+    // 4 metal, 8 ao), 1 when the texture clamps to its edge, the side it is
+    // drawn from (`pre_far_side`).
     maps: vec4<f32>,
     // The path tracer's two vectors (`pt_game.wgsl`).
     pt0: vec4<f32>,
@@ -138,6 +139,7 @@ fn relief_normal(n: vec3<f32>, v: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> ve
 fn pre_targets(i: PreOut) -> PreTargets {
     let dp1 = dpdx(i.world);
     let dp2 = dpdy(i.world);
+    let far_side = pre_far_side(pd.maps.w, i.normal, pf.eye.xyz - i.world, dp1, dp2);
     var n = i.normal;
     let l = length(n);
     n = select(vec3<f32>(0.0, 1.0, 0.0), n / l, l > 1e-8);
@@ -165,8 +167,8 @@ fn pre_targets(i: PreOut) -> PreTargets {
     }
     // See-through texels of alpha-tested draws (foliage, tassels): no
     // surface here, as the game drew none.
-    let cut_a = textureSampleGrad(albedo_layers, pack_samp, uv, i32(max(pd.cut.x, 0.0)), du1, du2).a;
-    if pd.cut.y > 0.0 && cut_a < pd.cut.y {
+    let cut_a = textureSampleLevel(albedo_layers, pack_samp, uv, i32(max(pd.cut.x, 0.0)), 0.0).a;
+    if far_side || (pd.cut.y > 0.0 && cut_a < pd.cut.y) {
         discard;
     }
     // Wet ground (levels only), from the geometric normal.
@@ -176,11 +178,15 @@ fn pre_targets(i: PreOut) -> PreTargets {
     var skin = 0.0;
     var ao = 1.0;
     var bump = 1.0;
+    var hair = 0.0;
     if pd.maps.x >= 0.0 {
         let layer = i32(pd.maps.x) * 2;
         let bits = u32(pd.maps.y);
         if (bits & 1u) != 0u {
-            let t = textureSampleGrad(pack_maps, pack_samp, uv, layer, du1, du2).xyz * 2.0 - 1.0;
+            let ns = textureSampleGrad(pack_maps, pack_samp, uv, layer, du1, du2);
+            let t = ns.xyz * 2.0 - 1.0;
+            // Hair (sor-matgen: the way its strands run, 255 elsewhere).
+            hair = select(0.0, 1.0 - smoothstep(0.97, 0.998, ns.a), pd.params.z <= 0.75);
             // Tangent frame from screen derivatives (no tangents needed).
             let dp2perp = cross(dp2, n);
             let dp1perp = cross(n, dp1);
@@ -213,6 +219,11 @@ fn pre_targets(i: PreOut) -> PreTargets {
         if (bits & 16u) != 0u && pd.params.z <= 0.75 {
             skin = orm.a;
         }
+        // Hair is never metal and hardly shines; dark hair not at all
+        // (`pbr_dull`).
+        metal = metal * (1.0 - hair);
+        rough = mix(rough, max(rough, 0.9), hair);
+        skin = skin * (1.0 - hair);
     }
     var o: PreTargets;
     rough = mix(rough, 0.05, wet);
@@ -368,6 +379,44 @@ fn same_surface(gd: f32, traced: f32, k: f32) -> bool {
     return traced > 0.0 && gd - traced <= max(c.misc.y, traced * c.misc.x) * k;
 }
 
+// The bare surface at level pixel `p`: the game's picture (`base`) with its
+// stored light (`was`) divided out. Where that light changes sharply (the
+// rim of a painted shadow), the two passes can put the pixel on different
+// sides of the edge, and it came out as a white or black dot: such a pixel
+// is held to its neighbours.
+fn bare_level(p: vec2<i32>, pd: f32, base: vec3<f32>, was: vec3<f32>) -> vec3<f32> {
+    let least = vec3<f32>(0.02);
+    let here = base / max(was, least);
+    let last = vec2<i32>(textureDimensions(pre_depth)) - vec2<i32>(1);
+    let w = luma(was);
+    var lo = here;
+    var hi = here;
+    var lo_l = 1e9;
+    var hi_l = -1.0;
+    var edge = false;
+    for (var k = 0; k < 4; k++) {
+        let o = select(vec2<i32>(0, 1 - (k & 2)), vec2<i32>(1 - (k & 2), 0), (k & 1) == 0);
+        let q = clamp(p + o, vec2<i32>(0), last);
+        let d = textureLoad(pre_depth, q, 0);
+        if d <= 0.0 || abs(d - pd) > pd * 0.02 + 4e-6 || textureLoad(pre_info, q, 0).x <= 0.75 {
+            continue;
+        }
+        let l = textureLoad(pre_light, q, 0).rgb * (255.0 / 128.0);
+        let s = textureLoad(scene_color, q, 0).rgb / max(l, least);
+        let lw = luma(l);
+        edge = edge || max(lw, w) > 1.25 * min(lw, w) + 0.02;
+        let sl = luma(s);
+        if sl < lo_l { lo_l = sl; lo = s; }
+        if sl > hi_l { hi_l = sl; hi = s; }
+    }
+    let l = luma(here);
+    if edge && hi_l >= 0.0 {
+        if l > hi_l * 1.15 { return hi; }
+        if l < lo_l * 0.85 { return lo; }
+    }
+    return here;
+}
+
 @fragment
 fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
@@ -451,7 +500,12 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             discard;
         }
         let was = textureLoad(pre_light, p, 0).rgb * (255.0 / 128.0);
-        var bare = pow(clamp(base / max(was, vec3<f32>(0.02)), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        var bare = base / max(was, vec3<f32>(0.02));
+        if level {
+            bare = bare_level(p, pd, base, was);
+        }
+        let most = max(bare.r, max(bare.g, bare.b));
+        bare = pow(clamp(bare, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
         if !level {
             bare = min(bare * figure_lift(info.x, c.room_lo.w), vec3<f32>(0.9));
         }
@@ -463,7 +517,10 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             light += ROOM_FIGURE_FILL * info.z;
         }
         var shine = vec3<f32>(0.0);
-        let sf0 = select(mix(pbr_f0(bare, metallic), vec3<f32>(0.028), skin), PBR_MATTE, matte);
+        var sf0 = select(mix(pbr_f0(bare, metallic), vec3<f32>(0.028), skin), PBR_MATTE, matte);
+        if !level && !matte {
+            sf0 = pbr_dull(sf0, bare, roughness, metallic);
+        }
         if lights > 0u {
             let sun = c.light_col[0].rgb * vis_ao.r;
             light = light + sun * max(dot(n, c.light_dir[0].xyz), 0.0);
@@ -478,12 +535,12 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         if rv == 3u { lit = irr; }
         if rv == 9u { lit = textureLoad(dyn_light, p, 0).rgb; }
         if rv == 10u { lit = bare; }
+        if rv == 11u { return vec4<f32>(was * 0.5, 1.0); }
         var col = room_tone(pow(max(lit * c.room_hi.w, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)));
         if level && rv != 10u {
             // A surface is never brighter than the light on it: what is more
             // was drawn over it (water, haze) and stays as the game has it.
-            let most = max(was.r, max(was.g, was.b)) + 0.02;
-            let over = smoothstep(1.05, 1.6, max(base.r, max(base.g, base.b)) / most);
+            let over = smoothstep(1.05, 1.6, min(most, max(base.r, max(base.g, base.b)) / (max(was.r, max(was.g, was.b)) + 0.02)));
             col = mix(col, base, over);
         }
         return vec4<f32>(col, 1.0);
@@ -655,7 +712,10 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     // 3. PBR highlights from the game's lights and traced reflections.
     let albedo = clamp(base * 1.4, vec3<f32>(0.0), vec3<f32>(1.0));
-    let f0 = mix(pbr_f0(albedo, metallic), vec3<f32>(0.028), skin);
+    var f0 = mix(pbr_f0(albedo, metallic), vec3<f32>(0.028), skin);
+    if info.x <= 0.75 {
+        f0 = pbr_dull(f0, albedo, roughness, metallic);
+    }
     var spec = vec3<f32>(0.0);
     for (var i = 0u; i < min(lights, 3u); i = i + 1u) {
         var vis = 1.0;

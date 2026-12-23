@@ -100,3 +100,42 @@ fn the_shader_gets_what_the_table_says() {
         assert!(((p >> 24) as f32 / 2.0 - g.spread).abs() <= 0.5);
     }
 }
+
+const BARK: u64 = 0x07dd75d984add620;
+const ROOT: u64 = 0xea6e786e4312c29d;
+
+/// A trunk's side, 100 wide and 200 high, on a ring at height `y`, and the
+/// roots' slope under it. The bark's grain runs along u.
+fn trunk(y: f32) -> [Part; 2] {
+    let part = |id, p: [[f32; 3]; 4], uv: [[f32; 2]; 4], light: u8| {
+        let vertices = (0..4).map(|i| StageVertex { pos: p[i], uv: uv[i].map(|c| (c * 4096.0) as u16), rgbf: [light, light, light, if i < 2 { 2 } else { (i & 1) as u8 }] }).collect();
+        Part { mesh: Arc::new(StageMesh { vertices, groups: vec![4] }), grounds: vec![ground(id)] }
+    };
+    let bark = part(BARK, [[0.0, y + 200.0, 0.0], [100.0, y + 200.0, 0.0], [0.0, y, 0.0], [100.0, y, 0.0]], [[0.0, 0.0], [0.0, 0.5], [0.8, 0.0], [0.8, 0.5]], 90);
+    let root = part(ROOT, [[0.0, 40.0, 0.0], [100.0, 40.0, 0.0], [0.0, 0.0, 30.0], [100.0, 0.0, 30.0]], [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], 60);
+    [bark, root]
+}
+
+#[test]
+fn bark_grows_down_over_the_roots() {
+    let o = build(&trunk(40.0));
+    assert_eq!(o.len(), 1);
+    assert_eq!((o[0].part, o[0].grounds.as_slice()), (1, &[ground(BARK).unwrap()][..]));
+    let v = &o[0].mesh.vertices;
+    assert_eq!(v.len(), 6, "both triangles of the slope");
+    for v in v {
+        let uv = v.uv.map(|c| c as f32 / 4096.0);
+        assert_eq!(&v.rgbf[..3], &[60; 3], "the light of the roots");
+        assert!((uv[1] - v.pos[0] / 200.0).abs() < 2e-3, "v {uv:?}");
+        // The slope is 50 long, and the bark takes 0.8 of its picture for 200.
+        let (want, shows) = if v.pos[1] == 40.0 { (1.8, true) } else { (2.0, false) };
+        assert!((uv[0] - want).abs() < 2e-3, "u {uv:?}");
+        assert_eq!(weight(v) >= 1.0, shows);
+        assert!(shows || weight(v) == 0.0);
+    }
+}
+
+#[test]
+fn bark_that_ends_elsewhere_stays_as_it_is() {
+    assert!(build(&trunk(80.0)).is_empty());
+}

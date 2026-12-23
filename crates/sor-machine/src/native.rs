@@ -38,6 +38,7 @@ use {env_is, env_set};
 pub mod bodies;
 pub mod lights;
 pub mod blood;
+pub mod camera_walls;
 pub mod cloth;
 pub mod crowd;
 pub mod street;
@@ -340,6 +341,11 @@ pub struct Capture {
     crowd: crowd::CrowdPass,
     /// Its other half: the crowds of streets and squares.
     street: street::StreetPass,
+    /// The level as drawn, for the orbit camera.
+    pub walls: camera_walls::CameraWalls,
+    /// This frame's model parts out of the picture, for the rays alone
+    /// (`model::host_unseen`).
+    unseen: Vec<sor_native::items::ModelDraw>,
     /// Claimed packet lines of this frame's and the last frame's items
     /// whose vertex data the front end skips (`elide_ok`): their `ref`
     /// payloads need not be captured (`sor_platform::hw::Elide`).
@@ -385,6 +391,8 @@ impl Capture {
             cloth: cloth::ClothPass::default(),
             crowd: crowd::CrowdPass::default(),
             street: street::StreetPass::default(),
+            walls: Default::default(),
+            unseen: Vec::new(),
             elide: Vec::new(),
             elide_dirty: false,
             elide_sent: 0,
@@ -595,6 +603,7 @@ impl Capture {
         dma_writes: Vec<(u32, u32)>,
         built: Option<Built>,
         uploads: Vec<(MeshKey, Mesh)>,
+        area: u16,
     ) {
         if self.post_due(addr).is_none() {
             return self.end(addr, dma_writes);
@@ -607,6 +616,7 @@ impl Capture {
                     self.items.uploads.push((k, m))
                 }
                 Mesh::Stage(m) => {
+                    self.walls.note_mesh(k, &m);
                     self.crowd.note_stage(k, &m);
                     self.street.note_stage(k, &m);
                     self.items.stage_uploads.push((k, m))
@@ -614,6 +624,15 @@ impl Capture {
             }
         }
         for b in built.into_iter().chain(fx::take_more()).chain(water::take_more()) {
+            if let Item::Models(m) = &b.item {
+                if m.draws.first().is_some_and(|d| d.part.part & sor_native::items::MODEL_UNSEEN != 0) {
+                    self.unseen.extend(m.draws.iter().cloned());
+                    continue;
+                }
+            }
+            if let Item::Stage(set) = &b.item {
+                self.walls.note_drawn(set, area);
+            }
             self.note_elide(&b.item, &b.claims);
             let anchor = self.items.push(a.hook.system, a.hook.addr, b.item);
             self.post_claims.extend(b.claims.iter().cloned());
@@ -654,8 +673,10 @@ impl Capture {
             time("bodies", || self.bodies.apply(&mut self.items, ram));
             time("crowd", || {
                 self.crowd.apply(&mut self.items, ram);
-                self.street.apply(&mut self.items, lights::area(ram));
+                self.street.apply(&mut self.items, ram, lights::area(ram));
             });
+            // Last: the passes above go by what the picture shows.
+            model::host_unseen(&mut self.items, std::mem::take(&mut self.unseen), ram);
             if lights::enabled() {
                 let log = env_set!("SOR_LIGHTS_LOG") && self.frame % 120 == 0;
                 self.items.lights = time("lights", || lights::read(ram, log));
@@ -914,6 +935,9 @@ pub fn late_camera(frame: &mut NativeFrame, ram: &mut crate::mem::Ram) {
         m
     };
     let (wc, ws) = (mat(model::SCENE_WC), mat(model::SCENE_WS));
+    if env_set!("SOR_CAMERA_LOG") {
+        eprintln!("camera f{} ws {ws:?}", frame.frame);
+    }
     for e in frame.entries.iter_mut() {
         match &mut e.item {
             // A floor reflection (`shadow::reflect`) keeps its mirrored

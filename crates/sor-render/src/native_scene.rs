@@ -595,10 +595,12 @@ impl Renderer {
                 let st = std::mem::take(&mut r.prep().stats);
                 let n = st.frames.max(1);
                 eprintln!(
-                    "native scene on {name}: per frame over {} frames: {} items, {} triangles, {} hand-overs, GS {} draws in {} passes, {} screen passes, {} textures, {} missing textures, skipped (total) {:?}",
+                    "native scene on {name}: per frame over {} frames: {} items, {} triangles ({} indexed, {} corner runs for the others), {} hand-overs, GS {} draws in {} passes, {} screen passes, {} textures, {} missing textures, skipped (total) {:?}",
                     st.frames,
                     st.items / n,
                     st.triangles / n,
+                    st.indexed / n,
+                    st.corners / n,
                     st.segments / n,
                     st.gs_draws / n,
                     st.gs_passes / n,
@@ -881,6 +883,8 @@ impl Renderer {
         let p = self.scene_prep(enc, b, ctx, mem);
         let frame = self.frame;
         let mut out = ModelSet { instance: set.instance, draws: Vec::with_capacity(set.draws.len()) };
+        // Out of the picture, for the ray tracer only.
+        let mut unseen: Vec<sor_native::items::ModelDraw> = Vec::new();
         let wgpu_too = !rhi || !set.draws.iter().all(sor_native_rhi::supports_model);
         crate::prof::step("models: ask packs");
         self.prefetch_packs(set.draws.iter().map(|d| &d.material), ctx, mem);
@@ -889,6 +893,10 @@ impl Renderer {
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
+            let traced_only = d.part.part & sor_native::items::MODEL_UNSEEN != 0;
+            if traced_only && !self.rt_enabled() {
+                continue;
+            }
             // The see-through share of a soft edge (`alpha_fail`) keeps the
             // depth behind it: written there, whatever lay under the empty
             // end of a hair layer was lost to ray tracing and to anything
@@ -924,7 +932,11 @@ impl Renderer {
                 }
             }
             crate::prof::step("models: rest");
-            out.draws.push(d);
+            if traced_only {
+                unseen.push(d);
+            } else {
+                out.draws.push(d);
+            }
         }
         drop(prep_prof);
         if !out.draws.is_empty() {
@@ -936,6 +948,9 @@ impl Renderer {
                 let _prof = crate::prof::time(crate::prof::Part::ModelsRt);
                 crate::prof::step("models: ray tracing");
                 self.rt_collect_models(p.key, p.zkey, &out);
+                if !unseen.is_empty() {
+                    self.rt_collect_models(p.key, p.zkey, &ModelSet { instance: set.instance, draws: unseen });
+                }
             }
             let note_prof = crate::prof::time(crate::prof::Part::ModelsNote);
             {
@@ -944,6 +959,9 @@ impl Renderer {
                 });
                 let cam = out.draws.iter().find(|d| !matches!(d.program, sor_native::items::ModelProgram::Effect(_))).map(|d| d.camera);
                 self.photo_note(p.key, p.zkey, cam.as_ref(), lit.map(|d| &d.lights));
+                if set.instance & 0x8000_0000 == 0 {
+                    self.exposure_camera(cam.as_ref());
+                }
             }
             crate::prof::step("models: footprints");
             self.ground_note_models(&out);
@@ -1173,6 +1191,9 @@ impl Renderer {
             out.draws.append(&mut candles);
             let cam = out.draws.first().map(|d| d.camera);
             self.photo_note(p.key, p.zkey, cam.as_ref(), None);
+            if set.instance & 0xc000_0000 == 0 {
+                self.exposure_camera(cam.as_ref());
+            }
             crate::prof::step("level: record");
             self.scene_encode(enc, &p, Item::Stage(out));
         }
@@ -1426,9 +1447,9 @@ impl Renderer {
                 let plain: Vec<u32> = v.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
                 Renderer::rt_texture(&mut self.scene, v.id, v.w, v.h, bytemuck::cast_slice(&plain));
             }
-            if let Some(rt) = self.scene.rt.as_mut() {
-                rt.alias_texture_maps(v.id, id);
-            }
+        }
+        if let Some(rt) = self.scene.rt.as_mut() {
+            rt.stands_for(v.id, id);
         }
         if let Some(r) = self.scene.rhi.as_mut() {
             if !r.has_texture(v.id) {
@@ -1978,6 +1999,10 @@ impl Renderer {
             }
         }
         self.scene.textures.insert(r.id, frame);
+        // A look's picture is laid out for its own mesh: not the game's maps.
+        if let Some(rt) = self.scene.rt.as_mut().filter(|_| look.is_none()) {
+            rt.stands_for(r.id, game_id);
+        }
         m.texture = Some(TexRef::Native(r.id));
     }
 
@@ -2149,7 +2174,9 @@ mod tests {
 /// then every 300 frames.
 fn st_due(next: &mut u64, frame: u64) -> bool {
     if *next == 0 {
-        *next = frame + 60;
+        // `SOR_RENDER_STATS=5`: sooner, for short headless runs.
+        let first = std::env::var("SOR_RENDER_STATS").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| n > 1).unwrap_or(60);
+        *next = frame + first;
         return false;
     }
     if frame < *next {

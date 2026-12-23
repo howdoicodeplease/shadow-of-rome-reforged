@@ -85,7 +85,7 @@ fn phys(addr: u32) -> Option<usize> {
     (a + 8 <= RAM_SIZE && a >= 0x1000).then_some(a)
 }
 
-fn rd32(ram: &Ram, addr: u32) -> u32 {
+pub(super) fn rd32(ram: &Ram, addr: u32) -> u32 {
     phys(addr).map_or(0, |a| u32::from_le_bytes(ram.main[a..a + 4].try_into().unwrap()))
 }
 
@@ -204,6 +204,14 @@ impl Bodies {
         while self.kept.len() > cap {
             self.kept.pop_front();
         }
+        // Lying out of the picture: the copy from when it was last seen
+        // stays, or a body whose time came while the camera looked
+        // elsewhere was gone when it looked back.
+        for (em, draws) in std::mem::take(&mut self.lying) {
+            if !now.contains_key(&em) && lying(ram, em.wrapping_add(0x50)) {
+                now.insert(em, draws);
+            }
+        }
         self.lying = now;
 
         // Hide the fading body (the kept copy stands in for it).
@@ -290,6 +298,26 @@ mod tests {
         ram.main[a as usize..a as usize + 4].copy_from_slice(&v.to_le_bytes());
     }
 
+    /// (Run by the test below: they share the cap setting.)
+    fn a_body_that_fades_out_of_view_is_kept() {
+        let mut ram = Ram::new();
+        let (player, em) = (0x10_0000u32, 0x20_0000u32);
+        let body = em + 0x50;
+        ram.main[(em + 0x34) as usize] = 0x10;
+        ram.main[(em + 0x16) as usize] = 1;
+        let mut b = Bodies::default();
+        b.apply(&mut frame(&[player, body]), &ram);
+        // The camera turns away, then its fade starts.
+        b.apply(&mut frame(&[player]), &ram);
+        w32(&mut ram, VANISH, em);
+        ram.main[(em + 0x16) as usize] = 11;
+        let mut f = frame(&[player]);
+        b.apply(&mut f, &ram);
+        assert_eq!(b.kept(), 1);
+        let Item::Models(p) = &f.entries[0].item else { panic!() };
+        assert_eq!(p.draws.len(), 2, "player + kept body");
+    }
+
     #[test]
     fn a_fading_body_is_kept_and_drawn_after_it_is_gone() {
         set_cap(4);
@@ -331,6 +359,7 @@ mod tests {
         let mut f = frame(&[player]);
         b.apply(&mut f, &ram);
         assert_eq!(b.kept(), 0);
+        a_body_that_fades_out_of_view_is_kept();
         set_cap(0);
     }
 }

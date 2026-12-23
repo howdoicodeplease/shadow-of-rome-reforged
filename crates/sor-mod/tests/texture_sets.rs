@@ -33,15 +33,16 @@ fn sets_and_maps_only_packs() {
     let pbr = make_mod(&root, "pbr-materials");
     let other = make_mod(&root, "zz-user-pack");
     // 0xa: in both sets; 0xb: enhanced only; 0xc: another mod's colour too.
-    for (d, v, ids) in [(&enh, 1u32, &[0xa, 0xb, 0xc][..]), (&rem, 2, &[0xa, 0xc][..])] {
+    // 0xd, 0xe: remastered only, 0xd with material maps (a model's texture).
+    for (d, v, ids) in [(&enh, 1u32, &[0xa, 0xb, 0xc][..]), (&rem, 2, &[0xa, 0xc, 0xd, 0xe][..])] {
         for id in ids {
             encode_png(&d.join(format!("{id:016x}.png")), 2, 2, &[0x8000_0000 | v; 4]).unwrap();
         }
     }
     encode_png(&enh.join(format!("{:016x}_normal.png", 0xa)), 1, 1, &[0x8000_0011]).unwrap();
     encode_png(&other.join(format!("{:016x}.png", 0xc)), 2, 2, &[0x8000_0009; 4]).unwrap();
-    // The maps-only pack (sor-matgen's): every kind for 0xa and 0xb.
-    for id in [0xa_u64, 0xb] {
+    // The maps-only pack (sor-matgen's): every kind for 0xa, 0xb and 0xd.
+    for id in [0xa_u64, 0xb, 0xd] {
         for k in ["albedo", "ao", "height", "metal", "normal", "roughness", "sss"] {
             encode_png(&pbr.join(format!("{id:016x}_{k}.png")), 1, 1, &[0x8000_0022]).unwrap();
         }
@@ -71,12 +72,15 @@ fn sets_and_maps_only_packs() {
     let a2 = colour(&mut r, 0xa).unwrap();
     assert_eq!((a2.1, a2.2), (1, 7));
     assert_ne!(a.3, a2.3, "each set has its own GPU cache id");
+    assert_eq!(colour(&mut r, 0xd).unwrap().1, 2, "a model texture missing from enhanced: remastered");
+    assert!(colour(&mut r, 0xe).is_none(), "other pictures stay the game's own");
 
     COLOUR_SET.store(SET_ORIGINAL, Relaxed);
     // The game's own texels, with the pack's maps (maps-only replacement).
     let a0 = colour(&mut r, 0xa).unwrap();
     assert_eq!((a0.0, a0.1, a0.2, a0.3), (1, 0x56, 7, 0xa));
     assert_eq!(colour(&mut r, 0xc).unwrap().1, 9);
+    assert_eq!(colour(&mut r, 0xd).unwrap().1, 0x56, "the original look keeps the game's own");
     COLOUR_SET.store(SET_REMASTERED, Relaxed);
 
     // Edge repair on: the upscale's border takes the game's colour (a 2x

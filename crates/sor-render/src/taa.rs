@@ -1049,11 +1049,14 @@ impl Renderer {
                     // only shown. FSR sharpens inside (RCAS).
                     let sharpen = if self.taa.mode == AntiAliasing::Fsr { 0.0 } else { self.taa_sharpness() };
                     let out_size = plan.as_ref().map_or(size, |p| (p.out[0], p.out[1]));
-                    let v = if sharpen > 0.0 { self.taa_sharpen(enc, &v, out_size, sharpen) } else { v };
+                    // An upscaled picture is sharpened while it is shown,
+                    // unless the lens blur goes over it first.
+                    let later = plan.is_some() && crate::upscale::one_show() && !self.lens_waits();
+                    let v = if sharpen > 0.0 && !later { self.taa_sharpen(enc, &v, out_size, sharpen) } else { v };
                     let (base, render) = plan.as_ref().map_or(([0, 0], [size.0, size.1]), |p| (p.base, p.render));
                     let v = self.lens_late(enc, src, v, base, render, [out_size.0, out_size.1]);
                     if let Some(p) = &plan {
-                        self.upscale_store(p, v.texture().clone(), v);
+                        self.upscale_store(p, v.texture().clone(), v, if later { sharpen } else { 0.0 });
                         return None;
                     }
                     return Some(v);
@@ -1166,9 +1169,10 @@ impl Renderer {
         if let Some(p) = &plan {
             // FSR 1: EASU up to the output size, then sharpening there.
             let hi = self.fsr_easu(enc, &out, p);
-            let hi = if sharpen > 0.0 { self.taa_sharpen(enc, &hi, (p.out[0], p.out[1]), sharpen) } else { hi };
+            let later = crate::upscale::one_show() && !self.lens_waits();
+            let hi = if sharpen > 0.0 && !later { self.taa_sharpen(enc, &hi, (p.out[0], p.out[1]), sharpen) } else { hi };
             let hi = self.lens_late(enc, src, hi, p.base, p.render, p.out);
-            self.upscale_store(p, hi.texture().clone(), hi);
+            self.upscale_store(p, hi.texture().clone(), hi, if later { sharpen } else { 0.0 });
         } else {
             if sharpen > 0.0 {
                 out = self.taa_sharpen(enc, &out, size, sharpen);
@@ -1206,7 +1210,7 @@ impl Renderer {
 impl Renderer {
     /// Contrast-adaptive sharpening of the resolved picture into the one
     /// the display copy reads (the history keeps the unsharpened one).
-    fn taa_sharpen(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::TextureView, size: (u32, u32), amount: f32) -> gpu::TextureView {
+    pub(crate) fn taa_sharpen(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::TextureView, size: (u32, u32), amount: f32) -> gpu::TextureView {
         let device = self.device.clone();
         let pipe = self
             .taa

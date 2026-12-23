@@ -430,7 +430,9 @@ impl Renderer {
             match &item {
                 Item::Models(s) => {
                     for d in &s.draws {
-                        self.replay.cur.insert(d.part, (std::sync::Arc::from(&d.joints[..]), d.camera.ws, d.camera.wc));
+                        // Also of parts out of the picture: one that comes
+                        // into view moves from its last pose, like the rest.
+                        self.replay.cur.insert(d.part.seen(), (std::sync::Arc::from(&d.joints[..]), d.camera.ws, d.camera.wc));
                     }
                 }
                 Item::Model(d) => {
@@ -528,7 +530,7 @@ impl Renderer {
                 // A set the wgpu backend draws too (`draw_models`) is blended here.
                 let gpu = gpu_lerp && s.draws.iter().all(sor_native_rhi::supports_model);
                 for d in &mut s.draws {
-                    if let Some(j) = cam(&d.part, &mut d.camera, Some(&d.joints), gpu, &mut motion, &mut first_move) {
+                    if let Some(j) = cam(&d.part.seen(), &mut d.camera, Some(&d.joints), gpu, &mut motion, &mut first_move) {
                         d.joints = j;
                     }
                 }

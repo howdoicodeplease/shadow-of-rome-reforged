@@ -68,6 +68,19 @@ const PEOPLE: &[(u64, f32, bool)] = &[
     (0x1d28950d0ebcdf38, 0.046, true),
 ];
 
+/// The most joints a thing has (a double door, a hanging lamp); the simplest
+/// people have 15.
+pub const THING_JOINTS: usize = 4;
+
+/// How much lighter the picture of a thing (`mean`: its mean linear colour)
+/// is taken: as people's (3) while it is as dark as those are painted, not at
+/// all once it is as light as the level's stone and wood, which gates, doors
+/// and carts stand among.
+pub fn thing_lift(mean: [f32; 3]) -> f32 {
+    let mean = 0.2126 * mean[0] + 0.7152 * mean[1] + 0.0722 * mean[2];
+    (0.15 / mean.max(1e-3)).clamp(1.0, 3.0)
+}
+
 /// The figure a level texture shows, if it shows people.
 pub fn figure(texture: u64) -> Option<Figure> {
     let &(_, mean, body) = PEOPLE.iter().find(|p| p.0 == texture)?;
@@ -77,6 +90,15 @@ pub fn figure(texture: u64) -> Option<Figure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_light_gate_stays_as_painted() {
+        // Dark as clothes: as people. The arena's gate and its door.
+        assert_eq!(thing_lift([0.03; 3]), 3.0);
+        assert_eq!(thing_lift([0.0; 3]), 3.0);
+        assert_eq!(thing_lift([0.169; 3]), 1.0);
+        assert!((1.0..1.2).contains(&thing_lift([0.136; 3])));
+    }
 
     #[test]
     fn people_are_told_from_walls() {

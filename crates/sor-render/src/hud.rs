@@ -73,6 +73,9 @@ const SALVOS: Sheet = Sheet {
         digit(7, &[(83, 154, 92, 172, '8')]),
         digit(8, &[(98, 155, 110, 173, '9')]),
         digit(9, &[(115, 156, 126, 171, '0')]),
+        // The coin and arrow counters' "x", and "/".
+        Group { area: (239, 80, 256, 96), glyphs: &[(242, 83, 253, 94, 'X')] },
+        Group { area: (41, 233, 56, 254), glyphs: &[(43, 235, 54, 252, '/')] },
     ],
 };
 
@@ -265,7 +268,7 @@ const BOLD: f32 = 0.3;
 /// box includes the fill's antialiased edge).
 const INSET: f32 = 0.3;
 
-pub struct HudSwap {
+pub(crate) struct HudSwap {
     font: FontRef<'static>,
 }
 
@@ -327,6 +330,16 @@ impl HudSwap {
             all += (x1 - x0) * (y1 - y0);
         }
         fill as f32 / all.max(1) as f32
+    }
+
+    /// Draws `t`'s words and digits into `out`, a copy of `t` at [`SCALE`]
+    /// made by another redraw (`hud_art`).
+    pub(crate) fn paint_over(t: &Texture, out: &mut [u32]) {
+        let Some(sheet) = Self::recognise(t) else { return };
+        let swap = Self::new();
+        for g in sheet.groups {
+            swap.group(t, out, t.width * SCALE, t.height * SCALE, g);
+        }
     }
 
     pub fn build(&self, t: &Texture) -> Option<HiRes> {
@@ -457,7 +470,7 @@ impl HudSwap {
 
 /// Enlarges `t` `s` times with bilinear filtering (texel centres, edges
 /// clamped), as the GS would sample it.
-fn upscale_bilinear(t: &Texture, s: u32) -> Vec<u32> {
+pub(crate) fn upscale_bilinear(t: &Texture, s: u32) -> Vec<u32> {
     let (tw, th) = (t.width as usize, t.height as usize);
     let (w, h) = (tw * s as usize, th * s as usize);
     let src: Vec<[f32; 4]> = t.texels.iter().map(|&v| rgba(v)).collect();

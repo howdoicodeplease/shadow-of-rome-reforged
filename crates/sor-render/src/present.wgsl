@@ -88,9 +88,14 @@ fn texel(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture
 }
 
 // Bilinear read of the circuit's picture. When the output is the same size
-// as the picture every sample lands on a texel centre, so it is exact.
+// as the picture every sample lands on a texel centre: one read, exact
+// (four with weights a rounding error away from 0 and 1 otherwise).
 fn fetch(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture_2d<f32>, r: vec4<f32>, uv: vec2<f32>, lin: f32) -> vec4<f32> {
     let p = r.xy + uv * r.zw - 0.5;
+    let near = round(p);
+    if (all(abs(p - near) < vec2<f32>(0.001))) {
+        return texel(t, u, m, mc, r, vec2<i32>(near), lin);
+    }
     let b = floor(p);
     let f = p - b;
     let q = vec2<i32>(b);
@@ -105,17 +110,15 @@ fn picture(uv: vec2<f32>) -> vec3<f32> {
     if (p.out.x > 0.5) {
         out = pow(clamp(out, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
     }
-    let c2 = fetch(t2, u2, uf2, uc2, p.r2, uv, p.lin.y);
-    let c1 = fetch(t1, u1, uf1, uc1, p.r1, uv, p.lin.x);
+    // A circuit that is off is not read (the game shows one).
     if (p.mode.y > 0.5) {
-        out = c2.rgb;
+        out = fetch(t2, u2, uf2, uc2, p.r2, uv, p.lin.y).rgb;
     }
-    if (p.mode.x > 0.5 && p.mode.y < 0.5) {
-        out = c1.rgb;
-    } else if (p.mode.x > 0.5) {
+    if (p.mode.x > 0.5) {
+        let c1 = fetch(t1, u1, uf1, uc1, p.r1, uv, p.lin.x);
         // Circuit 1 over circuit 2.
         let a = select(p.mode.z, clamp(c1.a * 128.0 / 255.0, 0.0, 1.0), p.mode.z < 0.0);
-        out = mix(out, c1.rgb, a);
+        out = select(c1.rgb, mix(out, c1.rgb, a), p.mode.y > 0.5);
     }
     return out;
 }

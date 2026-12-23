@@ -380,6 +380,12 @@ fn copy(enc: &mut gpu::CommandEncoder, job: &Job) {
 }
 
 impl crate::Renderer {
+    /// A lens blur waits for this frame's resolved picture ([`Self::lens_late`]).
+    pub(crate) fn lens_waits(&self) -> bool {
+        let i = usize::from(self.replay.alpha.is_some());
+        self.atmos.depth_fx.late[i].as_ref().is_some_and(|l| l.waiting)
+    }
+
     /// The waiting lens blur over `v`, buffer `src` anti-aliased to size
     /// `out`; `base`, `render`: the part of the drawn picture it shows.
     /// Returns the blurred picture, or `v` when there is no blur.

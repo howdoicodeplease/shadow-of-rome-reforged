@@ -565,6 +565,11 @@ impl CallHook for ModeHooks {
             return;
         }
         if call.addr == AREA_INIT {
+            // Continue after Game Over reloads the game's continue copy,
+            // which a run begun from the title only has from New Game: it
+            // would go to the story's start (its first area and movie).
+            // Keep this arena's instead, as the arena maker does.
+            crate::arena_maker::continue_here(cx.guest());
             let mut s = lock(&self.st);
             s.placed.clear();
             // The arena mix's move keeps the run's count (once: a Continue

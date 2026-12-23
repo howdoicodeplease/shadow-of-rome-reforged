@@ -18,15 +18,28 @@ struct U {
     // z: adaptation step this frame (0..1), w: saturation.
     look: vec4<f32>,
     // x: 1 = no history (take the measured exposure at once); y: contrast
-    // around 18% grey after the curve.
+    // around 18% grey after the curve; z: adaptation step while settling;
+    // w: seconds since the last picture (-1: the camera jumped).
     misc: vec4<f32>,
+    // `fs_show` only. Shown pixel -> HUD layer texel: scale, offset.
+    hud: vec4<f32>,
+    // HDR signal (as `present.wgsl`): x: 0 SDR, 1 HDR10, 2 scRGB; y: paper
+    // white (nits); z: peak (nits).
+    sig: vec4<f32>,
+    // xy: shown pixel -> `src` texel offset; z: sharpening still to be done
+    // on `src` (0..1; the exposure passes read it too); w: 1 = the curve is
+    // on (`fs_show`).
+    at: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var lin: sampler;
-// 1x1: r = log2 exposure in use, g = measured mean log2 luminance.
+// 1x1: r = log2 exposure in use, g = measured mean log2 luminance,
+// b = seconds left to settle in.
 @group(0) @binding(3) var expo: texture_2d<f32>;
+// The HUD layer at the render size: colour, share of the scene kept.
+@group(0) @binding(4) var hud: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -59,13 +72,47 @@ fn to_scene(c: vec3<f32>) -> vec3<f32> {
     return l * (ye / y);
 }
 
+// ---- Sharpening ----
+
+fn load01(p: vec2<i32>) -> vec3<f32> {
+    let d = vec2<i32>(textureDimensions(src)) - 1;
+    return clamp(textureLoad(src, clamp(p, vec2<i32>(0), d), 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// `taa.rs` SHARPEN_SHADER at texel `p`: the same sum, without a pass and a
+// full-size picture of its own.
+fn sharpened(p: vec2<i32>) -> vec3<f32> {
+    let e = load01(p);
+    let b = load01(p + vec2<i32>(0, -1));
+    let d = load01(p + vec2<i32>(-1, 0));
+    let f = load01(p + vec2<i32>(1, 0));
+    let h = load01(p + vec2<i32>(0, 1));
+    let mn = min(e, min(min(b, d), min(f, h)));
+    let mx = max(e, max(max(b, d), max(f, h)));
+    let amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
+    let w = amp * (-1.0 / mix(8.0, 5.0, clamp(u.at.z, 0.0, 1.0)));
+    return clamp((e + (b + d + f + h) * w) / (1.0 + 4.0 * w), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// `src` at `px` (texels), filtered, sharpened first when it still has to be.
+fn measured(px: vec2<f32>) -> vec3<f32> {
+    if (u.at.z <= 0.0) {
+        return textureSampleLevel(src, lin, px / vec2<f32>(textureDimensions(src)), 0.0).rgb;
+    }
+    let c = floor(px - 0.5);
+    let f = px - 0.5 - c;
+    let q = vec2<i32>(c);
+    let top = mix(sharpened(q), sharpened(q + vec2<i32>(1, 0)), f.x);
+    let low = mix(sharpened(q + vec2<i32>(0, 1)), sharpened(q + vec2<i32>(1, 1)), f.x);
+    return mix(top, low, f.y);
+}
+
 // ---- Exposure measurement ----
 
 // 64x32 log-luminance map of the picture, centre weighted: r = weighted
 // log2 luminance, g = weight (their ratio is the mean).
 @fragment
 fn fs_lum(i: VOut) -> @location(0) vec4<f32> {
-    let dims = vec2<f32>(textureDimensions(src));
     let cell = vec2<f32>(1.0 / 64.0, 1.0 / 32.0);
     let base = floor(i.uv / cell) * cell;
     var acc = 0.0;
@@ -73,7 +120,7 @@ fn fs_lum(i: VOut) -> @location(0) vec4<f32> {
         for (var b = 0; b < 4; b = b + 1) {
             let f = base + (vec2<f32>(f32(a), f32(b)) + 0.5) * 0.25 * cell;
             let px = u.rect.xy + f * u.rect.zw;
-            let c = textureSampleLevel(src, lin, px / dims, 0.0).rgb;
+            let c = measured(px);
             // Clamped: a bright window or sky (or a pitch-black corner)
             // must not swing the whole picture's exposure.
             // A NaN texel (a shader's 0/0 somewhere in the 3D) must not
@@ -117,12 +164,25 @@ fn fs_adapt(i: VOut) -> @location(0) vec4<f32> {
     // Darkening is held to half a stop (the game's bright scenes are meant
     // bright; a dark room never goes darker than the game drew it).
     let want = clamp(log2(0.08) - mean, -0.5, 1.0) * u.mode.y;
-    let prev = textureLoad(expo, vec2<i32>(0, 0), 0).r;
-    var ev = mix(prev, want, u.look.z);
-    if (u.misc.x > 0.5 || !(abs(prev) < 16.0)) {
+    let last = textureLoad(expo, vec2<i32>(0, 0), 0);
+    let prev = last.r;
+    let fresh = u.misc.x > 0.5 || !(abs(prev) < 16.0);
+    // After a load, a fade from black or a jump of the camera the exposure
+    // finds its level in about a second; then it holds while the camera
+    // turns (the step in look.z grows with the ground covered).
+    var settle = last.b;
+    if (fresh || !(settle >= 0.0) || u.misc.w < 0.0) {
+        settle = 3.0;
+    }
+    if (mean < -8.5) {
+        // Faded to black: nothing to go by.
+        return vec4<f32>(select(prev, 0.0, fresh), mean, 3.0, 1.0);
+    }
+    var ev = mix(prev, want, select(u.look.z, u.misc.z, settle > 0.0));
+    if (fresh) {
         ev = want;
     }
-    return vec4<f32>(ev, mean, 0.0, 1.0);
+    return vec4<f32>(ev, mean, max(settle - max(u.misc.w, 0.0), 0.0), 1.0);
 }
 
 // ---- Curves ----
@@ -201,23 +261,30 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
     }
     var v = to_scene(c) * exp2(ev);
     let y = luminance(v);
-    v = max(mix(vec3<f32>(y), v, u.look.w), vec3<f32>(0.0));
+    // The HDR curve and the dark end below keep colours as they are, so
+    // they take them unboosted.
     if (u.mode.z > 0.5) {
         return hdr_curve(v, u.mode.w);
     }
+    // The saturation boost makes up for what AgX itself takes out, so it
+    // belongs to that curve alone (it turned skin and hair orange elsewhere).
+    let vs = max(mix(vec3<f32>(y), v, u.look.w), vec3<f32>(0.0));
     var o: vec3<f32>;
     if (u.mode.x > 1.5) {
-        o = aces(v * ACES_GAIN);
+        o = aces(vs * ACES_GAIN);
     } else {
-        o = agx(v * AGX_GAIN);
+        o = agx(vs * AGX_GAIN);
     }
     // Shadows and dark mid-tones as the game drew them (the curves' toes
     // crush dim interiors to black); the curve takes over towards the
     // highlights, where it rolls them off.
+    // The extra contrast (around 18% grey, 0.4587 in display values) is the
+    // curve's too: over the dark end it took the same amount off every
+    // channel, which left faces and clothes in shade black and yellow.
+    o = 0.4587 + (o - 0.4587) * u.misc.y;
     let plain = pow(min(v, vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
     o = mix(plain, o, smoothstep(0.08, 0.45, y));
-    // 18% grey is 0.4587 in display values.
-    return clamp(0.4587 + (o - 0.4587) * u.misc.y, vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(o, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // The picture tone mapped, texel for texel (the pass's viewport is the
@@ -226,4 +293,77 @@ fn tone(c: vec3<f32>) -> vec3<f32> {
 fn fs_tone(i: VOut) -> @location(0) vec4<f32> {
     let s = textureLoad(src, vec2<i32>(i.pos.xy), 0);
     return vec4<f32>(tone(s.rgb), s.a);
+}
+
+// ---- Everything after the upscaler in one pass ----
+
+// The HUD layer brought up to the shown size: Catmull-Rom, as `upscale.rs`
+// BLIT.
+fn hud_at(pos: vec2<f32>) -> vec4<f32> {
+    let inv = 1.0 / vec2<f32>(textureDimensions(hud));
+    let p = pos * u.hud.xy + u.hud.zw;
+    let c = floor(p - 0.5) + 0.5;
+    let f = p - c;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let o12 = c + w2 / w12;
+    let o0 = c - 1.0;
+    let o3 = c + 2.0;
+    let r = textureSampleLevel(hud, lin, vec2<f32>(o12.x, o0.y) * inv, 0.0) * w12.x * w0.y
+        + textureSampleLevel(hud, lin, vec2<f32>(o0.x, o12.y) * inv, 0.0) * w0.x * w12.y
+        + textureSampleLevel(hud, lin, o12 * inv, 0.0) * w12.x * w12.y
+        + textureSampleLevel(hud, lin, vec2<f32>(o3.x, o12.y) * inv, 0.0) * w3.x * w12.y
+        + textureSampleLevel(hud, lin, vec2<f32>(o12.x, o3.y) * inv, 0.0) * w12.x * w3.y;
+    let wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    // No overshoot past what the layer holds.
+    return clamp(r / wsum, vec4<f32>(0.0), vec4<f32>(8.0));
+}
+
+// Linear BT.709 light (paper white = 1) to the HDR signal, as
+// `present.wgsl`.
+fn hdr_signal(c: vec3<f32>) -> vec3<f32> {
+    let nits = max(c, vec3<f32>(0.0)) * u.sig.y;
+    if (u.sig.x > 1.5) {
+        return nits / 80.0;
+    }
+    let m = mat3x3<f32>(
+        vec3<f32>(0.6274039, 0.0690973, 0.0163914),
+        vec3<f32>(0.3292830, 0.9195404, 0.0880133),
+        vec3<f32>(0.0433131, 0.0113623, 0.8955953),
+    );
+    let y = clamp(m * nits, vec3<f32>(0.0), vec3<f32>(u.sig.z)) / 10000.0;
+    let ym = pow(y, vec3<f32>(0.1593017578125));
+    return pow((0.8359375 + 18.8515625 * ym) / (1.0 + 18.6875 * ym), vec3<f32>(78.84375));
+}
+
+// The upscaled picture sharpened, tone mapped, the HUD laid over it and
+// turned into the display's signal: `taa.rs` SHARPEN_SHADER, `fs_tone`,
+// `upscale.rs` BLIT and `present.wgsl` for a picture shown texel for texel.
+@fragment
+fn fs_show(i: VOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(i.pos.xy + u.at.xy));
+    var c: vec3<f32>;
+    if (u.at.z > 0.0) {
+        c = sharpened(p);
+    } else {
+        c = textureLoad(src, p, 0).rgb;
+    }
+    let curve = u.at.w > 0.5;
+    if (curve) {
+        c = tone(c);
+    }
+    let l = hud_at(vec2<f32>(p) + 0.5);
+    if (u.sig.x > 0.5) {
+        // Linear light, the HUD at paper white.
+        if (!curve) {
+            c = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        }
+        let o = max(c, vec3<f32>(0.0)) * l.a + pow(clamp(l.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+        return vec4<f32>(hdr_signal(o), 1.0);
+    }
+    let o = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * l.a + l.rgb;
+    return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

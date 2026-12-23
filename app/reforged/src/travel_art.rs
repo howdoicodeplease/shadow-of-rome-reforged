@@ -35,16 +35,19 @@ pub struct Sheet {
     pub px: Vec<[f32; 4]>,
 }
 
+/// A texel (RGBA8, alpha 0x80 = opaque) as [`Sheet`] keeps it.
+fn premultiplied(t: u32) -> [f32; 4] {
+    let a = ((t >> 24) as f32 / 128.0).min(1.0);
+    let c = |s: u32| ((t >> s) & 0xff) as f32 / 255.0 * a;
+    [c(0), c(8), c(16), a]
+}
+
 impl Sheet {
     fn from(im: &sor_extract::oim::Image) -> Sheet {
         let px = im
             .texels
             .iter()
-            .map(|&t| {
-                let a = ((t >> 24) as f32 / 128.0).min(1.0);
-                let c = |s: u32| ((t >> s) & 0xff) as f32 / 255.0 * a;
-                [c(0), c(8), c(16), a]
-            })
+            .map(|&t| premultiplied(t))
             .collect();
         Sheet { w: im.width, h: im.height, px }
     }
@@ -65,6 +68,9 @@ pub struct Art {
     pub map: Sheet,
     pub lit: Sheet,
     pub labels: Sheet,
+    /// The label sheet enlarged with its names redrawn (crisp text), RGBA8
+    /// with the PS2's alpha (`None`: a language not redrawn).
+    pub crisp: Option<sor_render::font::HiRes>,
     pub bare: Spr,
     /// Lit buildings by place number (0..14).
     pub lits: Vec<Spr>,
@@ -136,7 +142,10 @@ pub fn load(game: &Path, lang: Language) -> Result<Art, String> {
         .find(|p| p.sub == want)
         .or_else(|| oims[1..].iter().find(|p| p.sub == 1))
         .ok_or("no label sheet")?;
-    let labels = sor_extract::oim::decode(&label_part.data).first().map(Sheet::from).ok_or("label sheet empty")?;
+    let sheets = sor_extract::oim::decode(&label_part.data);
+    let label_sheet = sheets.first().ok_or("label sheet empty")?;
+    let labels = Sheet::from(label_sheet);
+    let crisp = sor_render::font::FontSwap::redraw_picture(label_sheet.id, label_sheet.width, label_sheet.height, &label_sheet.texels);
     let lay = anms.first().and_then(|p| parse_anm(&p.data)).ok_or("map layout missing")?;
     let lab = anms.get(1).and_then(|p| parse_anm(&p.data)).ok_or("label layout missing")?;
     if lay.len() <= MAP_PATTERN || lab.len() < LABEL_BASE + LIT {
@@ -149,7 +158,21 @@ pub fn load(game: &Path, lang: Language) -> Result<Art, String> {
     let mut map = map;
     clear_margins(&mut map, &bare);
     tear_ends(&mut map, &bare);
-    Ok(Art { map, lit, labels, bare, lits, names })
+    Ok(Art { map, lit, labels, crisp, bare, lits, names })
+}
+
+impl Art {
+    /// The crisp picture of the label piece `s`: its pixels and size.
+    pub fn crisp_label(&self, s: &Spr) -> Option<Sheet> {
+        let c = self.crisp.as_ref()?;
+        let k = c.width as f32 / self.labels.w as f32;
+        let (u, v, w, h) = ((s.u * k) as u32, (s.v * k) as u32, (s.w * k) as u32, (s.h * k) as u32);
+        if u + w > c.width || v + h > c.height {
+            return None;
+        }
+        let row = |y: u32| ((y * c.width + u) as usize..(y * c.width + u + w) as usize);
+        Some(Sheet { w, h, px: (v..v + h).flat_map(|y| c.texels[row(y)].iter().map(|&t| premultiplied(t))).collect() })
+    }
 }
 
 /// The scroll runs off the PS2 screen at the top and bottom, so its art
@@ -235,6 +258,8 @@ mod tests {
         assert_eq!(art.lits[12], Spr { u: 0.0, v: 248.0, x: 334.0, y: 228.0, w: 56.0, h: 56.0 });
         assert_eq!(art.names[12], vec![Spr { u: 144.0, v: 344.0, x: 297.0, y: 273.0, w: 144.0, h: 56.0 }]);
         assert!(art.names[6].is_empty());
+        let c = art.crisp_label(&art.names[12][0]).expect("a crisp label");
+        assert_eq!((c.w, c.h), (720, 280));
         // The black round the scroll is see-through, the scroll is not.
         assert_eq!(art.map.px[100 * 512 + 2][3], 0.0);
         assert_eq!(art.map.px[200 * 512 + 256][3], 1.0);

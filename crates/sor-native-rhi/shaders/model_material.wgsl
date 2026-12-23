@@ -158,14 +158,18 @@ fn material_shade(i: VOut) -> vec4<f32> {
     // fully on skin, thinner on cloth and gear, never on eyes or teeth.
     let hurt = select(M.extra.z, 0.0, special);
     if (hurt > 0.0) {
-        let nz = blood_noise(uv * 23.0) * 0.6 + blood_noise(uv * 67.0 + vec2(5.3, 1.7)) * 0.4;
-        let edge = 1.0 - 0.55 * hurt;
+        // Smears with ragged edges and fine spots, soaked into the colour
+        // under them (even patches of one red looked like paint).
+        let warp = vec2(blood_noise(uv * 37.0 + vec2(1.9, 8.3)), blood_noise(uv * 37.0 + vec2(6.1, 2.7))) - 0.5;
+        let fine = 1.0 - smoothstep(0.3, 0.8, length(fwidth(uv)) * 190.0);
+        let nz = blood_noise(uv * 17.0 + warp * 1.5) * 0.55
+            + blood_noise(uv * 61.0 + warp * 2.5) * 0.3
+            + mix(0.5, blood_noise(uv * 190.0), fine) * 0.15;
+        let edge = 0.88 - 0.5 * hurt;
         // Not on blades and other metal.
-        let blood = smoothstep(edge, edge + 0.08, nz) * mix(0.5, 1.0, skin) * min(hurt * 3.0, 1.0) * (1.0 - smoothstep(0.2, 0.5, metal));
-        // Darker in the middle of a patch, brighter wet red at its edges.
-        let red = mix(vec3(0.3, 0.025, 0.015), vec3(0.2, 0.01, 0.01), smoothstep(edge + 0.05, edge + 0.3, nz));
-        tc = mix(tc, red, blood * 0.85);
-        rough = mix(rough, 0.32, blood);
+        let blood = smoothstep(edge - 0.03, edge + 0.2, nz) * mix(0.5, 1.0, skin) * min(hurt * 3.0, 1.0) * (1.0 - smoothstep(0.2, 0.5, metal));
+        tc = mix(tc, tc * vec3(0.5, 0.12, 0.1) + vec3(0.05, 0.003, 0.002), blood * 0.95);
+        rough = mix(rough, 0.38, blood);
         sss = sss * (1.0 - 0.7 * blood);
         spec_k *= 1.0 + blood * 0.3;
     }
@@ -176,8 +180,13 @@ fn material_shade(i: VOut) -> vec4<f32> {
     var hair = 0.0;
     var ht = vec3(0.0);
     var strand = 0.5;
-    if (M.extra.w > 0.5 && !special && ns.a < 0.998) {
-        hair = 1.0 - smoothstep(0.97, 0.998, ns.a);
+    let is_hair = select(1.0 - smoothstep(0.97, 0.998, ns.a), 0.0, special);
+    // Dark hair hardly shines: on heads this smooth its gloss would cover
+    // the painted strands. (With fine strands or without.)
+    let dark_hair = is_hair * (1.0 - smoothstep(0.02, 0.1, dot(tc * tc, vec3(0.2126, 0.7152, 0.0722))));
+    spec_k *= 1.0 - 0.9 * dark_hair;
+    if (M.extra.w > 0.5 && is_hair > 0.0) {
+        hair = is_hair;
         let phi = ns.a * (255.0 / 254.0) * 3.14159265;
         let du = vec2(cos(phi), sin(phi));
         let tt = t * du.x + b * du.y;
@@ -254,7 +263,7 @@ fn material_shade(i: VOut) -> vec4<f32> {
                 let c2 = dot(t2, h);
                 let s1 = pow(sqrt(max(1.0 - c1 * c1, 0.0)), 90.0);
                 let s2 = pow(sqrt(max(1.0 - c2 * c2, 0.0)), 22.0);
-                let kk = (vec3(s1 * 0.22) + tc * (s2 * 0.3 * (0.4 + strand))) * smoothstep(0.0, 0.3, n_dot_l);
+                let kk = (vec3(s1 * 0.22 * (1.0 - 0.8 * dark_hair)) + tc * (s2 * 0.3 * (0.4 + strand))) * smoothstep(0.0, 0.3, n_dot_l);
                 sp = mix(sp, kk, hair);
             }
             spec += col * sp;

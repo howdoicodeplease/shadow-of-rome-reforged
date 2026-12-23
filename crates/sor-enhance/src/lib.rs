@@ -682,19 +682,31 @@ pub fn textures(dump: &Path, mods: &Path, tools: &Tools, model: Model, log: &mut
     let mut done = total - todo.len() as u64;
     let mut made = 0u32;
     for batch in todo.chunks(TEX_BATCH) {
-        let (inp, up) = (work.join("in"), work.join("up"));
+        let (inp, up, orig) = (work.join("in"), work.join("up"), work.join("orig"));
         clear_dir(&inp);
         clear_dir(&up);
+        clear_dir(&orig);
         fs::create_dir_all(&inp).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&orig).map_err(|e| e.to_string())?;
         let mut any = false;
         for p in batch {
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            let (w, h, _) = read_png_rgba(p)?;
+            let (w, h, mut rgba) = read_png_rgba(p)?;
             if w < MIN_SIDE || h < MIN_SIDE {
                 fs::write(out.join(format!("{stem}.skip")), b"").map_err(|e| e.to_string())?;
                 continue;
             }
-            fs::copy(p, inp.join(format!("{stem}.png"))).map_err(|e| e.to_string())?;
+            fs::copy(p, orig.join(format!("{stem}.png"))).map_err(|e| e.to_string())?;
+            let to = inp.join(format!("{stem}.png"));
+            if rgba.chunks_exact(4).all(|p| p[3] == 255) {
+                fs::copy(p, to).map_err(|e| e.to_string())?;
+            } else {
+                // Solid for the upscaler, which leaves see-through texels
+                // black; `texture_maps` puts the alpha back. Many of these
+                // are drawn solid and need the colours (`sor_mod::hidden`).
+                rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+                write_png(&to, w, h, png::ColorType::Rgba, &rgba)?;
+            }
             any = true;
         }
         if any {
@@ -707,10 +719,10 @@ pub fn textures(dump: &Path, mods: &Path, tools: &Tools, model: Model, log: &mut
             let results: Vec<Result<(), String>> = std::thread::scope(|s| {
                 let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
                 let per = ups.len().div_ceil(threads).max(1);
-                let (out, inp) = (&out, &inp);
+                let (out, orig) = (&out, &orig);
                 let handles: Vec<_> = ups
                     .chunks(per)
-                    .map(|part| s.spawn(move || part.iter().try_for_each(|p| texture_maps(p, inp, out))))
+                    .map(|part| s.spawn(move || part.iter().try_for_each(|p| texture_maps(p, orig, out))))
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a worker failed".into()))).collect()
             });

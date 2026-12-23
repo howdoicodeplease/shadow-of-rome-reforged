@@ -27,7 +27,10 @@
 #[path = "words.rs"]
 mod words;
 #[path = "hud.rs"]
-mod hud;
+pub(crate) mod hud;
+#[path = "textpic.rs"]
+pub(crate) mod textpic;
+pub(crate) use hud::upscale_bilinear;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -37,7 +40,8 @@ use ab_glyph::{Font, FontRef, PxScale};
 use sor_gs::draw::Command;
 use sor_gs::LocalMemory;
 use sor_gs::regs::psm;
-use sor_gs::tex::Texture;
+use crate::prompts::PromptSet;
+use sor_gs::tex::{Replacement, Texture, TextureReplacer};
 
 /// High-resolution texels per original texel. 8 covers 4K comfortably (the
 /// sheet's texels reach about 5.5 screen pixels there).
@@ -151,6 +155,13 @@ impl<T: Send + Sync + 'static> Made<T> {
     }
 }
 
+/// A picture's copy (`textpic`).
+struct PicCopy {
+    /// The button icons it shows, for a picture that names buttons.
+    set: Option<Option<u64>>,
+    made: Made<HiRes>,
+}
+
 /// Recognises font sheets and keeps their high-resolution copies.
 pub struct FontSwap {
     font: FontRef<'static>,
@@ -160,6 +171,9 @@ pub struct FontSwap {
     title: Option<String>,
     /// Original texture id -> its copy (`None`: not the font sheet).
     cache: HashMap<u64, Made<HiRes>>,
+    /// Pictures with words in them (`textpic`), by texture id and whether
+    /// the copy is of the 16:9 version (`None`: no such picture).
+    pics: HashMap<(u64, bool), Option<PicCopy>>,
     debug: bool,
 }
 
@@ -176,6 +190,7 @@ impl FontSwap {
             chars: charset(),
             title: None,
             cache: HashMap::new(),
+            pics: HashMap::new(),
             debug: std::env::var_os("SOR_FONT_DEBUG").is_some(),
         }
     }
@@ -227,6 +242,64 @@ impl FontSwap {
         }
         let sheet = t.clone();
         self.keep(t.id, Made::start(move || FontSwap::new().build(&sheet)))
+    }
+
+    /// The copy of `t` with its painted words redrawn, if it is one of the
+    /// game's pictures with words (see `textpic`). `wide`: the 16:9 version
+    /// it is drawn with; otherwise a texture pack's copy (`packs`) is used
+    /// for the rest of the picture when there is one. `set`: the button
+    /// icons in use, for a picture that names buttons.
+    pub fn picture(&mut self, t: &Texture, wide: Option<&Arc<Replacement>>, packs: Option<&mut Box<dyn TextureReplacer>>, set: Option<&PromptSet>) -> Option<Arc<HiRes>> {
+        if !matches!(t.tex0.psm(), psm::T8 | psm::T8H | psm::T4 | psm::T4HL | psm::T4HH) {
+            return None;
+        }
+        let key = (t.id, wide.is_some());
+        if let Some(c) = self.pics.get_mut(&key) {
+            let c = c.as_mut()?;
+            if c.set.is_none_or(|s| s == set.map(PromptSet::id)) {
+                return c.made.get();
+            }
+        }
+        if self.pics.len() > 1024 {
+            self.pics.retain(|_, m| m.is_some());
+        }
+        if self.pics.values().flatten().count() > 24 {
+            self.pics.clear();
+        }
+        let Some(pic) = textpic::find(t.id, t.width, t.height, &t.texels) else {
+            self.pics.insert(key, None);
+            return None;
+        };
+        let (base, is_wide) = match (wide, packs) {
+            (Some(w), _) => (Some(w.clone()), true),
+            (None, Some(p)) => {
+                let r = p.replace(t);
+                if r.is_none() && p.pending(t.id) {
+                    // Still being read: ask again next picture.
+                    return None;
+                }
+                (r, false)
+            }
+            (None, None) => (None, false),
+        };
+        if self.debug {
+            eprintln!("font: picture {:016x} at {:#x}, wide {is_wide}", t.id, t.tex0.tbp0());
+        }
+        let shows = pic.has_pads().then(|| set.map(PromptSet::id));
+        let (t, set) = (t.clone(), set.cloned());
+        let mut made = Made::start(move || {
+            let base = base.as_ref().map(|b| textpic::Base { width: b.width, height: b.height, texels: &b.texels, wide: is_wide });
+            Some(textpic::build(pic, t.id, &t.texels, base, set.as_ref()))
+        });
+        let r = made.get();
+        self.pics.insert(key, Some(PicCopy { set: shows, made }));
+        r
+    }
+
+    /// [`Self::picture`] for the PC's own screens: the copy of a picture of
+    /// the game's read from its files, made here and now.
+    pub fn redraw_picture(id: u64, width: u32, height: u32, texels: &[u32]) -> Option<HiRes> {
+        textpic::find(id, width, height, texels).map(|p| textpic::build(p, id, texels, None, None))
     }
 
     /// Remembers a sheet's copy. A full cache drops the textures that have

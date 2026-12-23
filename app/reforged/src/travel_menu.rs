@@ -101,6 +101,8 @@ pub struct TravelMenu {
     patches: VecDeque<Patch>,
     /// The labels' language.
     pub language: Language,
+    /// The place names redrawn sharp (`Display::crisp_text`).
+    pub crisp: bool,
     /// Test pictures: read the art from here instead of the game folder.
     #[cfg(test)]
     art_dir: Option<std::path::PathBuf>,
@@ -144,6 +146,7 @@ impl TravelMenu {
             asked: None,
             patches: VecDeque::new(),
             language: Language::English,
+            crisp: true,
             #[cfg(test)]
             art_dir: None,
             cursor: 0,
@@ -468,6 +471,7 @@ impl TravelMenu {
             cursor: (place.name_no, place.name.clone()),
             glow,
             foot,
+            crisp: self.crisp,
         })
     }
 

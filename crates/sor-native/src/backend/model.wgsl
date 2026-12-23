@@ -225,11 +225,27 @@ fn colour(v: Vertex, m: mat4x4<f32>) -> vec3<f32> {
 // X = nV x H, ST = 0.5 + X.xy * Rate. R = lv columns 0-2, H = lv column 3,
 // Rate = lc[0].x.
 fn light_map_uv(v: Vertex, m: mat4x4<f32>) -> vec2<f32> {
-    let nw = (m * vec4(v.normal, 0.0)).xyz;
+    return shine_uv((m * vec4(v.normal, 0.0)).xyz, P.lv[3].xyz);
+}
+
+fn shine_uv(nw: vec3<f32>, h: vec3<f32>) -> vec2<f32> {
     let nv = (P.lv * vec4(nw, 0.0)).xyz;
-    let h = P.lv[3].xyz;
     let x = vec2(h.y * nv.z - nv.y * h.z, h.z * nv.x - nv.z * h.x);
     return vec2(0.5) + x * P.lc[0].x;
+}
+
+// The same shine over a part whose own material already shines (fx.w 1,
+// fx.xyz the eye), worked out per pixel. The game's half vector takes every
+// point as seen straight ahead, so a flat armour plate has one shine colour
+// all over and flashed white as a whole; from the real view direction the
+// highlight sits on part of the plate and moves across it.
+fn shine_pixel_uv(i: VOut) -> vec2<f32> {
+    let h0 = P.lv[3].xyz;
+    let to_eye = (P.lv * vec4(normalize(P.fx.xyz - i.wq / i.stq.z), 0.0)).xyz;
+    let ahead = vec3(0.0, 0.0, select(-1.0, 1.0, to_eye.z >= 0.0));
+    let l = h0 * (2.0 * dot(h0, ahead)) - ahead * dot(h0, h0);
+    let h = l + to_eye * length(l);
+    return shine_uv(normalize(i.nq), h * (length(h0) / max(length(h), 1e-6)));
 }
 
 // model[15]/[10]: ST = (S.xy - c) / 1024 + k * nW.xy, S the screen
@@ -241,6 +257,13 @@ fn screen_uv(v: Vertex, m: mat4x4<f32>, pw: vec3<f32>) -> vec2<f32> {
     return (sq - P.fx.xy) * (1.0 / 1024.0) + nw.xy * P.fx.z;
 }
 
+// Whether the draw is indexed (sor-native-rhi `indexed.rs`): `vi` is then
+// the vertex itself, and nothing of the draw is rejected or clipped. Always
+// false but in `model_wgsl_rhi`'s copy.
+fn indexed() -> bool {
+    return false;
+}
+
 // Programs 0..4 take three invocations per triangle. The clipping
 // programs (5: model[3], 6: model[4] with the back-face test) take nine:
 // up to three fan triangles of the triangle's visible piece
@@ -249,12 +272,20 @@ fn screen_uv(v: Vertex, m: mat4x4<f32>, pw: vec3<f32>) -> vec2<f32> {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let prog = P.flags.x;
-    let clip = prog == 5u || prog == 6u || prog == 8u;
+    let own = indexed();
+    let clip = !own && (prog == 5u || prog == 6u || prog == 8u);
     var per = 3u;
     if (clip) { per = 9u; }
     let tri = vi / per;
-    let sub = (vi % per) / 3u;
-    let corner = vi % 3u;
+    var sub = (vi % per) / 3u;
+    var corner = vi % 3u;
+    // The corners worked out: all three, or an indexed draw's one.
+    var corners = 3u;
+    if (own) {
+        sub = 0u;
+        corner = 0u;
+        corners = 1u;
+    }
     let reject = prog == 0u || (prog >= 2u && prog <= 4u) || prog == 7u || prog >= 9u;
     let cull = prog == 2u || prog == 6u || prog == 12u;
     var recs: array<Rec, 3>;
@@ -262,8 +293,12 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     var flags: array<u32, 3>;
     var last_h = 0u;
     var mask_out = false;
-    for (var c = 0u; c < 3u; c++) {
-        let v = verts[tris[tri * 3u + c]];
+    for (var c = 0u; c < corners; c++) {
+        var at = vi;
+        if (!own) {
+            at = tris[tri * 3u + c];
+        }
+        let v = verts[at];
         let m = skin(v);
         let pw = (m * vec4(v.pos, 1.0)).xyz;
         recs[c].k = P.wc * vec4(pw, 1.0);
@@ -280,7 +315,9 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
         if (prog == 11u && c == 2u && (bitcast<u32>(dot(P.fx, vec4(pw, 1.0))) >> 31u) != 0u) {
             mask_out = true;
         }
-        flags[c] = clip_flags(recs[c].k);
+        if (!own) {
+            flags[c] = clip_flags(recs[c].k);
+        }
         last_h = v.h;
         // Colour and motion only where they are used: this corner, or all
         // three for a clipped piece.
@@ -359,7 +396,11 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
 fn shade(i: VOut) -> vec4<f32> {
     var c = i.color; // 0..255, alpha 0..128 = 0..1
     if (P.flags.y != 0u) {
-        let t = textureSample(tex, samp, i.stq.xy / i.stq.z) * 255.0;
+        var st = i.stq.xy / i.stq.z;
+        if (P.fx.w == 1.0 && (P.flags.x == 7u || P.flags.x == 8u || P.flags.x == 12u)) {
+            st = shine_pixel_uv(i);
+        }
+        let t = textureSample(tex, samp, st) * 255.0;
         let tfx = P.flags.z;
         if (tfx == 0u) { // MODULATE
             let rgb = min(t.rgb * c.rgb / 128.0, vec3(255.0));

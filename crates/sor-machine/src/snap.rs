@@ -24,7 +24,7 @@ use sor_platform::Platform;
 use sor_platform::snapshot::{Reader, SnapError, Writer};
 use sor_ps2::Ps2F32;
 
-use crate::{describe, guest_thread, Boot, RunState, Sched, Start, HOST_STACK};
+use crate::{describe, fibers, Boot, RunState, Sched, Start};
 
 /// File magic and layout version.
 const MAGIC: &[u8; 8] = b"SORSNAP\0";
@@ -244,9 +244,9 @@ impl Boot {
             if t.status == ThreadStatus::Dormant {
                 continue;
             }
-            // A thread whose host thread was never started (or was started
+            // A thread whose fiber was never started (or was started
             // for an older run of it) starts at its entry, as it would.
-            let started = host_threads.get(&tid).is_some_and(|(g, _)| *g == t.generation);
+            let started = host_threads.get(&tid).is_some_and(|g| *g == t.generation);
             if !started {
                 continue;
             }
@@ -423,18 +423,17 @@ impl Boot {
         Ok(())
     }
 
-    /// Ends every guest host thread and starts one per parked chain, each
+    /// Ends every guest thread's fiber and starts one per parked chain, each
     /// rebuilding its chain through the resume variants (snapshot loads
     /// and rewinds).
     pub(crate) fn respawn(&mut self, chains: Vec<(i32, Parked)>) {
-        // Fresh scheduler: the old guest host threads are told to end and
-        // can no longer touch anything this run uses.
-        for (_, (_, tx)) in self.sched.threads.lock().expect("thread table").drain() {
-            let _ = tx.send(crate::Msg::Die);
-        }
+        // Fresh scheduler: the old fibers are told to end (on their own host
+        // thread) and can no longer touch anything this run uses.
+        let _ = self.sched.guests.send(fibers::Order::End);
         let (htx, hrx) = channel();
         let sched = Arc::new(Sched {
             threads: Mutex::new(HashMap::new()),
+            guests: fibers::start(),
             host: htx,
             status: self.sched.status.clone(),
             lenient: self.sched.lenient,
@@ -445,20 +444,15 @@ impl Boot {
         let mut threads = sched.threads.lock().expect("thread table");
         for (tid, p) in chains {
             let gen = p.gen;
-            let (tx, rx) = channel();
-            let s = Arc::clone(&sched);
             let p = Arc::new(p);
             // Parked from the start (a rewind point taken before the
             // thread's own first turn must see this chain, not a gap).
             if std::env::var("SOR_PENDING_CHAIN").as_deref() != Ok("0") {
                 sched.parked.lock().expect("parked").insert(tid, Parked { gen, ..(*p).clone() });
             }
-            std::thread::Builder::new()
-                .name(format!("guest-{tid}"))
-                .stack_size(HOST_STACK)
-                .spawn(move || guest_thread(s, tid, gen, rx, Start::Resume(p)))
-                .expect("spawn guest thread");
-            threads.insert(tid, (gen, tx));
+            let start = Start::Resume(p);
+            let _ = sched.guests.send(fibers::Order::Start { sched: Arc::clone(&sched), tid, gen, start });
+            threads.insert(tid, gen);
         }
     }
 }

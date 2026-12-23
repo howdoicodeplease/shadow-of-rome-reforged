@@ -406,9 +406,13 @@ fn main() {
     if std::env::var("BOOT_SHOT_HUD_ART").as_deref() == Ok("1") {
         settings.hud_art = true;
     }
-    // BOOT_SHOT_CRISP=1: crisp text (fonts redrawn at screen size).
-    if std::env::var("BOOT_SHOT_CRISP").as_deref() == Ok("1") {
-        settings.crisp_text = true;
+    // BOOT_SHOT_CRISP=0: the game's own text (crisp text is the default).
+    if std::env::var("BOOT_SHOT_CRISP").as_deref() == Ok("0") {
+        settings.crisp_text = false;
+    }
+    // BOOT_SHOT_ITEMS=0: the game's own item pictures and coin.
+    if std::env::var("BOOT_SHOT_ITEMS").as_deref() == Ok("0") {
+        settings.item_art = false;
     }
     // BOOT_SHOT_UPSCALE=1: FSR 1 at Performance (half size), as an
     // upscaler on the PC (needs --display and SOR_PC_FRAME=1).
@@ -472,7 +476,7 @@ fn main() {
         r.set_prompts(match prompts.as_deref() {
             None => None,
             Some("ps") => Some(PromptSet::playstation()),
-            Some("kb") => Some(PromptSet { cross: k("Space"), circle: k("Z"), square: Prompt::Mouse(0), triangle: Prompt::Mouse(1), start: k("Esc"), r2: k("R"), title: "Press Enter".into() }),
+            Some("kb") => Some(PromptSet { cross: k("Space"), circle: k("Z"), square: Prompt::Mouse(0), triangle: Prompt::Mouse(1), start: k("Esc"), r2: k("R"), l1: k("Q"), r1: k("Shift"), title: "Press Enter".into() }),
             Some("xbox") => Some(PromptSet {
                 cross: f("A", [118, 196, 92]),
                 circle: f("A", [118, 196, 92]),
@@ -480,6 +484,8 @@ fn main() {
                 triangle: f("B", [232, 92, 82]),
                 start: Prompt::Tab("Menu".into()),
                 r2: Prompt::Tab("RT".into()),
+                l1: Prompt::Tab("LB".into()),
+                r1: Prompt::Tab("RB".into()),
                 title: "Press Menu".into(),
             }),
             Some(o) => panic!("--prompts kb|ps|xbox, not {o}"),

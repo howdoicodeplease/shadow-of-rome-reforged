@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+mod fibers;
 pub mod blood_limit;
 pub mod slow_parts;
 pub mod fades;
@@ -183,6 +184,14 @@ pub struct Machine {
     /// follow camera with a free orbit around the player; the host sets
     /// this tick's turn in it. `None` keeps the original camera.
     pub orbit: Option<OrbitIn>,
+    /// Several copies of the game keep in step (online): the camera goes
+    /// only by what is in the game's memory.
+    pub camera_shared: bool,
+    /// Tests: the orbit camera's view turned on the spot by this many
+    /// radians (the place it looks from stays the same).
+    pub look_aside: Option<f32>,
+    /// Where it looks from and to since the test began.
+    look_from: Option<([f32; 3], [f32; 3])>,
     /// The orbit's own state while it has the camera.
     pub orbit_state: Option<OrbitState>,
     /// PC first-person mode (needs `orbit`): the camera sits at the
@@ -478,6 +487,13 @@ const ORBIT_MIN_REACH: f32 = 40.0;
 /// above.
 const ORBIT_WALL_SKIN: f32 = 6.0;
 
+/// Whether the orbit camera keeps out of the walls and posts as they are
+/// drawn, not only the game's own (`SOR_ORBIT_DRAWN=0`: as before).
+fn orbit_drawn_walls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_ORBIT_DRAWN").map_or(true, |v| v != "0"))
+}
+
 /// Whether the orbit camera always stays on the player's side of a wall
 /// (`SOR_ORBIT_WALL=0`: the old way, which could end up behind it).
 fn orbit_wall_keep() -> bool {
@@ -577,6 +593,9 @@ impl Machine {
             movie_quiet: u32::MAX,
             cam_mouse: None,
             orbit: None,
+            camera_shared: false,
+            look_aside: None,
+            look_from: None,
             orbit_state: None,
             first_person: false,
             lock_watch: false,
@@ -802,8 +821,10 @@ fn quiet_killed_threads() {
 }
 
 struct Sched {
-    /// Host thread for each guest thread id: (start generation, sender).
-    threads: Mutex<HashMap<i32, (u32, Sender<Msg>)>>,
+    /// The guest threads started so far: id and start generation.
+    threads: Mutex<HashMap<i32, u32>>,
+    /// The host thread that runs them all ([`fibers`]).
+    guests: Sender<fibers::Order>,
     host: Sender<HostMsg>,
     status: StatusTable,
     /// Return 0 from unported calls instead of stopping.
@@ -821,12 +842,13 @@ fn frame_top(tid: i32) -> u32 {
 const FRAME_BANDS: u32 = FRAME_REGION / 0x1_0000;
 
 /// One host thread's view of the machine: the [`Guest`] ported code runs on.
-struct Ctx {
+struct Ctx<'t> {
     m: Option<Box<Machine>>,
     tid: i32,
-    rx: Option<Receiver<Msg>>,
+    /// How a guest thread waits for its next turn (none on the host loop).
+    turn: Option<&'t fibers::Turn>,
     sched: Arc<Sched>,
-    /// Interrupt handlers running on this host thread.
+    /// Interrupt handlers running in this guest thread (or on the host loop).
     in_handler: u32,
     /// Loads since this thread last stored or called anything.
     quiet_reads: u32,
@@ -863,7 +885,7 @@ const SPIN_READS: u32 = 200_000;
 /// tick).
 const SYS_VSYNC_FLAG: u32 = 0x004e_a140;
 
-impl Ctx {
+impl Ctx<'_> {
     fn backtrace(&self) -> String {
         let calls: Vec<_> = self.stack.iter().rev().take(40).map(|(a, _)| format!("    {}", describe(*a))).collect();
         calls.join("\n")
@@ -881,25 +903,42 @@ impl Ctx {
     /// resumed the main thread inside `classTASK::manager` while it really
     /// waited at the VSync spin, and ended a frame behind).
     fn register(&mut self) {
-        if self.tid != 0 {
-            let p = match &self.pending {
-                Some(r) => snap::Parked { gen: self.gen, ..(**r).clone() },
-                None => {
-                    let (frames, args) = self.stack.iter().copied().unzip();
-                    snap::Parked { gen: self.gen, frames, args, park: self.park }
-                }
-            };
-            self.sched.parked.lock().expect("parked").insert(self.tid, p);
+        if self.tid == 0 {
+            return;
+        }
+        let mut parked = self.sched.parked.lock().expect("parked");
+        // In place of the last one, in its memory (this runs at every pass).
+        let p = parked.entry(self.tid).or_insert_with(|| snap::Parked { gen: self.gen, frames: Vec::new(), args: Vec::new(), park: self.park });
+        p.gen = self.gen;
+        p.frames.clear();
+        p.args.clear();
+        match &self.pending {
+            Some(r) => {
+                p.frames.extend_from_slice(&r.frames);
+                p.args.extend_from_slice(&r.args);
+                p.park = r.park;
+            }
+            None => {
+                p.frames.extend(self.stack.iter().map(|c| c.0));
+                p.args.extend(self.stack.iter().map(|c| c.1));
+                p.park = self.park;
+            }
         }
     }
 
     /// Blocks until this thread is given the machine again (call
     /// [`Self::register`] before giving it away).
     fn wait_turn(&mut self) {
-        let rx = self.rx.as_ref().expect("guest thread has a receiver");
-        match recv_soon(rx) {
-            Ok(Msg::Run(m)) => self.m = Some(m),
-            Ok(Msg::Die) | Err(_) => {
+        let turn = self.turn.expect("a guest thread waits");
+        let msg = turn.suspend(());
+        self.take_turn(msg);
+    }
+
+    /// A turn: the machine, or the end of this thread.
+    fn take_turn(&mut self, msg: Msg) {
+        match msg {
+            Msg::Run(m) => self.m = Some(m),
+            Msg::Die => {
                 let mut p = self.sched.parked.lock().expect("parked");
                 if p.get(&self.tid).is_some_and(|e| e.gen == self.gen) {
                     p.remove(&self.tid);
@@ -910,8 +949,8 @@ impl Ctx {
         }
     }
 
-    /// Hands the machine to guest thread `tid`, starting a host thread for
-    /// it if this is a new start.
+    /// Hands the machine to guest thread `tid`, starting its fiber if
+    /// this is a new start.
     fn send_to(&mut self, tid: i32) {
         let m = self.m.take().expect("machine held");
         hand_to(&self.sched, m, tid);
@@ -975,8 +1014,8 @@ impl Ctx {
 }
 
 /// Waits for the next message, spinning briefly first: the machine passes
-/// between guest threads ~10 times a frame and usually comes back within
-/// microseconds, so a short spin saves the sleep/wake round trip through the
+/// between the host loop and the guest threads twice a frame or more, and
+/// often comes back within microseconds, so a short spin saves the sleep/wake round trip through the
 /// OS (slow to wake a parked core, notably on Windows). Same messages in
 /// the same order as `recv`; only the waiting differs.
 fn recv_soon<T>(rx: &Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
@@ -1012,7 +1051,7 @@ fn recv_waiting(rx: &Receiver<HostMsg>, waiting: &mut dyn FnMut()) -> Result<Hos
     }
 }
 
-/// Gives the machine to guest thread `tid` (host thread started on demand).
+/// Gives the machine to guest thread `tid` (its fiber started on demand).
 fn hand_to(sched: &Arc<Sched>, m: Box<Machine>, tid: i32) {
     let t = m
         .plat
@@ -1020,30 +1059,15 @@ fn hand_to(sched: &Arc<Sched>, m: Box<Machine>, tid: i32) {
         .thread(tid)
         .expect("scheduled thread exists");
     let (gen, entry, arg) = (t.generation, t.param.entry, t.arg);
-    let mut threads = sched.threads.lock().expect("thread table");
-    let fresh = match threads.get(&tid) {
-        Some((g, _)) => *g != gen,
-        None => true,
-    };
+    let fresh = sched.threads.lock().expect("thread table").insert(tid, gen) != Some(gen);
     if fresh {
-        if let Some((_, old)) = threads.remove(&tid) {
-            let _ = old.send(Msg::Die);
-        }
-        let (tx, rx) = channel();
-        let s = Arc::clone(sched);
-        std::thread::Builder::new()
-            .name(format!("guest-{tid}"))
-            .stack_size(HOST_STACK)
-            .spawn(move || guest_thread(s, tid, gen, rx, Start::Entry(entry, arg)))
-            .expect("spawn guest thread");
-        threads.insert(tid, (gen, tx));
+        let start = Start::Entry(entry, arg);
+        let _ = sched.guests.send(fibers::Order::Start { sched: Arc::clone(sched), tid, gen, start });
     }
-    let tx = threads.get(&tid).expect("inserted").1.clone();
-    drop(threads);
-    let _ = tx.send(Msg::Run(m));
+    let _ = sched.guests.send(fibers::Order::Run(m, tid));
 }
 
-/// How a guest thread's host thread begins.
+/// How a guest thread's fiber begins.
 pub(crate) enum Start {
     /// At the thread's entry (`main` for the main thread).
     Entry(u32, u32),
@@ -1051,14 +1075,14 @@ pub(crate) enum Start {
     Resume(Arc<snap::Parked>),
 }
 
-/// Body of a guest thread's host thread.
-fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, rx: Receiver<Msg>, start: Start) {
+/// Body of a guest thread's fiber, from its first turn (`first`).
+fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, turn: &fibers::Turn, first: Msg, start: Start) {
     sor_sim::rt::set_frame_region(frame_top(tid), FRAME_BANDS);
     sor_sim::rt::set_loop_budget(u64::MAX);
     let mut ctx = Ctx {
         m: None,
         tid,
-        rx: Some(rx),
+        turn: Some(turn),
         sched: Arc::clone(&sched),
         in_handler: 0,
         quiet_reads: 0,
@@ -1075,8 +1099,7 @@ fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, rx: Receiver<Msg>, start:
         },
     };
     let r = panic::catch_unwind(AssertUnwindSafe(|| {
-        ctx.register();
-        ctx.wait_turn();
+        ctx.take_turn(first);
         ctx.park = snap::Park::Other;
         let (entry, arg) = match start {
             Start::Entry(entry, arg) => (entry, arg),
@@ -1132,7 +1155,7 @@ fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, rx: Receiver<Msg>, start:
     }
 }
 
-impl Ctx {
+impl Ctx<'_> {
     /// Snapshot resume: runs level `n` of the parked chain (see
     /// [`sor_sim::resume`]) and returns what its parked call returned.
     fn resume_level(&mut self) -> (u64, Ps2F32) {
@@ -1159,7 +1182,7 @@ impl Ctx {
     }
 }
 
-impl Guest for Ctx {
+impl Guest for Ctx<'_> {
     fn resume_next(&mut self) -> (u64, Ps2F32) {
         self.resume_level()
     }
@@ -1271,7 +1294,7 @@ impl Guest for Ctx {
     }
 }
 
-impl hooks::HookHost for Ctx {
+impl hooks::HookHost for Ctx<'_> {
     fn take_machine(&mut self) -> Box<Machine> {
         self.m.take().expect("machine held by the running guest thread")
     }
@@ -1280,7 +1303,7 @@ impl hooks::HookHost for Ctx {
     }
 }
 
-impl Ctx {
+impl Ctx<'_> {
     /// A call to a hooked address: the hooks' `before`, the call (unless a
     /// hook answered it), then their `after` (see [`hooks`]).
     fn call_hooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
@@ -1451,7 +1474,7 @@ impl Ctx {
     }
 }
 
-impl Ctx {
+impl Ctx<'_> {
     /// Native renderer: before a call. True when a capture is running, so
     /// [`Ctx::native_end`] must see the return.
     fn native_begin(&mut self, addr: u32, int: &[u64]) -> bool {
@@ -1543,9 +1566,10 @@ impl Ctx {
         if let (Some(t), Some(sys)) = (t_built, system) {
             slow_parts::add(sys.name(), t.elapsed());
         }
+        let area = self.read_u16(ORBIT_AREA_NO);
         self.quiet_reads = quiet;
         if let Some(c) = self.m().native.as_mut() {
-            c.end_built(addr, dma, built, uploads);
+            c.end_built(addr, dma, built, uploads, area);
         }
         self.native_elide();
     }
@@ -1772,7 +1796,14 @@ impl Ctx {
         } else {
             reach + (limit - reach) * 0.07
         };
-        let reach = reach.min(hard);
+        let mut reach = reach.min(hard);
+        // The game's walls are simpler than the ones drawn: out of thin
+        // posts and corners, too.
+        if !self.m().camera_shared && orbit_drawn_walls() {
+            if let Some(c) = &self.m().native {
+                reach = c.walls.reach(area, t, back.map(|v| -v), side, reach, ORBIT_MIN_REACH.min(reach));
+            }
+        }
         let st = self.m().orbit_state.as_mut().expect("orbit state");
         st.reach = reach;
         let mut p = at(reach, 0.0);
@@ -1786,6 +1817,12 @@ impl Ctx {
                 p = e;
                 t = [e[0] + d[0] * 100.0, e[1] + d[1] * 100.0, e[2] + d[2] * 100.0];
             }
+        }
+        if let Some(aside) = self.m().look_aside {
+            (p, t) = *self.m().look_from.get_or_insert((p, t));
+            let (s, c) = aside.sin_cos();
+            let v = [t[0] - p[0], t[2] - p[2]];
+            t = [p[0] + v[0] * c + v[1] * s, t[1], p[2] - v[0] * s + v[1] * c];
         }
         let fov_y = f32::from_bits(self.read_u32(cam.wrapping_add(0x3c)));
         let m = self.m();
@@ -2601,6 +2638,7 @@ impl Boot {
         let (htx, hrx) = channel();
         let sched = Arc::new(Sched {
             threads: Mutex::new(HashMap::new()),
+            guests: fibers::start(),
             host: htx,
             status: opts
                 .port_status
@@ -2651,6 +2689,8 @@ impl Boot {
             m: None,
             sched: Arc::new(Sched {
                 threads: Mutex::new(HashMap::new()),
+                // It never runs a frame: no thread behind it.
+                guests: channel().0,
                 host,
                 status: Default::default(),
                 lenient: self.sched.lenient,
@@ -2673,7 +2713,7 @@ impl Boot {
             let mut ctx = Ctx {
                 m: Some(m),
                 tid: 0,
-                rx: None,
+                turn: None,
                 sched: Arc::clone(&self.sched),
                 in_handler: 1,
                 quiet_reads: 0,
