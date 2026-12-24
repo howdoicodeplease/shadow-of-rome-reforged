@@ -64,3 +64,44 @@ impl DeviceExt for Device {
         tex
     }
 }
+
+/// An upload chunk to go on with after `cur`: one only the ring holds, so
+/// the GPU has read its uploads. `cur` itself is passed over, not taken as
+/// the answer: on DX12 a finished `cur` in front of the other free chunks
+/// once hid them, so the ring grew by a chunk every other turn, for good.
+pub(crate) fn free_chunk<B>(chunks: &[std::sync::Arc<B>], cur: Option<usize>) -> Option<usize> {
+    (0..chunks.len()).find(|&i| Some(i) != cur && std::sync::Arc::strong_count(&chunks[i]) == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::free_chunk;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    /// Turns the ring as `reserve` does, with the uploads of the last
+    /// `busy` turns not read yet. Returns how many chunks it needed.
+    fn turns(busy: usize) -> usize {
+        let (mut chunks, mut cur, mut held) = (Vec::new(), None, VecDeque::new());
+        for _ in 0..1000 {
+            let i = free_chunk(&chunks, cur).unwrap_or_else(|| {
+                chunks.push(Arc::new(()));
+                chunks.len() - 1
+            });
+            assert_ne!(cur, Some(i));
+            cur = Some(i);
+            held.push_back(chunks[i].clone());
+            while held.len() > busy {
+                held.pop_front();
+            }
+        }
+        chunks.len()
+    }
+
+    #[test]
+    fn upload_ring_stays_small() {
+        assert_eq!(turns(0), 2);
+        assert_eq!(turns(1), 2);
+        assert_eq!(turns(5), 6);
+    }
+}

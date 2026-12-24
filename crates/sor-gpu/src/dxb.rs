@@ -342,10 +342,7 @@ impl Shared {
         let (i, at) = match ring.cur {
             Some((i, at)) if fits(at) => (i, at.next_multiple_of(g::PLACE_ALIGN)),
             _ => {
-                // A chunk only the ring holds: its uploads have run.
-                let free = ring.chunks.iter().position(|c| Arc::strong_count(c) == 1);
-                let cur = ring.cur.map(|c| c.0);
-                let i = match free.filter(|&f| Some(f) != cur) {
+                let i = match crate::util::free_chunk(&ring.chunks, ring.cur.map(|c| c.0)) {
                     Some(f) => f,
                     None => {
                         let b = ok(g::Buffer::new(&self.ctx, RING_CHUNK, g::BufferHeap::Upload, false, "staging ring"), "staging ring");

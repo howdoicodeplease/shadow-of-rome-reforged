@@ -222,9 +222,7 @@ impl Shared {
             let mut ring = self.ring.lock().unwrap();
             let next = ring.cur.map(|(i, at)| (i, at.next_multiple_of(256))).filter(|&(_, at)| at + n <= RING_CHUNK);
             let (i, at) = next.unwrap_or_else(|| {
-                let cur = ring.cur.map(|c| c.0);
-                // A chunk only the ring holds: the GPU has read its uploads.
-                let free = (0..ring.chunks.len()).find(|&i| Some(i) != cur && Arc::strong_count(&ring.chunks[i]) == 1);
+                let free = util::free_chunk(&ring.chunks, ring.cur.map(|c| c.0));
                 std::sync::atomic::fence(Ordering::Acquire);
                 let i = free.unwrap_or_else(|| {
                     ring.chunks.push(make(RING_CHUNK));
