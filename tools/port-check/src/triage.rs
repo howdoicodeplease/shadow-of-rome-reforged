@@ -830,6 +830,18 @@ impl Sources {
     }
 }
 
+/// The file (with `/` between folders) and line of a frame's place:
+/// `file:line:column`, or `file:line` on Windows, which knows no columns.
+fn file_line(place: &str) -> Option<(String, u32)> {
+    let (rest, last) = place.rsplit_once(':')?;
+    let last: u32 = last.parse().ok()?;
+    let (file, line) = match rest.rsplit_once(':').map(|(f, l)| (f, l.parse())) {
+        Some((f, Ok(line))) => (f, line),
+        _ => (rest, last),
+    };
+    Some((file.replace('\\', "/"), line))
+}
+
 /// (function, file, line) frames from a std backtrace's text.
 fn parse_backtrace(text: &str) -> Vec<(String, String, u32)> {
     let mut out = Vec::new();
@@ -838,12 +850,8 @@ fn parse_backtrace(text: &str) -> Vec<(String, String, u32)> {
         let t = l.trim();
         if let Some(rest) = t.strip_prefix("at ") {
             if let Some(f) = func.take() {
-                let mut parts = rest.rsplitn(3, ':');
-                let _col = parts.next();
-                let line = parts.next().and_then(|x| x.parse().ok());
-                let file = parts.next();
-                if let (Some(file), Some(line)) = (file, line) {
-                    out.push((f, file.to_string(), line));
+                if let Some((file, line)) = file_line(rest) {
+                    out.push((f, file, line));
                 }
             }
         } else if let Some((_, f)) = t.split_once(": ") {
@@ -1723,4 +1731,18 @@ pub fn install_panic_hook() {
             prev(info);
         }
     }));
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::file_line;
+
+    #[test]
+    fn places_with_and_without_a_column() {
+        let at = |s| file_line(s);
+        assert_eq!(at("/w/tests/triage.rs:32:5"), Some(("/w/tests/triage.rs".into(), 32)));
+        assert_eq!(at(r"D:\w\tests\triage.rs:32"), Some(("D:/w/tests/triage.rs".into(), 32)));
+        assert_eq!(at(r".\tests\triage.rs:32"), Some(("./tests/triage.rs".into(), 32)));
+        assert_eq!(at("no line"), None);
+    }
 }
