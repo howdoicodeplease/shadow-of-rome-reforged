@@ -75,7 +75,7 @@ fn person(id: u32, part: u32, mesh: MeshKey, program: ModelProgram, turn: f32, a
         part: PartKey { instance: id, part },
         mesh,
         program,
-        joints: vec![j, put(turn + 0.1, at)],
+        joints: vec![j, put(turn + 0.1, at)].into(),
         camera: camera(),
         lights: ModelLights { lv, lc },
         alpha: 0x80,

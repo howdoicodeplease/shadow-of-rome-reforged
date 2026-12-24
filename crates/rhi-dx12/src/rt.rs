@@ -176,6 +176,13 @@ pub fn uses_ray_query(module: &naga::Module) -> bool {
         .any(|(_, t)| matches!(t.inner, naga::TypeInner::RayQuery { .. } | naga::TypeInner::AccelerationStructure { .. }))
 }
 
+/// `SOR_RT_SHADER_GUARDS=1`: naga's own checks around every ray and loop of
+/// the ray tracing shaders, as before (for comparing).
+pub fn shader_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_SHADER_GUARDS").as_deref() == Ok("1"))
+}
+
 /// HLSL for one entry point, from `module` pruned to that entry point.
 /// Same options as [`crate::shader::wgsl_to_hlsl`] (so the same registers).
 pub fn entry_hlsl(module: &naga::Module, stage: Stage, entry: &str, model: Model) -> Result<Hlsl, String> {
@@ -185,10 +192,17 @@ pub fn entry_hlsl(module: &naga::Module, stage: Stage, entry: &str, model: Model
     m.entry_points = vec![ep];
     naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
     let info = validate(&m).map_err(|e| format!("{e:?}"))?;
+    // Written for shaders nobody has read: every ray checked, every call on
+    // a ray query and every turn of a loop counted. `trace` in
+    // `rt_trace.wgsl` makes sure of its rays itself, and its query is always
+    // begun before it is used.
+    let guards = shader_guards() || !uses_ray_query(&m);
     let options = naga::back::hlsl::Options {
         shader_model: naga_model(model),
         fake_missing_bindings: true,
         immediates_target: Some(naga::back::hlsl::BindTarget { space: IMMEDIATES_SPACE, register: 0, ..Default::default() }),
+        ray_query_initialization_tracking: guards,
+        force_loop_bounding: guards,
         ..Default::default()
     };
     let pipeline = naga::back::hlsl::PipelineOptions { entry_point: Some((naga_stage(stage), entry.to_string())), multisampled: false };
@@ -598,6 +612,26 @@ mod win {
         }
     }
 
+    /// [`build_flags`] of a structure that is updated between builds.
+    pub fn refit_flags() -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+    }
+
+    /// Records an update in place: `inputs` as at the last build (with
+    /// [`refit_flags`]) but for the vertices.
+    pub fn update(list: &ID3D12GraphicsCommandList4, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, at: u64, scratch: u64) {
+        let mut inputs = *inputs;
+        inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: at,
+            Inputs: inputs,
+            SourceAccelerationStructureData: at,
+            ScratchAccelerationStructureData: scratch,
+        };
+        // SAFETY: as for `build`; source and destination may be the same.
+        unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
+    }
+
     /// Inputs of a one-geometry BLAS build. `geometry` must outlive every
     /// use of the result.
     pub fn blas_inputs(geometry: &D3D12_RAYTRACING_GEOMETRY_DESC, flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
@@ -607,6 +641,18 @@ mod win {
             NumDescs: 1,
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometry },
+        }
+    }
+
+    /// [`blas_inputs`] over several geometries. `geometries` must outlive
+    /// every use of the result.
+    pub fn blas_inputs_of(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC], flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: flags,
+            NumDescs: geometries.len() as u32,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometries.as_ptr() },
         }
     }
 
@@ -865,7 +911,12 @@ mod tests {
                 false,
             ),
             (
-                format!("{PBR}\n{}", b("pt_game.wgsl")),
+                format!("{}\n{}", b("pt_match.wgsl"), b("rr_up.wgsl")),
+                vec![(Stage::Vertex, "vs_rr"), (Stage::Fragment, "fs_guides"), (Stage::Fragment, "fs_colour"), (Stage::Fragment, "fs_show"), (Stage::Fragment, "fs_back"), (Stage::Compute, "cs_stand_in")],
+                false,
+            ),
+            (
+                format!("{PBR}\n{}\n{}", b("pt_match.wgsl"), b("pt_game.wgsl")),
                 vec![(Stage::Vertex, "vs_pt"), (Stage::Fragment, "fs_pt"), (Stage::Fragment, "fs_pt_solid"), (Stage::Fragment, "fs_pt_blend"), (Stage::Vertex, "vs_pt_full"), (Stage::Fragment, "fs_pt_comp")],
                 false,
             ),

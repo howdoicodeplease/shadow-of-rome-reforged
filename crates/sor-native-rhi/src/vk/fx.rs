@@ -64,6 +64,12 @@ impl FxState {
                         count: 1,
                         stages: vk::ShaderStageFlags::FRAGMENT,
                     },
+                    rhi_vk::pipeline::Binding {
+                        binding: 2,
+                        kind: vk::DescriptorType::SAMPLED_IMAGE,
+                        count: 1,
+                        stages: vk::ShaderStageFlags::FRAGMENT,
+                    },
                 ],
             )?,
             decal: None,
@@ -262,18 +268,24 @@ impl VkNative {
                     None => continue,
                 },
             };
+            let view2 = match r.tex2 {
+                Tex::Native(k) => self.textures.get(&k).map_or(self.dummy.view, |i| i.view),
+                Tex::Dummy => self.dummy.view,
+            };
             let verts = &prepared.decal_vertices[r.verts];
             let vb = self.slots[self.cur].arena.alloc(ctx, bytemuck::cast_slice(verts));
             let set0 = self.alloc_set(Kind3::FxDecal);
             let set1 = self.alloc_set(Kind3::Tex);
-            let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(&r.params));
+            let params = r.uniform();
+            let u = self.slots[self.cur].arena.alloc(ctx, &params);
             w.bufs.push((
                 set0,
                 0,
                 vk::DescriptorType::UNIFORM_BUFFER,
-                vk::DescriptorBufferInfo { buffer: u.0, offset: u.1, range: std::mem::size_of_val(&r.params) as u64 },
+                vk::DescriptorBufferInfo { buffer: u.0, offset: u.1, range: params.len() as u64 },
             ));
             w.raw_imgs.push((set0, 1, depth_view));
+            w.raw_imgs.push((set0, 2, view2));
             w.imgs.push((set1, view, self.samplers[r.sampler]));
             out.push(Draw {
                 mat: None,

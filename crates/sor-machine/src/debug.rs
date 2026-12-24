@@ -548,6 +548,35 @@ pub fn message(m: &mut Machine, list: u32, no: u32) -> Option<String> {
     crate::pctext::message_text(&mut g, MESSAGE, list, no)
 }
 
+/// Puts player 1 next to a standing gladiator (one of `foes`, if given),
+/// facing them, on another side of them each `turn` (one may be a wall).
+pub fn hunt(m: &mut crate::Machine, foes: Option<&[u32]>, turn: u64) {
+    let (dx, dz, dir) = [(50.0, 0.0, -1024i16), (0.0, 50.0, 2048), (-50.0, 0.0, 1024), (0.0, -50.0, 0)][(turn % 4) as usize];
+    let rd = |m: &mut crate::Machine, a: u32| (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
+    let p1 = rd(m, crate::coop::PLAYER_SLOTS);
+    let target = crate::enemies::works_in(m, crate::enemies::NPC_LIST)
+        .into_iter()
+        .chain(crate::enemies::works_in(m, crate::enemies::EM_LIST))
+        .find(|w| w.4 > 0 && w.2 & 8 == 0 && foes.is_none_or(|l| l.contains(&w.0)));
+    if let (true, Some(t)) = (p1 != 0, target) {
+        for base in [0x90u32, 0xa0, 0x390] {
+            for i in 0..12u32 {
+                let b = m.ram.rd(t.0 + 0x90 + i);
+                m.ram.wr(p1 + base + i, b);
+            }
+            for (o, d) in [(0u32, dx), (8, dz)] {
+                let v: f32 = f32::from_bits(rd(m, p1 + base + o)) + d;
+                for (i, b) in v.to_bits().to_le_bytes().into_iter().enumerate() {
+                    m.ram.wr(p1 + base + o + i as u32, b);
+                }
+            }
+        }
+        for (i, b) in dir.to_le_bytes().into_iter().enumerate() {
+            m.ram.wr(p1 + 0xb2 + i as u32, b);
+        }
+    }
+}
+
 #[cfg(test)]
 mod warp_player_tests {
     use super::player_for;

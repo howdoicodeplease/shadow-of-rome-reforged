@@ -92,7 +92,7 @@ fn frame(gpu: &mut RtVk, mode: u8) -> (Vec<u8>, Vec<u8>) {
             part: PartKey { instance: 2, part: 0 },
             mesh: wall_key,
             program: ModelProgram::World,
-            joints: vec![identity; 2],
+            joints: vec![identity; 2].into(),
             camera,
             lights: ModelLights { lv, lc },
             alpha: 0x80,

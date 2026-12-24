@@ -389,6 +389,11 @@ fn vu1_stage(
                 ring = ring_cfg.map(|(frames, max)| record::Ring::new(&ring_table, frames, max));
                 match crate::state_unpack(&data).and_then(|(v, _)| vif1.load_state(v)) {
                     Ok(()) => {
+                        // Nor do the claims: the loaded memory holds other
+                        // packets at their addresses, whose setup would be
+                        // taken for an old item's and left out.
+                        routing.forget();
+                        gate = Default::default();
                         path2 = Default::default();
                         if tx.send(GsMsg::Load(data, reply)).is_err() {
                             return;

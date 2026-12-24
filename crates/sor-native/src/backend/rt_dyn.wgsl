@@ -29,7 +29,7 @@ struct DynFrame {
     // x: wrap (characters' soft terminator), y: min n.l for levels,
     // z, w: unused.
     misc: vec4<f32>,
-    lights: array<DynLight, 16>,
+    lights: array<DynLight, 32>,
 }
 
 @group(0) @binding(20) var d_depth: texture_depth_2d;
@@ -61,15 +61,23 @@ fn d_falloff(d: f32, start: f32, end: f32) -> f32 {
 // from the nearby half texels that lie on the same surface (position and
 // normal), and traces for itself where none does (edges).
 //
-// A half texel holds all sixteen lights: four per channel, each a count of
-// open eighths in four bits (whole numbers below 65536, exact in 32-bit
-// floats).
+// A half texel holds every light's: up to sixteen, four per channel, each a
+// count of open eighths in four bits (whole numbers below 65536, exact in
+// 32-bit floats). With more (a room with many lamps, `rt::relight`), eight
+// per channel, each a count of open sevenths in three bits (below 2^24,
+// still exact).
 @group(0) @binding(25) var d_half: texture_2d<f32>;
 @group(0) @binding(26) var d_half_out: texture_storage_2d<rgba32float, write>;
 
-// All sixteen lights open (0x8888 in each channel).
+// Every light open: 0x8888 in each channel, or 0xffffff.
 const D_OPEN: vec4<f32> = vec4<f32>(34952.0);
+const D_OPEN_MANY: vec4<f32> = vec4<f32>(16777215.0);
 const D_SHIFT: vec4<u32> = vec4<u32>(0u, 4u, 8u, 12u);
+const D_SHIFT_MANY: vec4<u32> = vec4<u32>(0u, 3u, 6u, 9u);
+
+fn d_count() -> u32 {
+    return min(dyn.counts.x, 32u);
+}
 
 // In an area with real lights (`rt::relight`) windows are wide, so their
 // shadows take a wider filter.
@@ -85,9 +93,15 @@ fn d_real() -> bool {
     return frame.room_lo.w > 0.5;
 }
 
-// Lights 4c .. 4c + 3 of a half texel's channel `c`, in open eighths.
-fn d_unpack(channel: f32) -> vec4<f32> {
-    return vec4<f32>((vec4<u32>(u32(channel + 0.5)) >> D_SHIFT) & vec4<u32>(15u));
+// Lights 4g .. 4g + 3 of a half texel, in open eighths (`many`: more than
+// sixteen lights).
+fn d_unpack(texel: vec4<f32>, g: u32, many: bool) -> vec4<f32> {
+    if many {
+        // No half added: at 24 bits it would round to the next number.
+        let bits = u32(texel[g >> 1u]) >> ((g & 1u) * 12u);
+        return vec4<f32>((vec4<u32>(bits) >> D_SHIFT_MANY) & vec4<u32>(7u)) * (8.0 / 7.0);
+    }
+    return vec4<f32>((vec4<u32>(u32(texel[g] + 0.5)) >> D_SHIFT) & vec4<u32>(15u));
 }
 
 // One light's falloff and n.l at `p` (x or y 0 when it does not reach).
@@ -168,7 +182,7 @@ fn dyn_lights(@builtin(global_invocation_id) id: vec3<u32>) {
     let level = textureLoad(d_info, pix, 0).x > 0.75;
     let bias = ray_bias(p);
     let origin = p + n * bias;
-    let count = min(dyn.counts.x, 16u);
+    let count = d_count();
     let rays = clamp(dyn.counts.y, 1u, 8u);
     var lit = vec3<f32>(0.0);
     var nominal = 0.0;
@@ -194,7 +208,7 @@ fn dyn_half(@builtin(global_invocation_id) id: vec3<u32>) {
     let pix = vec2<i32>(min(id.xy * 2u, fd - 1u));
     let depth = textureLoad(d_depth, pix, 0);
     if depth == frame.camera.w {
-        textureStore(d_half_out, vec2<i32>(id.xy), D_OPEN);
+        textureStore(d_half_out, vec2<i32>(id.xy), select(D_OPEN, D_OPEN_MANY, d_count() > 16u));
         return;
     }
     let p = rt_world(pix, depth);
@@ -202,20 +216,30 @@ fn dyn_half(@builtin(global_invocation_id) id: vec3<u32>) {
     let level = textureLoad(d_info, pix, 0).x > 0.75;
     let bias = ray_bias(p);
     let origin = p + n * bias;
-    let count = min(dyn.counts.x, 16u);
+    let count = d_count();
     let rays = clamp(dyn.counts.y, 1u, 8u);
-    var v = array<vec4<u32>, 4>(vec4<u32>(8u), vec4<u32>(8u), vec4<u32>(8u), vec4<u32>(8u));
+    let many = count > 16u;
+    let open = select(8u, 7u, many);
+    var v: array<vec4<u32>, 8>;
+    for (var g = 0u; g < 8u; g++) {
+        v[g] = vec4<u32>(open);
+    }
     for (var i = 0u; i < count; i++) {
         let s = d_shade(dyn.lights[i], p, n, level);
         // A light too weak here to see: no rays.
         if s.x * s.y * rt_luma(dyn.lights[i].col.rgb) > D_SKIP {
-            v[i >> 2u][i & 3u] = u32(round(d_vis(i, p, origin, bias, vec2<u32>(pix), rays) * 8.0));
+            v[i >> 2u][i & 3u] = u32(round(d_vis(i, p, origin, bias, vec2<u32>(pix), rays) * f32(open)));
         }
     }
     var o: vec4<f32>;
     for (var c = 0u; c < 4u; c++) {
-        let b = v[c] << D_SHIFT;
-        o[c] = f32(b.x | b.y | b.z | b.w);
+        if many {
+            let b = (v[2u * c] << D_SHIFT_MANY) | (v[2u * c + 1u] << (D_SHIFT_MANY + vec4<u32>(12u)));
+            o[c] = f32(b.x | b.y | b.z | b.w);
+        } else {
+            let b = v[c] << D_SHIFT;
+            o[c] = f32(b.x | b.y | b.z | b.w);
+        }
     }
     textureStore(d_half_out, vec2<i32>(id.xy), o);
 }
@@ -237,13 +261,15 @@ fn dyn_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let level = textureLoad(d_info, pix, 0).x > 0.75;
     let bias = ray_bias(p);
     let origin = p + n * bias;
-    let count = min(dyn.counts.x, 16u);
+    let count = d_count();
     let rays = clamp(dyn.counts.y, 1u, 8u);
     let real = d_real();
 
     // What each light gives here unshadowed; none: done.
-    var shade = array<vec4<f32>, 4>();
-    var wide = array<vec4<bool>, 4>();
+    let groups = (count + 3u) / 4u;
+    let many = count > 16u;
+    var shade = array<vec4<f32>, 8>();
+    var wide = array<vec4<bool>, 8>();
     var any_lit = false;
     var any_wide = false;
     var nominal = 0.0;
@@ -272,9 +298,9 @@ fn dyn_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
     let fd = vec2<i32>(od);
     let base = (pix - vec2<i32>(1)) / 2;
     let tol = max(length(p - frame.camera.xyz) * 0.02, 2.0);
-    var vsum = array<vec4<f32>, 4>();
+    var vsum = array<vec4<f32>, 8>();
     var wsum = 0.0;
-    var vwide = array<vec4<f32>, 4>();
+    var vwide = array<vec4<f32>, 8>();
     var wwide = 0.0;
     let lo = select(0, -1, any_wide);
     let hi = select(2, 3, any_wide);
@@ -299,8 +325,8 @@ fn dyn_resolve(@builtin(global_invocation_id) id: vec3<u32>) {
             let w = select(0.0, 1.0 / (1.0 + dot(dd, dd)) * on, near);
             let ww = 1.0 / (1.0 + 0.1 * dot(dd, dd)) * on;
             let t = textureLoad(d_half, h, 0);
-            for (var c = 0u; c < 4u; c++) {
-                let o = d_unpack(t[c]);
+            for (var c = 0u; c < groups; c++) {
+                let o = d_unpack(t, c, many);
                 vsum[c] += o * w;
                 vwide[c] += o * ww;
             }

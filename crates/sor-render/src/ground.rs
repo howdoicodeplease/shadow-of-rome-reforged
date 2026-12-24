@@ -1146,7 +1146,7 @@ impl Renderer {
     /// The world effects read the frame's depth buffer itself (Vulkan),
     /// not a copy made first (Direct3D 12, or SOR_WFX_DEPTH_COPY=1).
     pub(crate) fn wfx_depth_direct(&self) -> bool {
-        matches!(self.scene.rhi, Some(crate::native_scene::Rhi::Vk(_))) && !std::env::var("SOR_WFX_DEPTH_COPY").is_ok_and(|x| x == "1")
+        matches!(self.scene.rhi.as_ref(), Some(crate::native_scene::Rhi::Vk(_))) && !std::env::var("SOR_WFX_DEPTH_COPY").is_ok_and(|x| x == "1")
     }
 
     /// The depth view and shader the world effects use (see

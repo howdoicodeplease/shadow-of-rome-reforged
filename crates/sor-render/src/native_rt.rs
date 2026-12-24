@@ -54,6 +54,13 @@ pub const DYN_LIGHTS: [&str; 3] = ["off", "on", "strong"];
 /// The dynamic lights setting (0 off, 1 on, 2 strong; 255 = unset).
 static DYN_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
 
+/// The game's lights for the tracer: as `read`, or only the area.
+fn scene_lights(lights: &sor_native::lights::SceneLights, area: u16, read: bool) -> sor_native::lights::SceneLights {
+    let mut l = if read { lights.clone() } else { Default::default() };
+    l.area = area;
+    l
+}
+
 /// The dynamic lights mode: `SOR_DYNAMIC_LIGHTS`, else the setting.
 pub fn dynamic_lights_mode() -> u8 {
     match std::env::var("SOR_DYNAMIC_LIGHTS").ok().as_deref().map(str::trim) {
@@ -220,6 +227,9 @@ fn any_context(device: &gpu::Device) -> Option<RtCtx> {
 pub(crate) struct RtFrame {
     /// (frame buffer key, depth key, item) in draw order.
     items: Vec<(u32, u32, Collected)>,
+    /// The frame buffer being traced, its last waiting draws still to come
+    /// (`rt_run` holds the items by then).
+    tracing: Option<u32>,
     /// Path-traced lighting is on (`set_path_tracing`).
     path_tracing: bool,
     /// DLSS Ray Reconstruction is wanted as the path tracer's denoiser.
@@ -375,7 +385,7 @@ impl Renderer {
 
     /// The indices of `cmds` after which a frame's ray tracing runs: each
     /// frame's last native model or level item.
-    pub(crate) fn rt_points(&self, cmds: &[Command]) -> Vec<usize> {
+    pub(crate) fn rt_points(&self, cmds: &[Command], fades: &crate::near_fade::Fades) -> Vec<usize> {
         // Planar character shadows stand down while ray tracing is on (the
         // traced lights cast them). Set from the setting once per list, not
         // per traced frame: a list with a second, empty trace point used to
@@ -398,6 +408,7 @@ impl Renderer {
                 Command::VSync { .. } => {
                     out.extend(last.take());
                 }
+                Command::Native { .. } if matches!(fades.get(&i), Some(crate::near_fade::Fade::Late(_))) => {}
                 Command::Native { frame, anchor, .. } => {
                     let item = self
                         .native
@@ -600,6 +611,134 @@ impl Renderer {
         ran
     }
 
+    /// The draws the path tracer will draw over when drawn into `key` now:
+    /// those of its last picture, while this one's has yet to come.
+    /// `SOR_RHI_COVERED=0`: none (the old way).
+    pub(crate) fn rt_will_cover(&self, key: u32) -> Option<sor_native::rt::game::Covered> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("SOR_RHI_COVERED").is_ok_and(|v| v.trim() == "0")) {
+            return None;
+        }
+        let rt = self.scene.rt.as_ref().filter(|r| r.rt.path_tracing() && r.ran_frame.is_some_and(|f| f + 1 >= self.frame))?;
+        ((crate::pc_frame::PC_KEY..crate::pc_frame::PC_KEY + 3).contains(&key) && (self.scene.rt_frame.tracing == Some(key) || self.scene.rt_frame.items.iter().any(|i| i.0 == key))).then(|| rt.rt.covered.clone())
+    }
+
+    /// Whether the picture traced now is left to Ray Reconstruction at its
+    /// display copy (`SOR_RR_UP`, `sor_native::rt::rr_up`): only while the
+    /// last display copies were upscaled from pictures like it, or the noise
+    /// would stay in the picture.
+    fn rr_up_now(&self, want_rr: bool, key: u32, size: [u32; 2]) -> bool {
+        let Some(host) = self.scene.rt.as_deref() else { return false };
+        if !want_rr || !host.pt.up_possible() || !host.rt.path_tracing() || self.size_is_transient() {
+            return false;
+        }
+        let vendor = self.taa.mode == crate::AntiAliasing::Dlss && self.taa.vendor();
+        if !(vendor || sor_native_rhi::rt_rr::rr_fake()) || !self.taa.upscaling() {
+            return false;
+        }
+        (crate::pc_frame::PC_KEY..crate::pc_frame::PC_KEY + 3).contains(&key)
+            && self.taa.up.last.is_some_and(|(s, p, frame)| s == (size[0], size[1]) && p.base == [0, 0] && frame + 2 >= self.frame)
+    }
+
+    /// The display copy of a picture [`Self::rr_up_now`] left noisy: Ray
+    /// Reconstruction cleans it and upscales it by `plan`. `now`: the
+    /// picture's time in ticks. `None`: not such a picture, or RR failed.
+    pub(crate) fn rr_up_resolve(&mut self, enc: &mut gpu::CommandEncoder, src: u32, between: bool, plan: &crate::upscale::Plan, k: [f32; 2], now: f64) -> Option<gpu::TextureView> {
+        if !self.scene.rt.as_deref()?.pt.up_waits(between, plan.render) {
+            return None;
+        }
+        let (motion, motion_view) = self.taa_motion_texture(src)?;
+        // Super Resolution took the last picture: RR's history is older.
+        self.taa.reset |= !std::mem::replace(&mut self.taa.by_rr, true);
+        let f = self.upscaler_step(now);
+        let out = plan.out;
+        if self.taa.rr_out.as_ref().is_none_or(|(t, _)| [t.width(), t.height()] != out) {
+            let tex = self.device.create_texture(&gpu::TextureDescriptor {
+                label: Some("ray reconstruction output"),
+                size: gpu::Extent3d { width: out[0], height: out[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: crate::TARGET_FORMAT,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = tex.create_view(&Default::default());
+            self.taa.rr_out = Some((tex, view));
+        }
+        let (shown, shown_view) = self.taa.rr_out.clone()?;
+        let r = sor_native_rhi::rt_rr::UpResolve { between, render: plan.render, output: out, quality: rr_quality(self.taa.quality), mv_scale: [k[0] * f, k[1] * f], reset: self.taa.reset };
+        let t = self.targets.get(&src)?;
+        // Used by raw handle: alive until the commands finish.
+        for i in [&t.tex, &motion, &shown] {
+            enc.keep_alive(i.keep_alive());
+        }
+        for v in [&t.view, &motion_view, &shown_view] {
+            enc.keep_alive(v.keep_alive());
+        }
+        let size = |t: &gpu::Texture| [t.width(), t.height()];
+        let (ts, ms) = (size(&t.tex), size(&motion));
+        let host = self.scene.rt.as_deref_mut()?;
+        let pt = &mut host.pt;
+        let mut done = Err("no backend".to_string());
+        match &mut host.gpu {
+            #[cfg(windows)]
+            RtBe::Dx(gpu) => {
+                let (Some(c), Some(m), Some(o)) = (t.tex.raw_dx12(), motion.raw_dx12(), shown.raw_dx12()) else { return None };
+                let fence = gpu.fence().clone();
+                let mut value = None;
+                enc.record_dx12(|ctx, cmd| {
+                    value = dx_record(ctx, cmd, gpu, &[&c, &m, &o], |gpu, imp| {
+                        let common = rhi_dx12::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
+                        let i = [
+                            gpu.import_image(imp[0], TARGET_FORMAT_RT, ts, common),
+                            gpu.import_image(imp[1], Format::Rg16Float, ms, common),
+                            gpu.import_image(imp[2], TARGET_FORMAT_RT, out, common),
+                        ];
+                        done = pt.up_resolve(gpu, i[0], i[1], i[2], &r);
+                        for i in i {
+                            gpu.release_image(i);
+                        }
+                    });
+                });
+                if let Some(v) = value {
+                    enc.signal_dx12(fence, v);
+                }
+            }
+            RtBe::Vk(gpu) => {
+                let raw = [(&t.tex, &t.view), (&motion, &motion_view), (&shown, &shown_view)].map(|(t, v)| (t.raw_vk(), v.raw_vk()));
+                let mut signal = None;
+                enc.record_vk(|_, cb| {
+                    gpu.begin(cb);
+                    let general = rhi_vk::ash::vk::ImageLayout::GENERAL;
+                    let i = [
+                        gpu.import_image(raw[0].0, raw[0].1, TARGET_FORMAT_RT, ts, general),
+                        gpu.import_image(raw[1].0, raw[1].1, Format::Rg16Float, ms, general),
+                        gpu.import_image(raw[2].0, raw[2].1, TARGET_FORMAT_RT, out, general),
+                    ];
+                    done = pt.up_resolve(gpu, i[0], i[1], i[2], &r);
+                    for i in i {
+                        gpu.release_image(i);
+                    }
+                    signal = Some(gpu.end());
+                });
+                if let Some((sem, value)) = signal {
+                    enc.signal_vk(sem, value);
+                }
+            }
+        }
+        if let Err(e) = done {
+            eprintln!("ray reconstruction as the upscaler: off ({e})");
+            self.taa.reset = true;
+            return None;
+        }
+        self.taa.reset = false;
+        self.taa.dlss_frames += 1;
+        self.work[0] += 1;
+        Some(shown_view)
+    }
+
     /// A load is starting (a loading screen, a snapshot load): NGX for
     /// DLSS and for Ray Reconstruction start now, while nothing moves, not
     /// on the first frame of play. Driver work only: no picture or game
@@ -675,7 +814,10 @@ impl Renderer {
         }
         // Everything drawn so far reaches the buffer first.
         self.flush(enc, b);
+        self.scene.rt_frame.tracing = Some(key);
         self.rhi_flush(enc);
+        self.scene.rt_frame.tracing = None;
+        self.scene.start_recording();
         // Wet ground (F1 world effects, SOR_WET) reaches the prepass too.
         // Indoors (the ground pass's outdoor memory) the ground stays dry.
         let wet = if self.outdoor_now() < 0.5 { 0 } else { self.world_fx().effective().wet };
@@ -683,7 +825,11 @@ impl Renderer {
         let dyn_mode = dynamic_lights_mode();
         let flicker = crate::embers::fire_flicker_on();
         // Stable lighting lights the level from the game's own sun lights.
-        let mut dyn_lights = if dyn_mode > 0 || flicker || crate::embers::stable_lights_on() { self.native.values().next_back().map(|f| f.lights.clone()) } else { None };
+        // With all of those off the tracer still has to know the area: its
+        // real lights (`relight`) go by it. Without them the path tracer lit
+        // the level with the characters' own lights (a purple forest path).
+        let read = dyn_mode > 0 || flicker || crate::embers::stable_lights_on();
+        let mut dyn_lights = self.native.values().next_back().map(|f| scene_lights(&f.lights, f.area, read));
         // Glowing fixtures with no game light (torches, braziers).
         if let Some(l) = dyn_lights.as_mut() {
             self.with_fixtures(l);
@@ -752,6 +898,9 @@ impl Renderer {
         // Real frames, for holding RR back on one-frame sizes.
         host.pt.note_tick(tick);
         host.pt.hold_new_sizes(transient);
+        let up = self.rr_up_now(want_rr, key, size);
+        let host = &mut **self.scene.rt.as_mut().expect("enabled");
+        let (t, d) = (&self.targets[&key], &self.depths[&zkey]);
         let mut ran = false;
         let mut signal = None;
         #[cfg(windows)]
@@ -776,7 +925,11 @@ impl Renderer {
                     let c = gpu.import_image(imp[0], TARGET_FORMAT_RT, size, common);
                     let z = gpu.import_image(imp[1], Format::Depth32Float, dsize, common);
                     let target = RtTarget { color: c, depth: z, gs_size, zpsm, rows };
-                    ran = if rt.path_tracing() { pt.render(gpu, rt, &target, want_rr) } else { rt.render(gpu, &target) };
+                    ran = match rt.path_tracing() {
+                        true if up => pt.up_render(gpu, rt, &target),
+                        true => pt.render(gpu, rt, &target, want_rr),
+                        false => rt.render(gpu, &target),
+                    };
                     gpu.release_image(c);
                     gpu.release_image(z);
                 });
@@ -802,10 +955,10 @@ impl Renderer {
             let c = gpu.import_image(color, color_view, TARGET_FORMAT_RT, size, rhi_vk::ash::vk::ImageLayout::GENERAL);
             let z = gpu.import_image(depth, depth_view, Format::Depth32Float, dsize, rhi_vk::ash::vk::ImageLayout::GENERAL);
             let target = RtTarget { color: c, depth: z, gs_size, zpsm, rows };
-            ran = if host.rt.path_tracing() {
-                host.pt.render(gpu, &mut host.rt, &target, want_rr)
-            } else {
-                host.rt.render(gpu, &target)
+            ran = match host.rt.path_tracing() {
+                true if up => host.pt.up_render(gpu, &mut host.rt, &target),
+                true => host.pt.render(gpu, &mut host.rt, &target, want_rr),
+                false => host.rt.render(gpu, &target),
             };
             gpu.release_image(c);
             gpu.release_image(z);
@@ -826,13 +979,15 @@ impl Renderer {
         if std::env::var_os("SOR_RENDER_STATS").is_some() && self.frame % 60 == 0 {
             let s = rt.stats;
             eprintln!(
-                "ray tracing {:?}: {} model draws, {} level draws, {} triangles, {} instances, {} BLAS builds, {} lights, {} materials, cpu {:.2} ms",
+                "ray tracing {:?}: {} model draws, {} level draws, {} triangles, {} instances ({} joined), {} BLAS builds ({} updates), {} lights, {} materials, cpu {:.2} ms",
                 rt.quality(),
                 s.model_draws,
                 s.stage_draws,
                 s.triangles,
                 s.instances,
+                s.joined,
                 s.blas_builds,
+                s.blas_updates,
                 s.lights,
                 s.materials,
                 s.cpu_ms
@@ -886,9 +1041,34 @@ fn dx_record(
     Some(value)
 }
 
+fn rr_quality(q: crate::UpscaleQuality) -> sor_upscale::RrQuality {
+    use crate::UpscaleQuality as U;
+    use sor_upscale::RrQuality as R;
+    match q {
+        U::Native => R::Dlaa,
+        U::Quality => R::Quality,
+        U::Balanced => R::Balanced,
+        U::Performance => R::Performance,
+        U::UltraPerformance => R::UltraPerformance,
+    }
+}
+
 /// SOR_PT_ROWS_EXACT=1: path trace exactly the rows on screen (old; the
 /// traced size then changed with small layout moves).
 fn pt_rows_exact() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENV.get_or_init(|| std::env::var("SOR_PT_ROWS_EXACT").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_tracer_knows_the_area_with_the_games_lights_off() {
+        let mut game = sor_native::lights::SceneLights { area: 0x52, ..Default::default() };
+        game.players.push([1.0, 2.0, 3.0]);
+        assert_eq!(super::scene_lights(&game, 0x52, true).players.len(), 1);
+        // Nothing read: the lights of an older frame must not come through.
+        let l = super::scene_lights(&game, 0x50, false);
+        assert_eq!((l.area, l.players.len()), (0x50, 0));
+    }
 }

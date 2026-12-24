@@ -341,6 +341,10 @@ pub struct Display {
     /// With `widescreen`: show in-game cutscenes at the game's 4:3
     /// framing (black bars at the sides) instead of wider.
     pub cutscenes_43: bool,
+    /// With `widescreen` and not `cutscenes_43`: in-game cutscenes fill the
+    /// screen as the movies do, without the game's black bars above and
+    /// below.
+    pub cutscenes_fill: bool,
     /// With `widescreen`: screens with no 3D (title, menus, briefings,
     /// game over) fill the screen, their sides a soft mirror of their
     /// edges (true), or show 4:3 with black bars (false).
@@ -364,6 +368,9 @@ pub struct Display {
     /// The HUD's small pictures (weapons, items, the coin) sharp (true,
     /// `item_pictures = sharp`), or the game's own (`original`).
     pub item_pictures: bool,
+    /// The messages name the keys or buttons of the device in use (true,
+    /// `message_words = device`), or the PS2's (`original`).
+    pub message_words: bool,
     /// The HUD, menus and text drawn by their own renderer (true, the
     /// default) or through the PS2 graphics path (`hud_renderer`).
     pub hud_native: bool,
@@ -914,6 +921,7 @@ impl Display {
             stretch_2d: false,
             fov: 100,
             cutscenes_43: false,
+            cutscenes_fill: false,
             fill_menus: true,
             wide_pictures: true,
             title_modern: true,
@@ -921,6 +929,7 @@ impl Display {
             crisp_text: true,
             button_icons: true,
             item_pictures: true,
+            message_words: true,
             hud_native: true,
             hud_pc: true,
             hud_modern: true,
@@ -1101,7 +1110,12 @@ impl Display {
                         self.fov = f.clamp(FOV_MIN, FOV_MAX);
                     }
                 }
-                "cutscenes" => self.cutscenes_43 = v.trim() == "4:3",
+                // "wide" is what earlier versions wrote for their default,
+                // so it means today's.
+                "cutscenes" => {
+                    self.cutscenes_43 = v.trim() == "4:3";
+                    self.cutscenes_fill = v.trim() == "fill";
+                }
                 "menus" => self.fill_menus = v.trim() != "4:3",
                 "pictures" => self.wide_pictures = v.trim() != "original",
                 "title" => self.title_modern = v.trim() != "original",
@@ -1111,6 +1125,7 @@ impl Display {
                 "dust_layers" => {}
                 "haze" if matches!(v.trim(), "true" | "false") => {}
                 "button_icons" => self.button_icons = !v.eq_ignore_ascii_case("original"),
+                "message_words" => self.message_words = !v.eq_ignore_ascii_case("original"),
                 "item_pictures" => self.item_pictures = !v.eq_ignore_ascii_case("original"),
                 "text" => self.crisp_text = !v.eq_ignore_ascii_case("original"),
                 "hud_style" => self.hud_modern = !v.trim().eq_ignore_ascii_case("exact"),
@@ -1748,7 +1763,7 @@ impl Display {
              stretch_2d = {}\n\
              # field of view of the 3D in percent of the game's ({}-{})\n\
              fov = {}\n\
-             # in-game cutscenes on a wide picture: wide, or 4:3 as the game framed them\n\
+             # in-game cutscenes on a wide picture: fill (the whole screen), bars (the game's black bars above and below) or 4:3 (bars all round)\n\
              cutscenes = {}\n\
              # title, menus and other screens with no 3D on a wide picture: fill, or 4:3 with bars\n\
              menus = {}\n\
@@ -1765,6 +1780,8 @@ impl Display {
              button_icons = {}\n\
              # item_pictures: sharp (weapons, items and the coin on the HUD) or original (the game's own)\n\
              item_pictures = {}\n\
+             # message_words: device (tutorials name your own keys or buttons) or original (the PS2's)\n\
+             message_words = {}\n\
              # HUD, menus and text: pc (own renderer; the gameplay HUD drawn from the game's HUD\n\
              # records, each part kept at its edge), native (own renderer, HUD from its PS2\n\
              # register list) or original (drawn like the PS2 did)\n\
@@ -2037,7 +2054,11 @@ impl Display {
             FOV_MIN,
             FOV_MAX,
             self.fov,
-            if self.cutscenes_43 { "4:3" } else { "wide" },
+            match (self.cutscenes_43, self.cutscenes_fill) {
+                (true, _) => "4:3",
+                (_, true) => "fill",
+                _ => "bars",
+            },
             if self.fill_menus { "fill" } else { "4:3" },
             if self.wide_pictures { "16:9" } else { "original" },
             if self.title_modern { "modern" } else { "original" },
@@ -2045,6 +2066,7 @@ impl Display {
             if self.crisp_text { "crisp" } else { "original" },
             if self.button_icons { "device" } else { "original" },
             if self.item_pictures { "sharp" } else { "original" },
+            if self.message_words { "device" } else { "original" },
             if !self.hud_native { "original" } else if self.hud_pc { "pc" } else { "native" },
             if self.hud_modern { "modern" } else { "exact" },
             if !self.tex_store { "ps2" } else if self.tex_table { "area" } else { "pc" },
@@ -2271,6 +2293,7 @@ impl Display {
         s.hud_aspect = self.hud.aspect();
         s.fov = self.fov as f32 / 100.0;
         s.cutscenes_43 = self.cutscenes_43;
+        s.cutscenes_fill = self.cutscenes_fill;
         s.fill_menus = self.fill_menus;
         s.wide_art = self.fill_menus && self.wide_pictures;
     }
@@ -2525,6 +2548,7 @@ ambient_occlusion = ray-traced
             stretch_2d: false,
             fov: 100,
             cutscenes_43: false,
+            cutscenes_fill: true,
             fill_menus: true,
             wide_pictures: true,
             title_modern: true,
@@ -2532,6 +2556,7 @@ ambient_occlusion = ray-traced
             crisp_text: true,
             button_icons: true,
             item_pictures: true,
+            message_words: true,
             hud_native: true,
             hud_pc: true,
             hud_modern: true,
@@ -2662,6 +2687,8 @@ ambient_occlusion = ray-traced
         assert!(!d.item_pictures);
         d.parse("item_pictures = sharp\n");
         assert!(d.item_pictures);
+        d.parse("message_words = original\n");
+        assert!(!d.message_words);
         d.parse("show_fps = true\n");
         assert_eq!(d.perf, crate::perf_overlay::Level::Compact);
         d.parse("performance = full\nframe_graph = on\n");
@@ -2690,6 +2717,12 @@ ambient_occlusion = ray-traced
         assert_eq!(d.hud, Hud::Wide);
         assert_eq!(d.fov, 115);
         assert!(d.cutscenes_43 && d.stretch_2d);
+        d.parse("cutscenes = bars\n");
+        assert!(!d.cutscenes_43 && !d.cutscenes_fill);
+        d.parse("cutscenes = wide\n");
+        assert!(!d.cutscenes_43 && !d.cutscenes_fill);
+        d.parse("cutscenes = fill\n");
+        assert!(!d.cutscenes_43 && d.cutscenes_fill);
         assert!(d.fill_menus);
         d.parse("menus = 4:3\n");
         assert!(!d.fill_menus);

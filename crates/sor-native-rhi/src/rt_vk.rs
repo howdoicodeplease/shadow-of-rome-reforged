@@ -133,10 +133,15 @@ fn compile(src: &str, entries: &[(naga::ShaderStage, &str)]) -> Result<Compiled,
     // Parsed once per source (several pipelines share one).
     let parsed = crate::pipe_memo::parse(src)?;
     let (module, info) = (&parsed.module, &parsed.info);
+    let guards = shader_guards() || !module.types.iter().any(|(_, t)| matches!(t.inner, naga::TypeInner::RayQuery { .. }));
     let options = naga::back::spv::Options {
         lang_version: (1, 4),
         // Clip space stays wgpu's: the viewport is flipped instead.
         flags: naga::back::spv::WriterFlags::CLAMP_FRAG_DEPTH,
+        // As in `rhi_dx12::rt::entry_hlsl`: `trace` checks its rays itself.
+        ray_query_initialization_tracking: guards,
+        trace_ray_argument_validation: guards,
+        force_loop_bounding: guards,
         ..Default::default()
     };
     let mut groups: Vec<Vec<Slot>> = Vec::new();
@@ -191,6 +196,13 @@ fn compile(src: &str, entries: &[(naga::ShaderStage, &str)]) -> Result<Compiled,
         g.sort_by_key(|s| s.binding);
     }
     Ok(Compiled { words, groups })
+}
+
+/// `SOR_RT_SHADER_GUARDS=1`: naga's own checks around every ray and loop, as
+/// before (for comparing).
+fn shader_guards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_SHADER_GUARDS").as_deref() == Ok("1"))
 }
 
 static COMPILED: crate::pipe_memo::Memo<Compiled> = crate::pipe_memo::Memo::new();
@@ -302,6 +314,8 @@ struct BlasRes {
     desc: g::BlasDesc,
     flags: vk::BuildAccelerationStructureFlagsKHR,
     scratch: u64,
+    /// The meshes of one made with `create_joined_blas`.
+    joined: Vec<g::BlasDesc>,
 }
 
 struct TlasRes {
@@ -1384,7 +1398,9 @@ impl RtGpu for RtVk {
 
     fn create_blas(&mut self, desc: &g::BlasDesc) -> g::Blas {
         let rt = self.rt();
-        let flags = if desc.fast_build {
+        let flags = if desc.refit {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
+        } else if desc.fast_build {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
         } else {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
@@ -1407,8 +1423,62 @@ impl RtGpu for RtVk {
         let accel = rt
             .create(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, sizes.acceleration_structure_size, "rt blas")
             .expect("rt_vk: BLAS");
-        self.blases.push(Some(BlasRes { accel, desc: *desc, flags, scratch: sizes.build_scratch_size }));
+        self.blases.push(Some(BlasRes { accel, desc: *desc, flags, scratch: sizes.build_scratch_size.max(sizes.update_scratch_size), joined: Vec::new() }));
         g::Blas(self.blases.len() as u32 - 1)
+    }
+
+    fn create_joined_blas(&mut self, parts: &[g::BlasDesc]) -> g::Blas {
+        let rt = self.rt();
+        let flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
+        let geometries: Vec<_> = parts
+            .iter()
+            .map(|d| {
+                vrt::Triangles { vertex_address: 0, vertex_stride: 12, max_vertex: d.vertex_count.saturating_sub(1), index_address: 0, triangles: d.index_count / 3, opaque: d.opaque }
+                    .geometry()
+            })
+            .collect();
+        let triangles: Vec<u32> = parts.iter().map(|d| d.index_count / 3).collect();
+        let sizes = rt.sizes_of(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, flags, &geometries, &triangles);
+        let accel = rt
+            .create(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, sizes.acceleration_structure_size, "rt joined blas")
+            .expect("rt_vk: BLAS");
+        self.blases.push(Some(BlasRes { accel, desc: parts[0], flags, scratch: sizes.build_scratch_size, joined: parts.to_vec() }));
+        g::Blas(self.blases.len() as u32 - 1)
+    }
+
+    fn build_joined_blas(&mut self, blas: g::Blas, parts: &[g::BlasBuild]) {
+        let res = self.blases.get(blas.0 as usize).and_then(|r| r.as_ref()).expect("rt_vk: build of a destroyed BLAS");
+        assert_eq!(res.joined.len(), parts.len(), "rt_vk: a joined BLAS is built from the meshes it was made for");
+        let geometries: Vec<_> = res
+            .joined
+            .iter()
+            .zip(parts)
+            .map(|(d, b)| {
+                vrt::Triangles {
+                    vertex_address: vrt::buffer_address(&self.ctx, self.buffer(b.vertices).buf.raw) + b.first_vertex as u64 * b.vertex_stride as u64,
+                    vertex_stride: b.vertex_stride as u64,
+                    max_vertex: d.vertex_count.saturating_sub(1),
+                    index_address: vrt::buffer_address(&self.ctx, self.buffer(b.indices).buf.raw) + b.first_index as u64 * 4,
+                    triangles: d.index_count / 3,
+                    opaque: d.opaque,
+                }
+                .geometry()
+            })
+            .collect();
+        let triangles: Vec<u32> = res.joined.iter().map(|d| d.index_count / 3).collect();
+        let (dst, flags, need) = (res.accel.raw, res.flags, res.scratch.max(256));
+        if !self.scratch.as_ref().is_some_and(|s| s.size >= need) {
+            if let Some(old) = self.scratch.take() {
+                self.discard(Garbage::Scratch(old));
+            }
+            self.scratch = Some(self.rt().scratch(need + need / 2, "rt scratch").expect("rt_vk: scratch"));
+        }
+        let scratch = self.scratch.as_ref().unwrap().address;
+        self.barrier(&[]);
+        let cb = self.cb();
+        // The builds after it wait for it (`build_acceleration_structures`
+        // starts with a barrier).
+        self.rt().cmd_build_geometries(cb, flags, dst, &geometries, &triangles, scratch);
     }
 
     fn create_tlas(&mut self, max_instances: u32) -> g::Tlas {
@@ -1540,7 +1610,7 @@ impl RtGpu for RtVk {
                 geometry.geometry.triangles.p_next = (&*a as *const vk::AccelerationStructureTrianglesOpacityMicromapEXT).cast::<c_void>();
                 attaches.push(a);
             }
-            pending.push((res.accel.raw, res.flags, geometry, res.desc.index_count / 3, scratch_total));
+            pending.push((res.accel.raw, res.flags, geometry, res.desc.index_count / 3, scratch_total, b.update));
             scratch_total = vrt::align_up(scratch_total + res.scratch, align);
         }
         let need = scratch_total.max(tlas_scratch).max(256);
@@ -1565,10 +1635,11 @@ impl RtGpu for RtVk {
         let cb = self.cb();
         let builds: Vec<vrt::Build> = pending
             .into_iter()
-            .map(|(dst, flags, geometry, primitives, off)| vrt::Build {
+            .map(|(dst, flags, geometry, primitives, off, update)| vrt::Build {
                 ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
                 flags,
                 dst,
+                update,
                 geometry,
                 primitives,
                 scratch: scratch + off,
@@ -1582,6 +1653,7 @@ impl RtGpu for RtVk {
             ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
             flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
             dst: tlas_raw,
+            update: false,
             geometry: vrt::instances_geometry(inst_addr),
             primitives: vk_instances.len() as u32,
             scratch,

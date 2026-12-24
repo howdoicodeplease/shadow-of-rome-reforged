@@ -62,6 +62,11 @@ impl NativeRouting {
         self.free.retain(|o| o.frame >= frame);
     }
 
+    /// Forgets every claim (a snapshot load).
+    pub fn forget(&mut self) {
+        *self = NativeRouting { conflicts: self.conflicts, ..Default::default() };
+    }
+
     /// Whether the VIFcode at byte `offset` of a VIF1 transfer belongs to an
     /// item that needs no VU1 run of its data.
     pub fn vif_free(&self, p: &DmaPacket, offset: usize) -> bool {
@@ -161,6 +166,20 @@ mod tests {
         let p = packet(&[(0x1000, 0, 32)]);
         assert_eq!(r.route_gif(&p), vec![Route::Feed { range: 0..32, draws: true }]);
         assert_eq!(r.vif_owner(&p, 0), None);
+    }
+
+    #[test]
+    fn a_loaded_snapshot_owns_nothing_of_the_run_before() {
+        let mut r = NativeRouting::default();
+        let o = Owner { frame: 3, anchor: Anchor(0) };
+        r.claim(o, vec![0x2000..0x2100]);
+        // The loaded memory's packet, at the old item's address.
+        let p = packet(&[(0x2000, 0, 32)]);
+        assert_eq!(r.vif_owner(&p, 0), Some((o, true)));
+        r.forget();
+        assert!(!r.active(&p));
+        assert_eq!(r.vif_owner(&p, 0), None);
+        assert_eq!(r.route_gif(&p), vec![Route::Feed { range: 0..32, draws: true }]);
     }
 
     #[test]

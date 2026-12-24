@@ -690,7 +690,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     // are drawn by the PC title when it is on.
     let title = boot
         .machine()
-        .map(|m| crate::title_screen::TitleScreen::new(m, display.title_modern, &crate::display::game_folder()));
+        .map(|m| crate::title_screen::TitleScreen::new(m, display.title_modern));
     let pause_screen = boot.machine().map(crate::pause_screen::PauseScreen::new);
     // Movies the PC way (F1 Movies): the decoder's pictures go straight to
     // the renderer; each movie is known by its first video bytes (for the
@@ -787,7 +787,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         browser_shown: false,
         start_card: crate::starting::StartCard::new(),
         start_shown: false,
-        loading_card: crate::loading_facts::LoadingCard::new(&crate::display::game_folder()),
+        loading_card: crate::loading_facts::LoadingCard::new(),
         loading_alpha: 0.0,
         loading_play_since: None,
         loading_was: false,
@@ -1100,6 +1100,7 @@ impl Game {
         renderer.set_blood_decals(self.display.blood_decals);
         renderer.set_smoke_look(self.display.smoke_realistic);
         sor_machine::native::blood::set_enabled(self.display.skin_blood > 0);
+        sor_machine::native::sand::set_enabled(self.display.smoke_realistic);
         renderer.set_strand_hair(self.display.strand_hair);
         renderer.set_world_fx(self.display.world);
         renderer.set_ground_steps(self.ground_steps.clone());
@@ -1141,6 +1142,7 @@ impl Game {
             }
         }
         let settings = renderer.settings();
+        sor_render::gpu_log_epoch(crate::picture_log::epoch());
         let mut rt = RenderThread::new(renderer);
         crate::bootlog::mark("render thread started");
         // NGX (DLSS, Ray Reconstruction) starts now, before the first title
@@ -1317,7 +1319,34 @@ impl Game {
         self.controls.circle_back = s.circle_back;
         self.display.apply_octavian();
         self.display.modern.apply(&self.modern.shake);
+        // In force from the very next game frame: these are otherwise only
+        // handed on once a frame has run, or before the next picture, and
+        // the first shared frame would still run with this PC's own.
+        if let Some(t) = &mut self.title {
+            t.set_enabled(self.display.title_modern);
+            t.before_frame(false);
+        }
+        if let Some(p) = &mut self.pause_screen {
+            p.set_enabled(self.display.pause_modern);
+        }
+        self.blood.set(self.display.blood_pools);
+        self.fades.set(self.display.instant_fades);
+        sor_sim::ports::finish::FAST_LZSS.store(self.display.fast_decompress, std::sync::atomic::Ordering::Relaxed);
         self.push_shape();
+    }
+
+    /// Online: the settings that change how the game plays stay as they
+    /// were when it was handed over. A change made on one PC alone (in F1,
+    /// or by resizing the window) would make the games drift apart.
+    fn online_pin(&mut self) {
+        let Some(o) = self.online.as_ref().filter(|o| o.playing()) else { return };
+        let Some(s) = o.settings.clone() else { return };
+        if self.net_settings() != s {
+            self.use_net_settings(&s);
+            self.cull_now = s.cull;
+            self.cull.set(s.cull.0, s.cull.1);
+            self.say("That setting is shared and stays as the host had it until the online game is over");
+        }
     }
 
     /// What both PCs switch to the game's own screens while online (a
@@ -1336,6 +1365,11 @@ impl Game {
         if on {
             sor_machine::travel::set_mode(sor_machine::travel::Mode::Original);
             self.diff.handle.lock().unwrap_or_else(|e| e.into_inner()).extra_levels = false;
+            // One shared camera (see `split_views`, which only turns the
+            // split off with the next picture drawn).
+            if let Some(h) = &self.coop {
+                h.lock().unwrap_or_else(|e| e.into_inner()).split = false;
+            }
         } else {
             self.display.apply_travel();
             self.diff.apply(&self.display.difficulty, self.boot.machine());
@@ -1671,7 +1705,12 @@ impl Game {
                 Err(e) => eprintln!("reforged: online: the title: {e}"),
             }
             self.boot.set_card_writes(true);
+            let theirs = self.net_settings() != own;
             self.use_net_settings(&own);
+            if theirs {
+                self.display.save();
+                self.controls.save();
+            }
         }
         if let (Some(cm), Some(h)) = (self.coop_menu.as_mut(), self.maker_game.as_ref()) {
             self.maker.online_over(h, host);
@@ -1784,10 +1823,12 @@ impl Game {
         self.online_tries = 0;
         let Some(fe) = self.fe.save_state() else { return };
         self.boot.net_align();
-        let start = crate::online::pack_start(&game, &fe, &self.net_settings());
+        let shared = self.net_settings();
+        let start = crate::online::pack_start(&game, &fe, &shared);
         let phase = self.boot.machine().map_or(0, |m| sor_net::delta::find_phase(&start, &m.ram.main));
         println!("reforged: online: handing over the game ({} KB whole)", start.len() / 1024);
         if let Some(o) = self.online.as_mut() {
+            o.settings = Some(shared);
             o.send_game(start, phase);
         }
     }
@@ -1899,8 +1940,18 @@ impl Game {
                 Err(e) => eprintln!("reforged: online: own game: {e}"),
             }
             self.boot.set_card_writes(true);
+            // Any row changed in F1 meanwhile wrote the host's shared ones
+            // to this PC's files as well: its own go back there too.
+            let theirs = self.net_settings() != own;
             self.use_net_settings(&own);
+            if theirs {
+                self.display.save();
+                self.controls.save();
+            }
             self.hold_pad = true;
+        } else {
+            // This PC's own culling again (see `push_shape`).
+            self.push_shape();
         }
         let why = if std::mem::take(&mut self.online_own_lost) {
             format!("{why}. Your own game could not be kept when you joined: you play on in this one, with saving off until you restart")
@@ -2102,6 +2153,7 @@ impl Game {
             self.take_pictures();
             return;
         }
+        self.online_pin();
         let online = self.online.as_ref().is_some_and(|o| o.playing());
         let mut net_input = None;
         if let Some(m) = self.boot.machine() {
@@ -2209,6 +2261,24 @@ impl Game {
                 for &(from, to, y) in &t.moves {
                     if (from..to).contains(&f) {
                         pad.sticks[3] = y;
+                    }
+                }
+                if t.fight > 0 {
+                    if f == FIGHT_WARP {
+                        let ok = sor_machine::debug::warp(m, sor_machine::debug::Place { area: 0x71, ..Default::default() });
+                        println!("perf test: the fight's arena {}", if ok { "is loading" } else { "was refused" });
+                    }
+                    if FIGHT_OPENING.iter().any(|&at| (at..at + 5).contains(&f)) {
+                        pad.buttons |= btn::CROSS;
+                    }
+                    if f >= FIGHT_FROM {
+                        if f % 10 < 5 {
+                            pad.buttons |= btn::SQUARE;
+                        }
+                        if f % t.fight == 0 {
+                            sor_machine::debug::hunt(m, None, 0);
+                        }
+                        self.display.cheats.one_hit = f >= FIGHT_KILL;
                     }
                 }
             }
@@ -2868,7 +2938,16 @@ impl Game {
             }
             outs
         } else {
+            let ran = Instant::now();
+            let sim = self.timing.sim_total();
             let out = self.game_frame();
+            if sor_machine::tick_log::on() {
+                let ms = (self.timing.sim_total() - sim).as_secs_f64() * 1000.0;
+                let tick = self.boot.frames as u64;
+                if let Some(m) = self.boot.machine() {
+                    sor_machine::tick_log::note(m, out.native.as_ref().map(|n| &n.0), tick, crate::picture_log::ms(ran), ms);
+                }
+            }
             ram_hash_log(self.ticks, self.boot.machine().map(|m| &m.ram.main[..]));
             // The end of the game's frame runs without the waiting call (the
             // frame's draws are taken out of the machine): a picture that
@@ -3111,7 +3190,11 @@ impl Game {
         // Local co-op split screen: a view per player (empty = one shared
         // picture). Never online: each PC shows its own picture there.
         let split = self.split_views();
-        for fr in frames {
+        let last = frames.len().wrapping_sub(1);
+        for (i, fr) in frames.into_iter().enumerate() {
+            // Jobs that may wait while this frame is drawn without the render
+            // thread being behind: itself, and this tick's uploads (below).
+            let expected = if i == last && native_later.is_some() { 2 } else { 1 };
             let input = if crate::picture_log::on() { self.input_fifo.pop_front() } else { None };
             let hide = self.hide_fifo.pop_front().unwrap_or(false);
             // SOR_AREA_CHANGE=0: decided as the frame comes out.
@@ -3196,7 +3279,7 @@ impl Game {
                             r.keep_frame(fr.commands, *fr.mem, fr.priv_regs);
                             // No in-between frames while the render thread
                             // is behind (a job waits behind this one).
-                            let behind = queue.load(std::sync::atomic::Ordering::Acquire) > 1;
+                            let behind = queue.load(std::sync::atomic::Ordering::Acquire) > expected;
                             let replayable = r.can_replay() && !behind;
                             let kept = Instant::now();
                             let pic = r.present_kept();
@@ -3280,9 +3363,11 @@ impl Game {
     /// Hands the renderer the button prompts for the device in use and the
     /// current bindings, when they change.
     fn send_prompts(&mut self, menu: bool) {
-        // The messages' controller words: on the PC while keyboard and
-        // mouse are in use.
-        let terms = self.device.is_none().then(|| crate::prompts::message_terms(&self.controls));
+        // The messages' controller words: those of the device in use. Not
+        // in an online game: they are written into the game's memory, which
+        // must be the same on every PC (each has its own device and keys).
+        let shared = self.online.as_ref().is_some_and(|o| o.shared());
+        let terms = (self.display.message_words && !shared).then(|| crate::prompts::message_terms(&self.controls, self.device));
         if let Some(m) = self.boot.machine() {
             m.set_pc_terms(terms);
         }
@@ -3740,6 +3825,7 @@ impl Game {
                 let skin_blood = crate::display::blood_amount(self.display.skin_blood);
                 let blood_decals = self.display.blood_decals;
                 let smoke = self.display.smoke_realistic;
+                sor_machine::native::sand::set_enabled(smoke);
                 let strand_hair = self.display.strand_hair;
                 let world = self.display.world;
                 let (tone, auto_ev, fog) = (self.display.tone_mapping, self.display.auto_exposure, self.display.fog);
@@ -5715,11 +5801,13 @@ fn fe_keep() -> usize {
 }
 
 /// A tick's native uploads go to the render thread after the finished frame
-/// (see `tick_body`) with `SOR_NATIVE_AFTER=1`. Off: on the PC that order left
-/// no frame replayable, so no in-between pictures were made (Dec 23).
+/// (see `tick_body`), which does not need them. `SOR_NATIVE_AFTER=0`: in
+/// front of it, the old way. On the PC (Dec 23) the arena had 46 pictures
+/// over 20 ms instead of 205, and the library kept its 120 a second (2,759
+/// in-between pictures against 2,742).
 fn native_after() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SOR_NATIVE_AFTER").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("SOR_NATIVE_AFTER").map_or(true, |v| v.trim() != "0"))
 }
 
 fn show_wake() -> bool {
@@ -5833,14 +5921,27 @@ struct PerfTest {
     /// `SOR_PERF_MOVE=FROM:TO:HEX[,...]`: the same for the left stick
     /// pushed forward or back (00 = forward, ff = back): walking.
     moves: Vec<(u64, u64, u8)>,
+    /// `SOR_PERF_FIGHT=N`: a fight that runs the same every time: Endless
+    /// Arena's waves in the first arena, the player hitting all the time, put
+    /// next to a standing gladiator every N game frames (0 or not set: none),
+    /// and taking no damage. First long blows, then a kill with every hit.
+    fight: u64,
 }
+
+/// Game frames after the load: the warp to the arena, the presses that end
+/// its opening, the first blow.
+const FIGHT_WARP: u64 = 10;
+const FIGHT_OPENING: [u64; 4] = [200, 260, 320, 380];
+const FIGHT_FROM: u64 = 500;
+/// From here every blow kills: deaths and new waves.
+const FIGHT_KILL: u64 = 2300;
 
 impl PerfTest {
     fn from_env() -> Option<PerfTest> {
         let v = std::env::var("SOR_PERF_TEST").ok()?;
         let (path, secs) = v.rsplit_once(',').unwrap_or((&v, "30"));
         let shots = std::env::var("SOR_PERF_SHOTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0, presses: perf_presses(), turns: perf_turns(std::env::var("SOR_PERF_TURN").ok().as_deref()), moves: perf_turns(std::env::var("SOR_PERF_MOVE").ok().as_deref()) })
+        Some(PerfTest { snapshot: path.into(), seconds: secs.trim().parse().unwrap_or(30.0), phase: 0, since: std::time::Instant::now(), shots, shot_n: 0, shot_last: 0, shot_src: "", shot_frame: std::env::var("SOR_PERF_SHOT_FRAME").ok().and_then(|v| v.trim().parse().ok()), start_frame: 0, presses: perf_presses(), turns: perf_turns(std::env::var("SOR_PERF_TURN").ok().as_deref()), moves: perf_turns(std::env::var("SOR_PERF_MOVE").ok().as_deref()), fight: std::env::var("SOR_PERF_FIGHT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0) })
     }
 }
 
@@ -5937,6 +6038,12 @@ impl Game {
                 t.phase = 1;
                 t.since = std::time::Instant::now();
                 t.start_frame = start;
+                if t.fight > 0 {
+                    self.display.cheats.demi_god = true;
+                    if let Some(c) = self.coop_menu.as_mut() {
+                        c.perf_fight();
+                    }
+                }
             }
             1 if t.shot_frame.is_some_and(|n| self.boot.frames as u64 >= t.start_frame + n) => {
                 println!("perf test: shot at game frame {} ({} after the load)", self.boot.frames, self.boot.frames as u64 - t.start_frame);
@@ -5991,6 +6098,7 @@ impl Game {
                     }
                     // Every interval, for checking the lows offline.
                     crate::picture_log::flush();
+                    sor_machine::tick_log::flush();
                     match std::fs::write("perf-frames.csv", r.csv()) {
                         Ok(()) => println!("perf test: frame times in perf-frames.csv"),
                         Err(e) => eprintln!("perf test: cannot write perf-frames.csv: {e}"),
@@ -6086,6 +6194,17 @@ impl Game {
                     println!("online test: {waited:.0} s: back in the lobby: begin again");
                     self.lobby_act(crate::online_lobby::Act::Begin);
                     return;
+                }
+                // SOR_ONLINE_TEST_FLIP=1: this side changes shared settings
+                // every 5 s, as somebody in F1 would (they must stay).
+                if print && std::env::var_os("SOR_ONLINE_TEST_FLIP").is_some() {
+                    let d = &mut self.display;
+                    d.instant_fades = !d.instant_fades;
+                    d.draw_distance = if d.draw_distance == 1 { 4 } else { 1 };
+                    d.blood_pools = if d.blood_pools == 512 { 64 } else { 512 };
+                    self.cull_now = (2.0, 1.5);
+                    self.cull.set(2.0, 1.5);
+                    println!("online test: changed shared settings here");
                 }
                 // SOR_ONLINE_TEST_LEAVE=S: this side leaves after S seconds
                 // (host migration check).

@@ -72,6 +72,10 @@ pub struct NativeFrame {
     /// that is off.
     #[serde(default)]
     pub blood: Vec<(u32, f32)>,
+    /// The sand blowing through the arenas (`crate::smoke::SandPuff`), all
+    /// of it: the game draws only what lies well inside the picture.
+    #[serde(default)]
+    pub sand: Vec<crate::smoke::SandPuff>,
     /// The detailed crowd's ray-tracing stand-ins (shared canned poses);
     /// empty when the crowd is off.
     #[serde(default)]

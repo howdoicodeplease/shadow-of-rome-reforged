@@ -355,6 +355,13 @@ impl Renderer {
         if p.u32(4) & 0x800 != 0 && !(id == 20 && p.u32(4) & 0x4000 != 0) {
             return;
         }
+        // The cutscene bars are left out: the effect covers their lines too.
+        let opened = self.wide.bars_hidden.then(|| {
+            let mut p = p.clone();
+            p.env.open_scissor(self.display.1);
+            p
+        });
+        let p = opened.as_ref().unwrap_or(p);
         // Context 1 at the mark: the scene's frame and depth buffer (the
         // effects draw through context 2 into the same frame).
         let c1 = ctx.env.ctx[0];

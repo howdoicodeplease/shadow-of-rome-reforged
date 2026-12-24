@@ -9,6 +9,11 @@
 //! two ticks shows it where it was at that moment, from that moment's
 //! camera.
 //!
+//! The sand drifting through the arenas is drawn from the game's list of it
+//! (`NativeFrame::sand`) instead: the game leaves out a puff once its middle
+//! is behind the camera, and smoke this close to it is not drawn, so the
+//! clouds came and went as the camera circled the player.
+//!
 //! `SOR_SMOKE_LOOK=original|realistic` wins over the setting;
 //! `SOR_SMOKE_LOG=1` prints what was found.
 //!
@@ -17,19 +22,19 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use sor_gs::draw::Draw;
+use sor_gs::draw::{Draw, NativeCtx};
 use sor_gs::LocalMemory;
-use sor_native::fx::FxVertex;
-use sor_native::items::Camera;
+use sor_native::fx::{FxDraw, FxSet, FxVertex};
+use sor_native::items::{Camera, TargetKey};
 use sor_native::lights::{flicker, LightKind};
-use sor_native::smoke::{self, Puff, SmokeDraw};
+use sor_native::smoke::{self, Puff, SandPuff, SmokeDraw};
 
 use crate::photo::m4;
-use crate::Renderer;
+use crate::{Batch, Renderer};
 
 /// The game's smoke puff: its effect texture (by content, the same in every
 /// area) and the cell of it in texels. (Fires, torches and burning ships
-/// all use it; dust, blood and water spray have cells of their own.)
+/// all use it, and so does dust, tinted like sand: `smoke::heat`.)
 const TEXTURE: u64 = 0x9fd4_f3f6_8825_5259;
 const CELL: [f32; 4] = [0.0, 64.0, 96.0, 160.0];
 /// `ALPHA`: (Cs - Cd) * As + Cd. (The glow of torches adds instead.)
@@ -40,6 +45,12 @@ const BALL: f32 = 0.85;
 /// A new puff matches one of the last tick this close to where it should
 /// be, in radii.
 const NEAR: f32 = 0.35;
+/// A square of the game's is one of the sand it keeps when, seen from the
+/// eye, its middle is this close to it (world units; a tick's drift is
+/// about 2). Along the view it may be up to `SAND_DEEP` of the distance
+/// nearer or farther: the game pulls some sources' puffs to the camera.
+const SAND_NEAR: f32 = 12.0;
+const SAND_DEEP: f32 = 0.2;
 
 #[derive(Clone, Copy)]
 struct Tracked {
@@ -81,6 +92,51 @@ pub(crate) struct Smoke {
     sources: Vec<Source>,
     next: u32,
     time: f32,
+    sand: Sand,
+}
+
+/// The arena's drifting sand, from tick to tick.
+#[derive(Default)]
+struct Sand {
+    frame: u64,
+    time: f32,
+    puffs: Vec<SandPuff>,
+    /// How far each went in the last tick.
+    vel: Vec<[f32; 3]>,
+    /// It was drawn into this picture: the game's own squares of it go.
+    drawn: bool,
+}
+
+impl Sand {
+    fn step(&mut self, frame: u64, now: &[SandPuff]) {
+        if self.frame == frame {
+            return;
+        }
+        let steps = frame.saturating_sub(self.frame);
+        self.frame = frame;
+        self.time += steps.min(2) as f32 / 60.0;
+        // The same place in the game's memory is the same puff until it
+        // dies; the next one there starts back at the source.
+        self.vel = now
+            .iter()
+            .map(|s| {
+                let was = self.puffs.iter().find(|p| p.id == s.id && dist2(p.pos, s.pos) < SAND_NEAR * SAND_NEAR);
+                was.filter(|_| steps == 1).map_or([0.0; 3], |p| std::array::from_fn(|k| s.pos[k] - p.pos[k]))
+            })
+            .collect();
+        self.puffs.clear();
+        self.puffs.extend_from_slice(now);
+    }
+
+    fn has(&self, pos: [f32; 3], eye: [f32; 3]) -> bool {
+        self.drawn
+            && self.puffs.iter().any(|p| {
+                let far = dist2(p.pos, eye).sqrt().max(1.0);
+                let k = far / dist2(pos, eye).sqrt().max(1.0);
+                let at: [f32; 3] = std::array::from_fn(|n| eye[n] + (pos[n] - eye[n]) * k);
+                (k - 1.0).abs() < SAND_DEEP && dist2(p.pos, at) < SAND_NEAR * SAND_NEAR
+            })
+    }
 }
 
 /// `SOR_SMOKE_LOOK`.
@@ -181,7 +237,7 @@ impl Smoke {
     /// The fire under a draw's puffs: where the youngest (still glowing)
     /// ones are, else the lowest; eased over time.
     fn source(&mut self, puffs: &[Puff], up: f32) -> Source {
-        let hot = |p: &Puff| ((p.color[0] - p.color[2]) / 0.6).clamp(0.0, 1.0);
+        let hot = |p: &Puff| ((p.color[0] - p.color[2]) / 0.6).clamp(0.0, 1.0) * smoke::heat(p.color);
         let w: f32 = puffs.iter().map(hot).sum();
         let (pos, size) = if w > 0.05 {
             let mean = |f: &dyn Fn(&Puff) -> f32| puffs.iter().map(|p| f(p) * hot(p)).sum::<f32>() / w;
@@ -232,6 +288,44 @@ impl Renderer {
         }
         noise();
         self.smoke.camera = self.ember_camera();
+    }
+
+    /// The sand drifting through the arena, wherever the camera looks. After
+    /// the 3D scene (as the embers), with that point's GS context.
+    pub(crate) fn sand_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) {
+        self.smoke.sand.drawn = false;
+        // The "haze" switch covers the arenas' sand.
+        if !self.settings.effects.on(crate::effects::Effect::Haze) {
+            return;
+        }
+        let Some(camera) = self.smoke.camera else { return };
+        let Some(atlas) = noise() else { return };
+        let frame = self.frame;
+        if self.replay.alpha.is_none() {
+            let now = self.native.values().next_back().map_or(&[][..], |f| &f.sand);
+            self.smoke.sand.step(frame, now);
+        }
+        if self.smoke.sand.puffs.is_empty() || self.smoke_texture(&atlas).is_none() {
+            return;
+        }
+        let up = if camera.ws[1][1] < 0.0 { 1.0 } else { -1.0 };
+        let back = self.replay.alpha.map_or(0.0, |a| 1.0 - a.clamp(0.0, 1.0));
+        let s = &mut self.smoke.sand;
+        s.drawn = true;
+        let time = s.time - back / 60.0;
+        let puffs = smoke::sand_puffs(&s.puffs, &s.vel, back, time, up);
+        let (sun_dir, sun, ambient) = self.smoke_light();
+        let draw = SmokeDraw { camera, material: smoke::smoke_material(), puffs, fire: [0.0; 3], fire_size: 1.0, fire_light: 0.0, time, sun_dir, sun, ambient, up, inside: 0.45 };
+        let target = TargetKey {
+            fbp: ctx.frame.fbp() as _,
+            fbw: ctx.frame.fbw() as _,
+            psm: ctx.frame.psm() as _,
+            zbuf: Some((ctx.zbuf.zbp() as _, ctx.zbuf.psm() as _)),
+        };
+        // `draw_fx` gives the camera the context's offset: its own here.
+        let ctx = NativeCtx { offset: camera.offset, ..ctx.clone() };
+        let set = FxSet { instance: 0x5a4d_0000, draws: vec![FxDraw::Smoke(draw)], target };
+        self.draw_fx(enc, b, &set, &ctx, mem);
     }
 
     /// Effect draw `i` as realistic smoke, if it is a fire's smoke.
@@ -286,6 +380,8 @@ impl Renderer {
             w.iter().all(|c| c.is_finite()).then_some(w)
         };
         let mut found = Vec::with_capacity(verts.len() / 6);
+        let mut sand = 0;
+        let eye = crate::photo::eye_of(&camera.ws).unwrap_or_default();
         for q in verts.chunks_exact(6) {
             // Corners by texture cell: opposite ones share a diagonal.
             let corner = |u: f32, w: f32| q.iter().find(|v| (v.st[0] - u).abs() < 1.0 && (v.st[1] - w).abs() < 1.0);
@@ -295,14 +391,19 @@ impl Renderer {
             let radius = dist2(wa, wb).sqrt() * 0.5 * BALL * std::f32::consts::FRAC_1_SQRT_2 * 1.2;
             let angle = (b.xy[1] - a.xy[1]).atan2(b.xy[0] - a.xy[0]);
             let color = std::array::from_fn(|k| a.rgba[k] as f32 / 128.0);
+            if self.smoke.sand.has(pos, eye) && smoke::is_sand(a.rgba) {
+                sand += 1;
+                continue;
+            }
             found.push((Puff { pos, radius, seed: [0.0; 3], alpha: (a.rgba[3] as f32 / 128.0).min(1.0), color }, angle));
         }
-        if found.is_empty() {
+        if found.is_empty() && sand == 0 {
             return None;
         }
         let up = if camera.ws[1][1] < 0.0 { 1.0 } else { -1.0 };
         let (puffs, vel) = self.smoke.track(found);
-        let src = self.smoke.source(&puffs, up);
+        // (None left: it was all the sand drawn by `sand_run`.)
+        let src = if puffs.is_empty() { Source { pos: [0.0; 3], size: 1.0, hot: 0.0, seen: 0, id: 0 } } else { self.smoke.source(&puffs, up) };
         let time = self.smoke.time;
         let (sun_dir, sun, ambient) = self.smoke_light();
         let flick = if crate::embers::fire_flicker_on() { flicker(LightKind::Fire, src.id, time).0 } else { 1.0 };
@@ -318,10 +419,16 @@ impl Renderer {
             sun,
             ambient,
             up,
+            inside: 0.0,
         };
         if std::env::var_os("SOR_SMOKE_LOG").is_some() {
             let new = vel.iter().filter(|v| **v == [0.0; 3]).count();
-            eprintln!("smoke: frame {frame} draw {i} puffs {} new {new} fire {:.0?} size {:.0} hot {:.2} sun {sun:.2?} {sun_dir:.2?} ambient {ambient:.2?}", draw.puffs.len(), src.pos, src.size, src.hot);
+            eprintln!("smoke: frame {frame} draw {i} sand {sand} puffs {} new {new} fire {:.0?} size {:.0} hot {:.2} sun {sun:.2?} {sun_dir:.2?} ambient {ambient:.2?}", draw.puffs.len(), src.pos, src.size, src.hot);
+        }
+        if std::env::var("SOR_SMOKE_LOG").is_ok_and(|v| v == "2") {
+            for (p, v) in draw.puffs.iter().zip(&vel) {
+                eprintln!("puff {frame} {:.3} {:.1} {:.1} {:.1} r {:.1} a {:.3} v {:.2} {:.2} {:.2}", p.seed[0], p.pos[0], p.pos[1], p.pos[2], p.radius, p.alpha, v[0], v[1], v[2]);
+            }
         }
         self.smoke.kept.insert(i, Kept { draw: draw.clone(), vel });
         Some(draw)
@@ -363,7 +470,10 @@ impl Renderer {
             let w = if k == n { 0.1 } else { 0.2 };
             amb.iter_mut().zip(l.color).for_each(|(a, c)| *a += c * w);
         }
-        (sun.to_light, dim(sun.color.map(|c| c * 0.4), 0.4), dim(amb, 0.2))
+        // Smoke is grey: the blue of the game's fill lights, which sets off
+        // its people, would paint it teal. A little of the colour stays.
+        let pale = |c: [f32; 3]| c.map(|v| lum(c) + (v - lum(c)) * 0.35);
+        (sun.to_light, dim(pale(sun.color).map(|c| c * 0.4), 0.4), dim(pale(amb), 0.2))
     }
 
     /// The noise atlas on the backend (None: it cannot draw smoke).
@@ -424,5 +534,36 @@ mod tests {
         let b = s.source(&[puff(200.0, 80.0), puff(30.0, 25.0)], 1.0);
         assert_eq!(a.id, b.id);
         assert!(b.pos[1] < 15.0, "eased, no jump: {:?}", b.pos);
+    }
+
+    #[test]
+    fn the_games_own_sand_is_found_again() {
+        let eye = [2000.0, 150.0, -3500.0];
+        let at = |id: u32, x: f32| SandPuff { id, pos: [x, 4.0, -5279.0], from: [4291.0, 0.0, -5915.0], half: 90.0, rgba: [133, 119, 95, 22] };
+        let mut s = Sand::default();
+        s.step(7, &[at(1, 3847.0), at(2, 3300.0)]);
+        s.step(8, &[at(1, 3846.0), at(2, 4291.0)]);
+        s.drawn = true;
+        assert_eq!(s.vel, vec![[-1.0, 0.0, 0.0], [0.0; 3]], "the second died and was born again");
+        // Pulled to the camera by the game.
+        let p = [3846.0, 4.0, -5279.0];
+        let near: [f32; 3] = std::array::from_fn(|k| eye[k] + (p[k] - eye[k]) * 0.96);
+        assert!(s.has(p, eye) && s.has(near, eye));
+        // Dust at a fighter's feet in front of it is not.
+        let feet: [f32; 3] = std::array::from_fn(|k| eye[k] + (p[k] - eye[k]) * 0.5);
+        assert!(!s.has(feet, eye) && !s.has([3846.0, 4.0, -5200.0], eye));
+        s.drawn = false;
+        assert!(!s.has(p, eye));
+    }
+
+    #[test]
+    fn dust_is_not_a_fire() {
+        let mut s = Smoke { frame: 1, ..Default::default() };
+        // The arena's sand gusts and the harbour's dust.
+        for color in [[1.0, 0.93, 0.74], [0.51, 0.44, 0.34]] {
+            assert_eq!(s.source(&[Puff { color, ..puff(10.0, 20.0) }], 1.0).hot, 0.0);
+            s.sources.clear();
+        }
+        assert!(s.source(&[Puff { color: [1.27, 0.72, 0.31], ..puff(10.0, 20.0) }], 1.0).hot > 0.9);
     }
 }

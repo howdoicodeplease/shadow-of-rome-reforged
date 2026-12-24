@@ -95,6 +95,7 @@ impl Renderer {
                 groups.push(cur);
             }
         }
+        self.scene.start_recording();
         let [sx, sy] = self.settings.scale;
         let mut cleared = Vec::new();
         self.scene.gs_flushes += 1;
@@ -103,7 +104,7 @@ impl Renderer {
         // the groups in one list that moves textures between groups itself
         // (`encode_gs_many`); each submission there costs CPU time.
         #[cfg(windows)]
-        let one_list = matches!(self.scene.rhi, Some(Rhi::Dx12(_))) && std::env::var("SOR_DX12_GS_SPLIT").map_or(true, |v| v != "1");
+        let one_list = matches!(self.scene.rhi.as_ref(), Some(Rhi::Dx12(_))) && std::env::var("SOR_DX12_GS_SPLIT").map_or(true, |v| v != "1");
         #[cfg(windows)]
         let mut pending: Vec<GsBatch> = Vec::new();
         for group in &groups {
@@ -207,7 +208,7 @@ impl Renderer {
                 // the queue first, then ours, on the same queue.
                 #[cfg(windows)]
                 Some(Rhi::Dx12(r)) => {
-                    let mut cbs = std::mem::take(&mut self.scene.queued);
+                    let mut cbs = self.scene.queued.take();
                     cbs.push(done.finish());
                     self.queue.submit(cbs);
                     if !r.encode_gs(&batch) {
@@ -223,7 +224,7 @@ impl Renderer {
         #[cfg(windows)]
         if !pending.is_empty() {
             let done = std::mem::replace(enc, self.device.create_command_encoder(&Default::default()));
-            let mut cbs = std::mem::take(&mut self.scene.queued);
+            let mut cbs = self.scene.queued.take();
             cbs.push(done.finish());
             self.queue.submit(cbs);
             if let Some(Rhi::Dx12(r)) = self.scene.rhi.as_mut() {
@@ -260,6 +261,7 @@ pub(crate) fn fs_hook<'a>(
     #[cfg(not(windows))]
     let _ = queue;
     Some(move |enc: &mut gpu::CommandEncoder, fp: &sor_native_rhi::fs::FsPass| -> bool {
+        scene.start_recording();
         match scene.rhi.as_mut() {
             Some(Rhi::Vk(r)) => {
                 if !r.fs_supported(fp.format) {
@@ -283,7 +285,7 @@ pub(crate) fn fs_hook<'a>(
                     return false;
                 }
                 let done = std::mem::replace(enc, device.create_command_encoder(&Default::default()));
-                let mut cbs = std::mem::take(&mut scene.queued);
+                let mut cbs = scene.queued.take();
                 cbs.push(done.finish());
                 queue.submit(cbs);
                 r.encode_fs(fp)
@@ -296,7 +298,8 @@ pub(crate) fn fs_hook<'a>(
 impl Renderer {
     /// Submits the native backend's queued command buffers, then `enc`.
     pub(crate) fn submit_with_native(&mut self, enc: gpu::CommandEncoder) {
-        let mut cbs = std::mem::take(&mut self.scene.queued);
+        self.scene.start_recording();
+        let mut cbs = self.scene.queued.take();
         cbs.push(enc.finish());
         let index = self.queue.submit(cbs);
         if let (Some(r), Some(i)) = (self.scene.rhi.as_mut(), Some(&index)) {

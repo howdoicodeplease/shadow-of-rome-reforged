@@ -69,13 +69,25 @@ pub enum DecalKind {
 /// One realistic blood draw: its box corners are
 /// [`FxPrepared::decal_vertices`]`[verts]`; drawn colour only with
 /// `dst * src` blending and the scene depth bound (group 0 binding 1).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DecalRec {
     pub kind: DecalKind,
     pub params: DecalParams,
+    /// After `params` in the uniform: blood's `splats`, always
+    /// `decal::SPLATS` of them (empty for smoke).
+    pub splats: Vec<[f32; 4]>,
     pub tex: Tex,
+    /// Group 0 binding 2: blood's second splat texture.
+    pub tex2: Tex,
     pub sampler: usize,
     pub verts: usize,
+}
+
+impl DecalRec {
+    /// The uniform's bytes.
+    pub fn uniform(&self) -> Vec<u8> {
+        [bytemuck::bytes_of(&self.params), bytemuck::cast_slice(&self.splats)].concat()
+    }
 }
 
 /// Realistic blood on the ground (F1 > Display > World > Blood look).
@@ -119,7 +131,7 @@ impl BloodDecals {
 fn blood_tuning() -> ([f32; 7], bool) {
     static T: std::sync::OnceLock<([f32; 7], bool)> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
-        let mut t = [8.0, 26.0, 45.0, 200.0, 1.0, 0.5, 1.5];
+        let mut t = [8.0, 26.0, 45.0, 200.0, 1.0, 0.5, 0.45];
         if let Ok(v) = std::env::var("SOR_BLOOD_TUNE") {
             for (i, x) in v.split(',').enumerate().take(7) {
                 if let Ok(f) = x.trim().parse::<f32>() {
@@ -248,6 +260,7 @@ impl Prep {
     pub fn prepare_fx(&mut self, t: &Target, set: &FxSet) -> FxPrepared {
         self.stats.items += 1;
         let mut out = FxPrepared::default();
+        let mut pools = Vec::new();
         for d in &set.draws {
             if let FxDraw::Smoke(sm) = d {
                 if t.has_depth {
@@ -255,7 +268,7 @@ impl Prep {
                 }
                 continue;
             }
-            if self.blood_decals.realistic && t.has_depth && self.decal_draw(t, d, &mut out) {
+            if self.blood_decals.realistic && t.has_depth && self.decal_draw(d, &mut pools) {
                 continue;
             }
             let mut tris = Vec::new();
@@ -347,6 +360,9 @@ impl Prep {
                 out.vertices.push(tris);
             }
         }
+        for p in pools {
+            self.pools_draw(t, p, &mut out);
+        }
         out
     }
 }
@@ -398,13 +414,14 @@ impl Prep {
             tune: [k[0], k[1], k[2], k[3]],
             tune2: [k[4], k[5], k[6], 0.0],
         };
-        out.decals.push(DecalRec { kind: DecalKind::Smoke, params, tex, sampler: 1, verts: out.decal_vertices.len() });
+        out.decals.push(DecalRec { kind: DecalKind::Smoke, params, splats: Vec::new(), tex, tex2: Tex::Dummy, sampler: 1, verts: out.decal_vertices.len() });
         out.decal_vertices.push(verts);
     }
 
-    /// Realistic blood: a blood strip as projected decals (`false`: the
-    /// draw is not one, or cannot be; it is drawn the game's way).
-    fn decal_draw(&mut self, t: &Target, d: &FxDraw, out: &mut FxPrepared) -> bool {
+    /// Realistic blood: a blood strip as projected decals, put with the
+    /// others of its item (`false`: the draw is not one, or cannot be; it is
+    /// drawn the game's way).
+    fn decal_draw(&mut self, d: &FxDraw, pools: &mut Vec<Pools>) -> bool {
         let FxDraw::Strip(sd) = d else { return false };
         let Some(decals) = sor_native::decal::strip_decals(sd) else { return false };
         if decals.is_empty() {
@@ -419,19 +436,32 @@ impl Prep {
             return false;
         }
         let cam = d.camera();
-        let Some(inv) = sor_native::decal::invert(&cam.ws) else { return false };
-        let Some(eye) = sor_native::decal::eye(&inv) else { return false };
+        // The game's splats come in two textures, in turns: all of them
+        // that share a view and fog are painted together.
+        let joins = |p: &Pools| p.camera == cam && p.fog == m.fog && (p.tex.contains(&tex) || p.tex.len() < 2);
+        let at = match pools.iter().position(joins) {
+            Some(at) => at,
+            None => {
+                pools.push(Pools { camera: cam, fog: m.fog, tex: Vec::new(), splats: Vec::new() });
+                pools.len() - 1
+            }
+        };
+        let p = &mut pools[at];
+        let which = p.tex.iter().position(|t| *t == tex).unwrap_or_else(|| {
+            p.tex.push(tex);
+            p.tex.len() - 1
+        });
+        p.splats.extend(decals.into_iter().map(|d| (d, which)));
+        true
+    }
+
+    /// Draws an item's realistic blood.
+    fn pools_draw(&mut self, t: &Target, pools: Pools, out: &mut FxPrepared) {
+        let cam = pools.camera;
+        let Some(inv) = sor_native::decal::invert(&cam.ws) else { return };
+        let Some(eye) = sor_native::decal::eye(&inv) else { return };
         let (k, debug) = blood_tuning();
         let reach = sor_native::decal::Reach { above: k[0], below: k[1] };
-        let mut verts = Vec::with_capacity(decals.len() * 30);
-        for dec in &decals {
-            let age = self.blood_decals.age(dec.key());
-            sor_native::decal::decal_box(dec, &cam.ws, eye, reach, age, &mut verts);
-        }
-        if verts.is_empty() {
-            return true;
-        }
-        self.stats.triangles += verts.len() as u64 / 3;
         let light = self.blood_decals.light;
         let params = DecalParams {
             inv_ws: inv,
@@ -443,17 +473,46 @@ impl Prep {
                 None => [0.0; 4],
             },
             light_col: [1.0, 1.0, 1.0, k[6]],
-            fog: match m.fog {
+            fog: match pools.fog {
                 Some(c) => [c[0] as f32, c[1] as f32, c[2] as f32, 1.0],
                 None => [0.0; 4],
             },
             tune: [k[0], k[1], k[2], k[3]],
             tune2: [k[4], k[5], 0.0, 0.0],
         };
-        out.decals.push(DecalRec { kind: DecalKind::Blood, params, tex, sampler: 1, verts: out.decal_vertices.len() });
-        out.decal_vertices.push(verts);
-        true
+        for splats in sor_native::decal::batches(pools.splats, reach) {
+            let mut verts = Vec::with_capacity(splats.len() * 30);
+            let mut rows = Vec::with_capacity(sor_native::decal::SPLATS * 5);
+            let near = sor_native::decal::neighbours(&splats, reach);
+            for (k, ((dec, which), near)) in splats.iter().zip(near).enumerate() {
+                let age = self.blood_decals.age(dec.key());
+                rows.extend(sor_native::decal::splat_params(dec, eye, age, *which));
+                let from = verts.len();
+                sor_native::decal::decal_box(dec, &cam.ws, eye, reach, k as f32, &mut verts);
+                for v in &mut verts[from..] {
+                    v.s_row = std::array::from_fn(|b| (near >> (16 * b) & 0xffff) as f32);
+                }
+            }
+            if verts.is_empty() {
+                continue;
+            }
+            rows.resize(sor_native::decal::SPLATS * 5, [0.0; 4]);
+            self.stats.triangles += verts.len() as u64 / 3;
+            let tex2 = pools.tex.get(1).copied().unwrap_or(pools.tex[0]);
+            out.decals.push(DecalRec { kind: DecalKind::Blood, params, splats: rows, tex: pools.tex[0], tex2, sampler: 1, verts: out.decal_vertices.len() });
+            out.decal_vertices.push(verts);
+        }
     }
+}
+
+/// Blood that is painted together: the same view and fog, at most two
+/// textures.
+struct Pools {
+    camera: sor_native::items::Camera,
+    fog: Option<[u8; 3]>,
+    tex: Vec<Tex>,
+    /// Each splat and which of `tex` it uses.
+    splats: Vec<(sor_native::decal::Decal, usize)>,
 }
 
 #[cfg(test)]

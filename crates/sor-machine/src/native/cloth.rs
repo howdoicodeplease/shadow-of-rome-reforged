@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use sor_native::cloth::{self as sim, ClothParams, ClothSet, Collider, LentPiece, V3};
 use sor_native::items::{MeshKey, ModelDraw, ModelMesh, ModelProgram, ModelVertex, PartKey};
+use sor_native::pool::Later;
 use sor_native::{Item, NativeFrame};
 use sor_native::frame::mesh_forget;
 
@@ -66,6 +67,12 @@ pub fn enabled() -> bool {
         }
         n => n != 0,
     }
+}
+
+/// `SOR_CLOTH_AHEAD=0`: every step waits for the end of the game's frame.
+fn ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_CLOTH_AHEAD").map_or(true, |v| v.trim() != "0"))
 }
 
 fn rd32(ram: &Ram, addr: u32) -> u32 {
@@ -400,6 +407,21 @@ pub struct ClothPass {
     area: Option<u32>,
     /// Pieces simulated last frame (`SOR_CLOTH_TRACE`).
     trace: bool,
+    /// The frame being gathered; `None` until its first model.
+    now: Option<Gathered>,
+}
+
+/// One frame's cloth, stepped beside the game while the game still builds
+/// the rest of the frame.
+struct Gathered {
+    /// Entries of the frame looked at so far.
+    seen: usize,
+    /// [`ClothPass::up`] before the frame.
+    up: [f32; 3],
+    /// Steps handed to the pool, one per model instance, oldest first.
+    out: Vec<(Vec<Place>, Later<Vec<Done>>)>,
+    /// Steps that came back, in the order they were gathered.
+    back: Vec<(Place, Option<Vec<ModelMesh>>)>,
 }
 
 impl ClothPass {
@@ -459,33 +481,39 @@ impl ClothPass {
         prof
     }
 
-    /// Steps the gathered pieces, spread over the cores, then hands out mesh
-    /// keys in the order the pieces were gathered: the frame is the same
-    /// whichever core did what. Returns how many were simulated.
-    fn run(
+    /// Waits for the steps handed out so far.
+    fn settle(&mut self, g: &mut Gathered) {
+        for (places, step) in g.out.drain(..) {
+            // A step that panicked loses its pieces: drawn as the game
+            // posed them, and started afresh next frame.
+            let mut done = step.get().unwrap_or_default().into_iter();
+            for place in places {
+                let Some(Done { piece, meshes, stray }) = done.next() else { continue };
+                self.set.give_back(place.key, piece);
+                if let (true, Some(meshes)) = (self.trace && self.frame % 60 == 0, &meshes) {
+                    let verts: usize = meshes.iter().map(|m| m.vertices.len()).sum();
+                    eprintln!("cloth: inst {:#x} part {}: {verts} verts, max off animation {stray:.2}", place.key.instance, place.key.part >> 8);
+                }
+                g.back.push((place, meshes));
+            }
+        }
+    }
+
+    /// Hands out mesh keys in the order the pieces were gathered, so the
+    /// frame is the same whichever core did what. Returns how many pieces
+    /// were simulated.
+    fn hand_out(
         &mut self,
-        jobs: Vec<(Place, Job)>,
+        back: Vec<(Place, Option<Vec<ModelMesh>>)>,
         swaps: &mut Vec<(usize, MeshKey, MeshKey)>,
         uploads: &mut Vec<(MeshKey, ModelMesh)>,
         forget: &mut Vec<MeshKey>,
     ) -> usize {
-        let (places, work): (Vec<Place>, Vec<Job>) = jobs.into_iter().unzip();
-        let done: Vec<Option<Done>> = if sor_native::pool::on() {
-            sor_native::pool::global().share_map(work, Job::run)
-        } else {
-            work.into_iter().map(|j| Some(j.run())).collect()
-        };
         let mut pieces = 0;
-        for (place, done) in places.into_iter().zip(done) {
-            let Some(Done { piece, meshes, stray }) = done else { continue };
-            self.set.give_back(place.key, piece);
+        for (place, meshes) in back {
             let Some(meshes) = meshes else { continue };
             pieces += 1;
             let inst = place.key.instance;
-            if self.trace && self.frame % 60 == 0 {
-                let verts: usize = meshes.iter().map(|m| m.vertices.len()).sum();
-                eprintln!("cloth: inst {inst:#x} part {}: {verts} verts, max off animation {stray:.2}", place.key.part >> 8);
-            }
             for (out, orig) in meshes.into_iter().zip(place.keys) {
                 let next = &mut self.next_key;
                 if mesh_forget() {
@@ -516,29 +544,24 @@ impl ClothPass {
         pieces
     }
 
-    /// Runs once per frame on the frame's items, before they are sent.
-    pub fn apply(&mut self, frame: &mut NativeFrame, ram: &Ram) {
-        if !enabled() {
-            if !self.set.is_empty() {
-                self.set.clear();
-            }
-            frame.forget.extend(self.live.drain().map(|(_, (k, _))| k));
-            return;
+    /// Starts the cloth of the models built since the last call, on other
+    /// cores, while the game goes on with its frame. [`ClothPass::apply`]
+    /// starts what this has not seen.
+    pub fn ahead(&mut self, frame: &NativeFrame, ram: &Ram) {
+        if enabled() && ahead_on() {
+            self.gather(frame, ram);
         }
-        self.trace = super::env_set!("SOR_CLOTH_TRACE");
-        let area = rd32(ram, AREA_NO) & 0xffff;
-        if self.area != Some(area) {
-            self.area = Some(area);
-            self.set.clear();
-        }
-        self.frame += 1;
-        self.set.begin_frame();
-        let mut uploads: Vec<(MeshKey, ModelMesh)> = Vec::new();
-        let mut pieces = 0;
-        let mut jobs: Vec<(Place, Job)> = Vec::new();
-        // (entry, the game's mesh, the simulated one drawn instead)
-        let mut swaps: Vec<(usize, MeshKey, MeshKey)> = Vec::new();
-        for ei in 0..frame.entries.len() {
+    }
+
+    /// Gathers the pieces of the entries not looked at yet and hands their
+    /// steps out.
+    fn gather(&mut self, frame: &NativeFrame, ram: &Ram) {
+        let mut g = self.now.take().unwrap_or_else(|| {
+            self.frame += 1;
+            self.set.begin_frame();
+            Gathered { seen: 0, up: self.up, out: Vec::new(), back: Vec::new() }
+        });
+        for ei in g.seen..frame.entries.len() {
             let Item::Models(set) = &frame.entries[ei].item else { continue };
             let inst = set.instance;
             // Attached models (helmets, armour, props) have their own
@@ -601,6 +624,7 @@ impl ClothPass {
                     Some(Collider::Capsule { a: apply(m, b.a), b: apply(m, b.b), radius: b.radius })
                 })
                 .collect();
+            let (mut places, mut jobs) = (Vec::new(), Vec::new());
             let mut parts: Vec<(&u32, &Plan)> = prof.parts.iter().collect();
             parts.sort_unstable_by_key(|(p, _)| **p);
             for (&p, plan) in parts {
@@ -614,13 +638,13 @@ impl ClothPass {
                 let meshes: Option<Vec<Arc<ModelMesh>>> = keys.iter().map(|k| self.meshes.get(k).cloned()).collect();
                 let Some(meshes) = meshes else { continue };
                 let key = PartKey { instance: inst, part: p << 8 };
-                if jobs.iter().any(|(at, _)| at.key == key) {
+                if g.out.iter().any(|(at, _)| at.iter().any(|at| at.key == key)) {
                     // The same piece again (its model is drawn twice): the
                     // second step continues from the first.
-                    pieces += self.run(std::mem::take(&mut jobs), &mut swaps, &mut uploads, &mut frame.forget);
+                    self.settle(&mut g);
                 }
-                let place = Place { entry: ei, key, keys: keys.clone() };
-                let job = Job {
+                places.push(Place { entry: ei, key, keys: keys.clone() });
+                jobs.push(Job {
                     piece: self.set.lend(key),
                     free: plan.free.clone(),
                     canon: plan.canon.clone(),
@@ -629,11 +653,55 @@ impl ClothPass {
                     params,
                     colliders: colliders.clone(),
                     wind,
-                };
-                jobs.push((place, job));
+                });
+            }
+            if jobs.is_empty() {
+                continue;
+            }
+            g.out.push((places, sor_native::pool::global().later(jobs, |jobs| jobs.into_iter().map(Job::run).collect())));
+            if !sor_native::pool::on() {
+                self.settle(&mut g);
             }
         }
-        pieces += self.run(jobs, &mut swaps, &mut uploads, &mut frame.forget);
+        g.seen = frame.entries.len();
+        self.now = Some(g);
+    }
+
+    /// Runs once per frame on the frame's items, before they are sent.
+    pub fn apply(&mut self, frame: &mut NativeFrame, ram: &Ram) {
+        if !enabled() {
+            self.now = None;
+            if !self.set.is_empty() {
+                self.set.clear();
+            }
+            frame.forget.extend(self.live.drain().map(|(_, (k, _))| k));
+            return;
+        }
+        self.trace = super::env_set!("SOR_CLOTH_TRACE");
+        let area = rd32(ram, AREA_NO) & 0xffff;
+        if self.area != Some(area) {
+            self.area = Some(area);
+            if let Some(mut g) = self.now.take() {
+                // Begun with the cloth of the area that was left: again,
+                // from nothing.
+                self.settle(&mut g);
+                self.up = g.up;
+                g.back.clear();
+                g.seen = 0;
+                self.now = Some(g);
+            }
+            self.set.clear();
+        }
+        self.gather(frame, ram);
+        let mut back = Vec::new();
+        if let Some(mut g) = self.now.take() {
+            self.settle(&mut g);
+            back = g.back;
+        }
+        let mut uploads: Vec<(MeshKey, ModelMesh)> = Vec::new();
+        // (entry, the game's mesh, the simulated one drawn instead)
+        let mut swaps: Vec<(usize, MeshKey, MeshKey)> = Vec::new();
+        let pieces = self.hand_out(back, &mut swaps, &mut uploads, &mut frame.forget);
         for (ei, orig, ck) in swaps {
             // Simulated keys are never a mesh the game sent, so an entry's
             // swaps cannot chain.

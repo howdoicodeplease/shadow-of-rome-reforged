@@ -26,7 +26,11 @@ const PAD_TRIANGLE: usize = 3;
 const PAD_L1: usize = 4;
 const PAD_R1: usize = 5;
 const PAD_R2: usize = 7;
+const PAD_L2: usize = 6;
+const PAD_L3: usize = 8;
+const PAD_R3: usize = 9;
 const PAD_START: usize = 10;
+const PAD_SELECT: usize = 11;
 /// `Controls` action indices of Start and the other buttons the messages
 /// name, and of the sticks' and d-pad's directions.
 const START: usize = 19;
@@ -94,14 +98,44 @@ pub fn prompt_set(c: &Controls, device: Option<PadKind>, in_menu: bool) -> Promp
     }
 }
 
-/// What the game's messages should say for each controller part while
-/// keyboard and mouse are in use (see `sor_machine::pcterms`): "Left
-/// Shift key" for "R1 button", "W key" for the left stick pushed forward,
-/// "mouse" for the right stick. Each with shorter forms for messages with
-/// little room.
-pub fn message_terms(c: &Controls) -> sor_machine::pcterms::Terms {
+/// What the game's messages should say for each controller part (see
+/// `sor_machine::pcterms`), on the device in use.
+pub fn message_terms(c: &Controls, device: Option<PadKind>) -> sor_machine::pcterms::Terms {
+    match device {
+        None => keyboard_terms(c),
+        Some(kind) => pad_terms(c, kind),
+    }
+}
+
+/// The controller's own names, through the player's button layout: "RB
+/// button" for "R1 button", "D-pad" for the directional button. The sticks
+/// keep the game's words.
+fn pad_terms(c: &Controls, kind: PadKind) -> sor_machine::pcterms::Terms {
+    let name = |i: usize| button_label(c.pad_map.0[i], Some(kind));
+    let button = |i: usize| {
+        let n = name(i);
+        if n.starts_with("D-pad") || n.ends_with("Stick") { n } else { format!("{n} button") }
+    };
+    let mut t = sor_machine::pcterms::Terms::new();
+    for (tok, i) in [
+        ("L1", PAD_L1), ("R1", PAD_R1), ("L2", PAD_L2), ("R2", PAD_R2), ("L3", PAD_L3), ("R3", PAD_R3),
+        ("SELECT", PAD_SELECT), ("START", PAD_START),
+    ] {
+        t.insert(tok.into(), button(i));
+    }
+    t.insert("L1R1".into(), format!("{} and {} buttons", name(PAD_L1), name(PAD_R1)));
+    t.insert("DPAD".into(), "D-pad".into());
+    t.insert("DPADS".into(), "D-pad".into());
+    t
+}
+
+/// The keys and mouse buttons: "Left Shift key" for "R1 button", "W key"
+/// for the left stick pushed forward, "mouse" for the right stick. Each
+/// with shorter forms for messages with little room.
+fn keyboard_terms(c: &Controls) -> sor_machine::pcterms::Terms {
     use crate::input::input_name;
-    // Full ("Left Shift key"), short ("LShift key") and bare ("LShift").
+    // Full ("Left Shift key"), short ("L Shift key"), without the side
+    // ("Shift key") and bare ("L Shift").
     let forms = |i: usize| -> Option<String> {
         let b = *c.bindings(i).first()?;
         let short = match input_prompt(b) {
@@ -114,7 +148,10 @@ pub fn message_terms(c: &Controls) -> sor_machine::pcterms::Terms {
             Input::Mouse(MouseButton::Middle) => "middle mouse button\tmiddle click".into(),
             Input::Mouse(_) => format!("{} button\t{short}", display_name(b)),
             Input::WheelUp | Input::WheelDown => format!("{}\t{short}", display_name(b).to_lowercase()),
-            Input::Key(_) => format!("{} key\t{short} key\t{short}", display_name(b)),
+            Input::Key(_) => {
+                let side = short.trim_start_matches("L ").trim_start_matches("R ");
+                format!("{} key\t{short} key\t{side} key\t{short}", display_name(b))
+            }
         })
     };
     let mut t = sor_machine::pcterms::Terms::new();
@@ -123,9 +160,29 @@ pub fn message_terms(c: &Controls) -> sor_machine::pcterms::Terms {
             t.insert(tok.into(), f);
         }
     }
-    for (tok, i) in [("FORWARD", MOVE_UP), ("BACKWARD", MOVE_DOWN), ("LEFT", MOVE_LEFT), ("RIGHT", MOVE_RIGHT)] {
+    for (tok, i) in [
+        ("FORWARD", MOVE_UP), ("BACKWARD", MOVE_DOWN), ("LEFT", MOVE_LEFT), ("RIGHT", MOVE_RIGHT),
+        ("UP", DPAD_UP), ("DOWN", DPAD_DOWN), ("DLEFT", DPAD_LEFT), ("DRIGHT", DPAD_RIGHT),
+    ] {
         if let Some(f) = forms(i) {
             t.insert(tok.into(), f);
+        }
+    }
+    // Two at once: "Q and Left Shift keys", "Q key and right mouse button".
+    let pair = |a: usize, b: usize, word: &str| -> Option<String> {
+        let one = |i: usize| c.bindings(i).first().copied();
+        Some(match (one(a)?, one(b)?) {
+            (x @ Input::Key(_), y @ Input::Key(_)) if word == "or" => format!("{} or {} key", display_name(x), display_name(y)),
+            (x @ Input::Key(_), y @ Input::Key(_)) => format!("{} {word} {} keys", display_name(x), display_name(y)),
+            _ => {
+                let full = |i: usize| forms(i).and_then(|f| f.split('\t').next().map(str::to_string));
+                format!("{} {word} {}", full(a)?, full(b)?)
+            }
+        })
+    };
+    for (tok, p) in [("L1R1", pair(L1, R1, "and")), ("STEER", pair(MOVE_LEFT, MOVE_RIGHT, "or"))] {
+        if let Some(p) = p {
+            t.insert(tok.into(), p);
         }
     }
     // The left stick as a whole: "WASD keys" when each is one letter.
@@ -249,7 +306,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let c = Controls::load(&dir);
         let _ = std::fs::remove_dir_all(&dir);
-        let t = message_terms(&c);
+        let t = message_terms(&c, None);
         assert_eq!(t["MOVE"].split('\t').next(), Some("WASD keys"));
         assert_eq!(t["FORWARD"].split('\t').next(), Some("W key"));
         assert!(t["R1"].starts_with("Left Shift key"), "{}", t["R1"]);
@@ -260,6 +317,20 @@ mod tests {
         assert_eq!(t["ICON1"], "button");
         assert_eq!(t["ICON2"], "button");
         assert_eq!(t["ICON3"], "key");
+        assert_eq!(t["STEER"], "A or D key");
+        assert_eq!(t["L1R1"], "Q and Left Shift keys");
+        assert_eq!(t["DRIGHT"].split('\t').next(), Some("Right Arrow key"));
+    }
+
+    #[test]
+    fn message_terms_name_the_controllers_buttons() {
+        let c = Controls::load(std::path::Path::new("/nonexistent"));
+        let t = message_terms(&c, Some(PadKind::Xbox));
+        assert_eq!((t["R1"].as_str(), t["SELECT"].as_str(), t["L1R1"].as_str()), ("RB button", "View button", "LB and RB buttons"));
+        assert_eq!(t["R3"], "Right Stick");
+        let t = message_terms(&c, Some(PadKind::PlayStation));
+        assert_eq!((t["R1"].as_str(), t["START"].as_str()), ("R1 button", "Options button"));
+        assert!(!t.contains_key("MOVE") && !t.contains_key("ICON2"));
     }
 
     #[test]

@@ -58,10 +58,12 @@ struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) @interpolate(linear) color: vec4<f32>,
     @location(1) @interpolate(linear) stq: vec3<f32>,
-    // Screen motion to last frame, in GS pixels (previous - current), as
-    // DLSS, FSR and XeSS take it (scaled by the integration if an SDK wants
-    // another unit).
-    @location(2) @interpolate(linear) motion: vec2<f32>,
+    // Last frame's x, y, w times Q and this frame's place, both from the
+    // picture's middle in GS pixels (`moved`): the motion in GS pixels
+    // (previous - current), as DLSS, FSR and XeSS take it (scaled by the
+    // integration if an SDK wants another unit).
+    @location(2) @interpolate(linear) motion: vec3<f32>,
+    @location(6) @interpolate(linear) now: vec2<f32>,
     // World position and normal times Q (divide by stq.z, like S/T), for
     // per-pixel material shading (sor-native-rhi shaders/model_material.wgsl).
     @location(3) @interpolate(linear) wq: vec3<f32>,
@@ -127,6 +129,8 @@ fn clip_flags(k: vec4<f32>) -> u32 {
 struct Rec {
     k: vec4<f32>,
     p: vec3<f32>,
+    // The same point last frame (world space).
+    old: vec3<f32>,
     col: vec3<f32>,
     uv: vec2<f32>,
     n: vec3<f32>,
@@ -154,6 +158,7 @@ fn cut(p: Rec, q: Rec, pl: u32) -> Rec {
     var r: Rec;
     r.k = (q.k - p.k) * t + p.k;
     r.p = (q.p - p.p) * t + p.p;
+    r.old = (q.old - p.old) * t + p.old;
     r.col = (q.col - p.col) * t + p.col;
     r.uv = (q.uv - p.uv) * t + p.uv;
     r.n = (q.n - p.n) * t + p.n;
@@ -182,7 +187,7 @@ fn dropped() -> VOut {
     return o;
 }
 
-// The GS vertex of a world point. `motion_from`: last frame's world
+// The GS vertex of a world point. `prev`: last frame's world
 // position of the same point (only used when P.jitter.z != 0).
 fn gs_vertex(pw: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, prev: vec3<f32>, nw: vec3<f32>) -> VOut {
     var o: VOut;
@@ -196,10 +201,14 @@ fn gs_vertex(pw: vec3<f32>, uv: vec2<f32>, rgb: vec3<f32>, prev: vec3<f32>, nw: 
     // Jitter moves the picture, not the motion vectors.
     let jx = xy + P.jitter.xy;
     o.pos = vec4(jx.x / P.offset_size.z * 2.0 - 1.0, 1.0 - jx.y / P.offset_size.w * 2.0, clamp(z * P.misc.y, 0.0, 1.0), 1.0);
-    o.motion = vec2(0.0);
+    o.motion = vec3(0.0, 0.0, 1.0);
+    o.now = vec2(0.0);
     if (P.jitter.z != 0.0) {
         let pp = P.prev_ws * vec4(prev, 1.0);
-        o.motion = pp.xy / pp.w - s.xy * q;
+        // About the picture's middle, so the small numbers stay exact.
+        let mid = P.offset_size.xy + P.offset_size.zw * 0.5;
+        o.motion = vec3(pp.xy - mid * pp.w, pp.w) * q;
+        o.now = s.xy * q - mid;
     }
     o.color = vec4(rgb, P.misc.x);
     o.stq = vec3(uv * q, q);
@@ -289,7 +298,6 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let reject = prog == 0u || (prog >= 2u && prog <= 4u) || prog == 7u || prog >= 9u;
     let cull = prog == 2u || prog == 6u || prog == 12u;
     var recs: array<Rec, 3>;
-    var prev: array<vec3<f32>, 3>;
     var flags: array<u32, 3>;
     var last_h = 0u;
     var mask_out = false;
@@ -324,9 +332,9 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
         if (c == corner || clip) {
             recs[c].col = colour(v, m);
             recs[c].n = (m * vec4(v.normal, 0.0)).xyz;
-            prev[c] = recs[c].p;
+            recs[c].old = recs[c].p;
             if (P.jitter.z != 0.0) {
-                prev[c] = (skin_with(v, true) * vec4(v.pos, 1.0)).xyz;
+                recs[c].old = (skin_with(v, true) * vec4(v.pos, 1.0)).xyz;
             }
         }
     }
@@ -340,7 +348,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
             return dropped();
         }
         let r = recs[corner];
-        return gs_vertex(r.p, r.uv, r.col, prev[corner], r.n);
+        return gs_vertex(r.p, r.uv, r.col, r.old, r.n);
     }
     if ((flags[0] & flags[1] & flags[2]) != 0u) {
         return dropped();
@@ -387,9 +395,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
         idx = sub + corner;
     }
     let r = a[idx];
-    // Motion for a clipped point: the piece moves with its triangle; use
-    // this frame's point (no history for generated vertices).
-    return gs_vertex(r.p, r.uv, clamp(r.col, vec3(0.0), vec3(255.0)), r.p, r.n);
+    return gs_vertex(r.p, r.uv, clamp(r.col, vec3(0.0), vec3(255.0)), r.old, r.n);
 }
 
 // Output convention shared with sor-render: rgb / 255, alpha / 128.
@@ -431,6 +437,19 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     return shade(i);
 }
 
+// Screen motion to last frame in GS pixels (previous - current). Worked out
+// here, at the pixel: worked out at the corners and spread over the triangle
+// it bends on big near ones (the ground at the camera's feet), and is
+// nonsense where a corner lies behind the camera.
+fn moved(i: VOut) -> vec2<f32> {
+    if (i.motion.z <= 1e-6) {
+        // Behind the camera last frame: nothing there to look back at.
+        return vec2(4096.0);
+    }
+    let m = i.motion.xy / i.motion.z - i.now;
+    return select(m, vec2(0.0), abs(m) < vec2(1e-3));
+}
+
 struct MvOut {
     @location(0) color: vec4<f32>,
     @location(1) motion: vec2<f32>,
@@ -442,7 +461,7 @@ struct MvOut {
 fn fs_mv(i: VOut) -> MvOut {
     var o: MvOut;
     o.color = shade(i);
-    o.motion = i.motion;
+    o.motion = moved(i);
     return o;
 }
 

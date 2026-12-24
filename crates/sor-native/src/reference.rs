@@ -552,7 +552,7 @@ mod tests {
             part: PartKey::default(),
             mesh: MeshKey { addr: 0, generation: 0 },
             program: ModelProgram::Base,
-            joints: vec![IDENTITY],
+            joints: vec![IDENTITY].into(),
             camera: Camera { wc, ws, offset: [2048.0 - 320.0, 2048.0 - 224.0], fog_scale: 0.0 },
             lights: ModelLights { lv, lc },
             alpha: 0x80,
@@ -575,7 +575,7 @@ mod tests {
         let mut d = draw();
         let mut moved = IDENTITY;
         moved[3] = [31.0, 0.0, 0.0, 1.0];
-        d.joints = vec![IDENTITY, moved];
+        d.joints = vec![IDENTITY, moved].into();
         // Matrix A at VU address 0 (joint 0), B at 4 (joint 1), weights 31/31 each.
         let v = ModelVertex { mat_a: 0, mat_b: 4, h: 31 | (31 << 5), ..Default::default() };
         let s = skin(&d, &v);

@@ -19,7 +19,7 @@ impl Renderer {
     pub(crate) fn draw_fx(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, set: &FxSet, ctx: &NativeCtx, mem: &LocalMemory) {
         // On a native backend (Vulkan, D3D12), it joins the waiting
         // model/level items like they do (`native_scene::rhi_flush`).
-        let rhi = self.scene.rhi.as_ref().is_some_and(|r| r.supports(&sor_native::Item::Fx(FxSet { instance: 0, draws: Vec::new(), target: set.target })));
+        let rhi = self.scene.rhi.is_some() && sor_native_rhi::supports(&sor_native::Item::Fx(FxSet { instance: 0, draws: Vec::new(), target: set.target }));
         if rhi {
             self.rhi_flush_unless_joins(enc, b, ctx);
         }

@@ -352,6 +352,7 @@ fn run() -> Result<(), String> {
             hud_aspect: hud,
             fov,
             cutscenes_43: cut43,
+            cutscenes_fill: false,
             fill_menus: !menus43,
             effects: effects_from_env(),
             ..settings

@@ -114,6 +114,10 @@ pub struct Inbetween {
     refused_gen: u64,
     refused: u32,
     retry_after: u32,
+    /// Retries in a row that did not help, and a game frame's GPU time (ms)
+    /// at the last one.
+    retry_fails: u32,
+    retry_gpu: f32,
     ran: u32,
     /// Counts since start, for bug reports (`line`).
     pub stats: Stats,
@@ -167,6 +171,14 @@ const RETRY_FIRST: u32 = 30;
 const RETRY_MOST: u32 = 960;
 /// In-betweens this many game frames in a row: the next wait is short again.
 const RETRY_RAN: u32 = 120;
+/// Measured again this often without in-betweens staying: they do not fit
+/// here, and each try costs late pictures (the path traced arena on the PC,
+/// Dec 23: 26 of 47 late ones fell in five short tries). The next try waits
+/// until a game frame costs the GPU this share of what it did, or
+/// `RETRY_SETTLED` game frames (a minute).
+const RETRY_FAILS: u32 = 4;
+const RETRY_LIGHTER: f32 = 0.9;
+const RETRY_SETTLED: u32 = 3600;
 /// Only worth it while an in-between that costs the GPU no more than a game
 /// frame (it draws the same scene) comes within this share of a tick.
 const RETRY_GPU: f32 = 1.1;
@@ -254,6 +266,7 @@ impl Inbetween {
             self.ran += 1;
             if self.ran >= RETRY_RAN {
                 self.retry_after = RETRY_FIRST;
+                self.retry_fails = 0;
             }
             return;
         }
@@ -262,9 +275,18 @@ impl Inbetween {
         }
         self.ran = 0;
         self.refused += 1;
-        let after = self.retry_after.max(RETRY_FIRST);
+        let game = self.gpu[0].unwrap_or(0.0);
+        let after = if self.retry_fails < RETRY_FAILS {
+            self.retry_after.max(RETRY_FIRST)
+        } else if game < self.retry_gpu * RETRY_LIGHTER {
+            RETRY_FIRST
+        } else {
+            RETRY_SETTLED
+        };
         if self.retry && self.refused >= after && self.could_fit() {
             self.refused = 0;
+            self.retry_fails += 1;
+            self.retry_gpu = game;
             self.retry_after = (after * 2).min(RETRY_MOST);
             self.cost = None;
             self.gpu[1] = None;
@@ -1064,6 +1086,28 @@ mod tests {
         // with path tracing, 10.5 ms).
         let (tried, b) = run_stale(true, 3600, 10.5, 6.5);
         assert_eq!((tried.len(), b.stats.retries), (0, 0));
+    }
+
+    #[test]
+    fn tries_stop_where_in_betweens_do_not_fit_and_return_when_it_gets_lighter() {
+        // The path traced arena: 9 + 8.5 ms, a minute.
+        let (tried, mut b) = run_stale(true, 3600, 9.0, 8.5);
+        assert_eq!(b.stats.retries, u64::from(RETRY_FAILS));
+        assert!(tried.iter().all(|f| *f < 600), "{tried:?}");
+        // The camera turns away from the crowd: 7 + 6.5 ms fits.
+        let (t0, mut measured, mut with) = (b.submitted.unwrap(), b.gpu[1], 0);
+        for f in 1..=300 {
+            let sub = t0 + TICK * f;
+            b.set_gpu([Some(7.0), measured]);
+            b.real(sub + ms(9), true, sub, 0);
+            measured = b.gpu[1];
+            if let Some(Want::Replay(g, _, _)) = b.want_free(true, true, sub + ms(9), 0) {
+                with += 1;
+                assert!(b.done(g, ms(2), sub + ms(11)));
+                measured = Some(measured.map_or(6.5, |o| (o * 3.0 + 6.5) / 4.0));
+            }
+        }
+        assert!(with >= 300 - RETRY_FIRST - 1, "{with}");
     }
 
     #[test]

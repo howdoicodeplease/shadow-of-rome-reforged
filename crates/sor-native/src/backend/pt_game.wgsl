@@ -2,7 +2,7 @@
 // prepass with the extra targets the path tracer and DLSS Ray
 // Reconstruction need, and the composite of the path-traced colour.
 //
-// Prepended: pbr.wgsl.
+// Prepended: pbr.wgsl, pt_match.wgsl.
 
 // ---------------------------------------------------------------- prepass
 
@@ -312,15 +312,37 @@ fn pt_surface(i: PtPreOut) -> PtPreTargets {
         rough = mix(rough, 0.5 + 0.35 * hair.strand, hair.amount);
     }
     var albedo = pt_albedo(i, uv, du1, du2, hair);
+    if pd.params.z <= 0.75 && pd.params.w > 0.5 {
+        let gear = pbr_gear(pt_alpha(i.uv, du1, du2), sss, albedo, rough) * (1.0 - hair.amount);
+        metal = max(metal, gear);
+        rough = mix(rough, min(rough, 0.42), gear);
+    }
+    if pd.params.z <= 0.75 {
+        albedo = pbr_metal_colour(albedo, metal);
+    }
     // Very dark skin shows its shape by its shine (the game gives it a strong,
     // narrow one), not by its colour.
     let dark = 1.0 - smoothstep(0.0, 0.06, dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722)));
-    rough = mix(rough, min(rough, 0.3), dark * sss * (1.0 - hair.amount));
+    // Only where the skin all around is that dark: tanned skin glared white in
+    // the sun, and the painted hollows of a pale face (eyes, ears) turned to
+    // blue-grey glass.
+    var around = albedo;
+    if pd.pt.x >= 0.0 {
+        around = min(albedo * 1.5, vec3<f32>(1.0));
+        let wide = textureSampleLevel(albedo_layers, pack_samp, pt_uv(i.uv), i32(pd.pt.x), 4.0).rgb;
+        let lift = select(1.0, select(pf.room_lo.w, abs(pd.cut.z), pd.cut.z != 0.0), pf.room_lo.w > 0.5);
+        around = max(around, pow(max(wide, vec3<f32>(0.0)), vec3<f32>(2.2)) * lift);
+    }
+    let black = 1.0 - smoothstep(0.0, 0.035, dot(around, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    rough = mix(rough, min(rough, 0.38), black * sss * (1.0 - hair.amount));
     // Dark hair is painted near black, for the game's doubling light: as a
     // real surface it is a black hole. Brought up to dark brown hair, so its
     // shape and its painted strands show. Not where it thins out over skin.
     let hair_lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let lift = hair.amount * (1.0 - smoothstep(0.015, 0.09, hair_lum));
+    // Judged by the strongest channel: the red-brown tips of blond hair are
+    // dark to the eye but no black hole, and the lift turned them skin pink.
+    let hair_top = max(albedo.r, max(albedo.g, albedo.b));
+    let lift = hair.amount * (1.0 - smoothstep(0.015, 0.09, max(hair_lum, hair_top * 0.9)));
     albedo = mix(albedo, mix(vec3<f32>(hair_lum), albedo, 0.75) * 3.2 + vec3<f32>(0.0035, 0.0024, 0.0017), lift);
     albedo = albedo * mix(1.0, 0.55, wet);
     var mv = vec2<f32>(0.0);
@@ -334,8 +356,21 @@ fn pt_surface(i: PtPreOut) -> PtPreTargets {
     // Metal -1: a painted figure, matte (`PBR_MATTE`).
     // So is dark hair: any sheen at all, on heads this smooth, covers the
     // painted strands with a grey gloss.
-    let dark_hair = hair.amount > 0.5 && dark > 0.35;
-    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, select(metal, -1.0, pd.cut.z > 0.0 || dark_hair));
+    // Blond hair too: the blue of the night sky on its red-brown ends turned
+    // them pink. The strands of F1 > Strand hair catch the light themselves.
+    let matte_hair = hair.amount > 0.5 && (dark > 0.35 || pf.eye.w < 0.5);
+    if pd.params.z <= 0.75 {
+        metal = pbr_fuzz(rough, metal, sss);
+        // Skin sheds most of a low sun the same way (sweat, down, pores): a
+        // bare shoulder glared white. Paint far darker than the skin around it
+        // (stubble, a brow, a hollow) shines not at all, nearly black skin
+        // twice as much, as in the game. Wet eyes keep theirs.
+        if metal <= 0.0 && rough > 0.25 {
+            let less = mix(mix(0.26, 0.4, dark), 0.12, black);
+            metal = min(metal, -less * smoothstep(0.2, 0.5, sss));
+        }
+    }
+    o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, select(metal, -1.0, pd.cut.z > 0.0 || matte_hair));
     o.info = vec4<f32>(pd.params.z, pd.params.w, ao, bump * 0.5);
     // a: 1 - skin amount (1 = no subsurface scattering).
     o.albedo = vec4<f32>(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 - sss);
@@ -358,7 +393,8 @@ fn pt_surface(i: PtPreOut) -> PtPreTargets {
 
 struct PtComp {
     // Depth match tolerance: relative, absolute; exposure; view (0 the
-    // tonemapped colour, 1 raw [0, 1], 2 normals, 3 motion, 4 match mask).
+    // tonemapped colour, 1 raw [0, 1], 2 normals, 3 motion, 4 match mask,
+    // 5 the colour with no tone curve).
     misc: vec4<f32>,
     // xy: where this pixel's colour is in `hdr`, relative to the pixel
     // (texels; minus the jitter for Ray Reconstruction's unjittered
@@ -378,22 +414,6 @@ fn vs_pt_full(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
 }
 
-// Linear HDR to the game's display-referred range: identity up to 0.8 (so
-// a surface the path tracer lights as the PS2 did keeps its colour), then
-// a Reinhard shoulder that reaches 1 only at infinity, per channel.
-fn pt_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let k = 0.8;
-    let t = max(x - vec3<f32>(k), vec3<f32>(0.0)) / (1.0 - k);
-    let s = vec3<f32>(k) + (1.0 - k) * t / (vec3<f32>(1.0) + t);
-    return select(max(x, vec3<f32>(0.0)), s, x > vec3<f32>(k));
-}
-
-// The game's surface (depth `gd`) is the prepass's (`traced`, 0: none) or lies
-// behind it, within `k` times the tolerance.
-fn same_surface(gd: f32, traced: f32, k: f32) -> bool {
-    return traced > 0.0 && gd - traced <= max(pc.misc.y, traced * pc.misc.x) * k;
-}
-
 @fragment
 fn fs_pt_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
@@ -403,20 +423,7 @@ fn fs_pt_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     let pdp = textureLoad(pre_depth, p, 0);
     let gd = textureLoad(game_depth, p, 0);
-    var matched = same_surface(gd, pdp, 1.0);
-    if !matched && same_surface(gd, pdp, 8.0) {
-        // A lone texel just in front of what was traced: the edge of a hair
-        // layer or fringe, where the two passes' alpha tests disagree by a
-        // hair's breadth. It takes the traced colour too, or it stands out
-        // as a bright dot.
-        let last = vec2<i32>(textureDimensions(pre_depth)) - vec2<i32>(1);
-        var n = 0;
-        for (var k = 0; k < 9; k++) {
-            let t = clamp(p + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), last);
-            n += select(0, 1, same_surface(textureLoad(game_depth, t, 0), textureLoad(pre_depth, t, 0), 1.0));
-        }
-        matched = n >= 5;
-    }
+    let matched = traced_at(game_depth, pre_depth, p, gd, pdp, pc.misc.xy);
     let view = u32(pc.misc.w);
     if view == 4u {
         return vec4<f32>(select(1.0, 0.0, matched), select(0.0, 1.0, matched), 0.0, 1.0);
@@ -458,6 +465,10 @@ fn fs_pt_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         col = c.rgb * 0.5 + 0.5;
     } else if view == 3u {
         col = vec3<f32>(abs(c.xy) * 0.25, 0.0);
+    } else if view == 5u {
+        // Still noisy, for Ray Reconstruction at the end of the frame
+        // (`rr_up.wgsl`): the tone curve and the steps come after it.
+        return vec4<f32>(pow(max(c.rgb * pc.misc.z, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
     } else {
         col = pow(pt_tonemap(c.rgb * pc.misc.z), vec3<f32>(1.0 / 2.2));
     }

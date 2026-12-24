@@ -406,6 +406,11 @@ impl Timing {
         self.tick_parts[part as usize] += d;
     }
 
+    /// The game step's time in this tick so far.
+    pub fn sim_total(&self) -> Duration {
+        self.tick_parts[Part::Sim as usize]
+    }
+
     /// GPU time of drawn frames (see `crate::gpu_timer`).
     pub fn add_gpu(&mut self, frames: &[Duration]) {
         for d in frames {

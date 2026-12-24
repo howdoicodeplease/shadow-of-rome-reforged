@@ -10,6 +10,18 @@
 // everywhere).
 const ROOM_FIGURE_FILL: f32 = 0.06;
 
+// The light a figure's bare metal catches in such an area, whatever stands
+// around it. A real helmet in a dim cell has next to nothing to reflect and
+// looks like black iron; the game lays a soft round shine over its steel and
+// gold everywhere (LightMap), and that is what makes them read as metal. The
+// spot sits where the surface faces the eye from a little above.
+fn figure_metal_shine(n: vec3<f32>, v: vec3<f32>, metal: f32) -> vec3<f32> {
+    let h = normalize(v + vec3<f32>(0.0, 0.6, 0.0));
+    let x = max(dot(n, h), 0.0);
+    let spot = x * x * x * x;
+    return vec3<f32>(0.39, 0.43, 0.49) * (0.08 + spot * spot) * smoothstep(0.4, 0.9, metal);
+}
+
 // How much lighter a figure's texture is taken under real lights: the area's
 // `usual`, or a crowd picture's own, packed in its surface kind
 // (`Figure::kind` in `rt/people.rs`).
@@ -99,6 +111,45 @@ fn pbr_dull(f0: vec3<f32>, base: vec3<f32>, roughness: f32, metallic: f32) -> ve
     let less = 0.8 * smoothstep(0.1, 0.3, roughness) + 0.1 * smoothstep(0.4, 0.6, roughness)
         + 0.1 * smoothstep(0.7, 0.85, roughness);
     return f0 * (1.0 - less * dark * (1.0 - metallic));
+}
+
+// How much of a texel is bare metal on a part the game draws a second time
+// with its metal shine (LightMap). That pass is as strong as the texture's
+// alpha `a`; the texture itself is painted dark under it, so its colour alone
+// says "leather" and steel came out as black iron. Skin, red cloth, leather
+// and coats shine in the game too, but are no metal: steel is grey, gold has
+// next to no blue, brown leather has as much blue as green. Cloth and fur
+// marked by hand in materials.txt are dull and let no light through.
+fn pbr_gear(a: f32, skin: f32, colour: vec3<f32>, roughness: f32) -> f32 {
+    let green = colour.g / max(max(colour.r, max(colour.g, colour.b)), 1e-4);
+    let blue = colour.b / max(colour.g, 1e-4);
+    let steel = smoothstep(0.45, 0.62, green);
+    let gold = smoothstep(0.2, 0.32, green) * (1.0 - smoothstep(0.2, 0.4, blue));
+    let cloth = smoothstep(0.72, 0.8, roughness) * (1.0 - smoothstep(0.02, 0.05, skin));
+    return smoothstep(0.25, 0.75, a) * (1.0 - smoothstep(0.3, 0.6, skin)) * max(steel, gold) * (1.0 - cloth);
+}
+
+// The colour a metal reflects, from paint made for that extra shine: dark
+// steel and gold brought up towards what the bare metals reflect. The painted
+// scratches and hollows stay, softer.
+fn pbr_metal_colour(albedo: vec3<f32>, metal: f32) -> vec3<f32> {
+    let l = max(dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-3);
+    let up = clamp(pow(0.45 / l, 0.55), 1.0, 5.0);
+    return min(albedo * mix(1.0, up, smoothstep(0.4, 0.9, metal)), vec3<f32>(0.95));
+}
+
+// Fur and rough cloth on a figure. The formula turns any surface into a white
+// mirror when a low sun is seen along it, whatever its roughness; coats and
+// wool swallow that light between their hairs, and a brown horse got snow on
+// its back. How much of it is so (1 all) travels as a metal value of 0 to
+// -0.4 (-1 is `PBR_MATTE`).
+fn pbr_fuzz(roughness: f32, metal: f32, skin: f32) -> f32 {
+    let fuzz = smoothstep(0.6, 0.8, roughness) * (1.0 - smoothstep(0.0, 0.1, metal)) * (1.0 - smoothstep(0.2, 0.5, skin));
+    return select(metal, -0.4 * fuzz, fuzz > 0.0);
+}
+
+fn pbr_fuzz_f0(f0: vec3<f32>, metal: f32) -> vec3<f32> {
+    return f0 * (1.0 - 0.88 * clamp(metal * -2.5, 0.0, 1.0));
 }
 
 fn pbr_f_schlick(f0: vec3<f32>, v_dot_h: f32) -> vec3<f32> {

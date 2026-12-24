@@ -38,6 +38,7 @@ use {env_is, env_set};
 pub mod bodies;
 pub mod lights;
 pub mod blood;
+pub mod sand;
 pub mod camera_walls;
 pub mod cloth;
 pub mod crowd;
@@ -662,6 +663,12 @@ impl Capture {
         }
     }
 
+    /// Starts the cloth of the models built so far on other cores (see
+    /// [`cloth::ClothPass::ahead`]).
+    pub fn cloth_ahead(&mut self, ram: &crate::mem::Ram) {
+        self.cloth.ahead(&self.items, ram);
+    }
+
     /// Persistent bodies: keeps dead enemies' last poses in this frame's
     /// items (reads RAM directly; see `bodies`). Call before
     /// [`Capture::take_frame`].
@@ -684,6 +691,9 @@ impl Capture {
             self.items.area = lights::area(ram);
             if blood::enabled() {
                 self.items.blood = time("blood", || blood::read(ram));
+            }
+            if sand::enabled() {
+                self.items.sand = time("sand", || sand::read(ram));
             }
         }
     }

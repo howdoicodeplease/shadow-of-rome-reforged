@@ -122,6 +122,7 @@ struct RemakeOnly {
     crisp_text: bool,
     button_icons: bool,
     item_pictures: bool,
+    message_words: bool,
     wide_pictures: bool,
     hd_movies: bool,
 }
@@ -136,6 +137,7 @@ const REMAKE_ONLY: RemakeOnly = RemakeOnly {
     crisp_text: true,
     button_icons: true,
     item_pictures: true,
+    message_words: true,
     wide_pictures: true,
     hd_movies: true,
 };
@@ -192,6 +194,7 @@ fn remake_only(d: &Display) -> RemakeOnly {
         crisp_text: d.crisp_text,
         button_icons: d.button_icons,
         item_pictures: d.item_pictures,
+        message_words: d.message_words,
         wide_pictures: d.wide_pictures,
         hd_movies: d.hd_movies,
     }
@@ -354,6 +357,7 @@ pub fn apply(d: &mut Display, l: Level) {
         d.crisp_text = r.crisp_text;
         d.button_icons = r.button_icons;
         d.item_pictures = r.item_pictures;
+        d.message_words = r.message_words;
         d.wide_pictures = r.wide_pictures;
         d.hd_movies = r.hd_movies;
     }

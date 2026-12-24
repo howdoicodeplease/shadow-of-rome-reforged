@@ -233,6 +233,36 @@ impl Ram {
         true
     }
 
+    /// Whether `addr..addr + n` is main RAM by its first address, or lies in
+    /// one frame page: where [`Ram::plain_read`] and [`Ram::plain_write`]
+    /// work.
+    #[inline(always)]
+    pub fn is_plain(&self, addr: u32, n: usize) -> bool {
+        addr as usize + n <= RAM_SIZE || (in_frames(addr, n as u32) && (addr & 0xfff) as usize + n <= 4096)
+    }
+
+    /// The bytes at a plain place (see [`Ram::is_plain`]).
+    #[inline(always)]
+    pub fn plain_read<const N: usize>(&self, addr: u32) -> Option<[u8; N]> {
+        let a = addr as usize;
+        match self.main.get(a..a + N) {
+            Some(b) => b.try_into().ok(),
+            None => self.frame_read(addr),
+        }
+    }
+
+    /// Stores at a plain place; false (nothing stored) when it is not one.
+    #[inline(always)]
+    pub fn plain_write<const N: usize>(&mut self, addr: u32, b: &[u8; N]) -> bool {
+        let a = addr as usize;
+        if let Some(to) = self.main.get_mut(a..a + N) {
+            to.copy_from_slice(b);
+            self.mark(a, N);
+            return true;
+        }
+        self.frame_write(addr, *b)
+    }
+
     /// Frame-region write of any length (see [`in_frames`]).
     pub fn frame_write_all(&mut self, addr: u32, bytes: &[u8]) {
         let (mut a, mut b) = (addr, bytes);
@@ -417,4 +447,44 @@ pub fn load_elf(ram: &mut Ram, elf: &[u8]) -> Result<u32, String> {
         let _ = memsz;
     }
     Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plain paths read and write what the general ones do, and say no
+    /// where they cannot.
+    #[test]
+    fn plain_accesses_match_the_general_ones() {
+        let places = [
+            (0x1000, true),
+            (RAM_SIZE as u32 - 64, true),
+            (RAM_SIZE as u32 - 63, false),
+            (FRAMES_BASE + 0x0fc0, true),
+            (FRAMES_BASE + 0x0fc4, false),
+            (FRAMES_BASE + 0x7010, true),
+            (0x2000_1000, false),
+            (SPR_BASE, false),
+            (u32::MAX - 8, false),
+        ];
+        let data: [u8; 64] = std::array::from_fn(|i| i as u8 + 1);
+        for (at, plain) in places {
+            let (mut a, mut b) = (Ram::new(), Ram::new());
+            a.take_dirty(&mut Vec::new());
+            b.take_dirty(&mut Vec::new());
+            assert_eq!(a.is_plain(at, 64), plain, "{at:#x}");
+            assert_eq!(a.plain_read::<64>(at), plain.then_some([0; 64]), "{at:#x}");
+            assert_eq!(a.plain_write(at, &data), plain, "{at:#x}");
+            if !plain {
+                assert_eq!(a.main, b.main);
+                continue;
+            }
+            b.write_n(at, data);
+            assert_eq!(a.main, b.main);
+            assert_eq!(a.frame_pages(), b.frame_pages());
+            assert_eq!(a.dirty, b.dirty);
+            assert_eq!(a.plain_read::<64>(at), Some(b.read_n::<64>(at)));
+        }
+    }
 }

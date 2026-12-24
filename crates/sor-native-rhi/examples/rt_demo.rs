@@ -1114,7 +1114,7 @@ mod pt_demo {
                 part: PartKey { instance: 10 + i as u32, part: 0 },
                 mesh: key,
                 program: ModelProgram::World,
-                joints: vec![IDENTITY; 2],
+                joints: vec![IDENTITY; 2].into(),
                 camera: cam,
                 lights: ModelLights { lv, lc },
                 alpha: 0x80,

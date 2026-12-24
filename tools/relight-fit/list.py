@@ -53,8 +53,8 @@ FIRE={a:2.2 for a in '0c0 0c1 0c5 0c7 0c9 0cd 0cf'.split()}
 # The level ends here: a river bed below keeps the game's light, as the
 # water over it does.
 # The same for the open sea around the ships: the moon would light it like a
-# white floor.
-FLOOR={'090':-500,'093':-500,'0c5':-420,'0c7':-360,'0c9':-760}
+# white floor (0cf: the sun, like a grey one).
+FLOOR={'090':-500,'093':-500,'0c5':-420,'0c7':-360,'0c9':-760,'0cf':-45}
 # Night outdoors: the moon where the sky shows it (0a0 0e8 0c5 0c7 0c9: its
 # place on the sky dome), else where the game's own light for the characters
 # comes from (05x: only clouds up there). Direction to it, its light, the
@@ -71,6 +71,14 @@ MOON={'0a0':((-0.26,0.47,-0.84),(0.36,0.47,0.70),(0.085,0.122,0.2)),
     '054':((0.42,0.9,0.04),(0.32,0.42,0.62),(0.075,0.1,0.16)),
     '055':((0.8,0.6,0.04),(0.32,0.42,0.62),(0.065,0.09,0.145)),
     '056':((0.5,0.72,0.48),(0.32,0.42,0.62),(0.075,0.1,0.16))}
+# The numbers above came out like dusk (2.5 to 5 times the game's own light
+# in the forum). With F1 "Light sources" on New: moon, sky, fires and ambient
+# each times this.
+NIGHT={'0a0':(.18,.22,.7,.2),'0e8':(.22,.28,.7,.3)}
+NIGHT.update({a:(.4,.4,1,.6) for a in '050 051 052 053 054 055 056'.split()})
+NIGHT.update({a:(.28,.32,1,.6) for a in '0c5 0c7 0c9'.split()})
+# Here every `lamp` of the solver stands where nothing glows: New leaves them out.
+HIDDEN={'0a0','0e8'}
 # Lights put in or changed by hand, `fire`/`lamp` lines: the forum's funeral
 # fire and the temple's two braziers burn but had no light (0a0).
 MORE['0a0']=['fire 0 860 -780 4500 90 5.5 2.6 0.85','fire -945 1040 -1760 2000 30 2.4 1.15 0.4','fire 945 1040 -1760 2000 30 2.4 1.15 0.4']
@@ -96,6 +104,7 @@ for p in sorted(glob.glob(os.path.join(sys.argv[1],'*.json'))):
     if j['area'] in('0f5',): out.append('paint 1')
     if j.get('glow'): out.append('glow '+' '.join(j['glow']))
     if j.get('panes'): out.append('panes '+' '.join(j['panes']))
+    if j['area'] in NIGHT: out.append('dim '+f(NIGHT[j['area']]))
     moon=MOON.get(j['area'])
     if moon: out+=['sky '+f(moon[2]),'moon '+f(moon[0])+' '+f(moon[1])]
     for l in j['lights']:
@@ -104,7 +113,7 @@ for p in sorted(glob.glob(os.path.join(sys.argv[1],'*.json'))):
         c=f([x*(FIRE.get(j['area'],1) if l['kind']=='fire' else 1) for x in l['color']])
         if l['kind']=='sky': out.append('sky '+c)
         elif l['kind']=='sun': out.append('sun '+f(l['at'],4)+' '+c)
-        else: out.append(('fire ' if l['kind']=='fire' else 'lamp ')+f(l['at']+[l['range']],0)+(' 18 ' if l['kind']=='fire' else ' 30 ')+c)
+        else: out.append(('fire ' if l['kind']=='fire' else 'hidden ' if j['area'] in HIDDEN else 'lamp ')+f(l['at']+[l['range']],0)+(' 18 ' if l['kind']=='fire' else ' 30 ')+c)
     out+=MORE.get(j['area'],[])+['']
 out+=[f'like {int(n,16):x} {int(o,16):x}' for n,o in LIKE.items()]+['']
 open(sys.argv[2],'w').write('\n'.join(out))

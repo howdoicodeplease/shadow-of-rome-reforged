@@ -31,8 +31,12 @@ use super::{GameRt, GpuVolFrame, Mat4, RtLight, RtLightKind, MASK_ALL, MASK_SHAD
 use crate::lights::{flicker, LightKind, SceneLights};
 use crate::rt::relight::Lamp;
 
-/// Most lights traced per frame (nearest to the camera first).
+/// Most of the game's lights traced per frame (nearest to the camera first).
 pub const MAX_LIGHTS: usize = 16;
+/// Most lights a frame has room for: an area with real lights gives all of
+/// its own (`rt::relight::FRAME_LIGHTS`). Cut to [`MAX_LIGHTS`], the second
+/// half of a room's lamps gave no direct light and it came out far too dark.
+const ROOM_LIGHTS: usize = crate::rt::relight::FRAME_LIGHTS;
 
 /// The setting's choices, in menu order.
 pub const DYN_MODES: [&str; 3] = ["off", "on", "strong"];
@@ -50,7 +54,7 @@ struct GpuDynLight {
 struct GpuDynFrame {
     counts: [u32; 4],
     misc: [f32; 4],
-    lights: [GpuDynLight; MAX_LIGHTS],
+    lights: [GpuDynLight; ROOM_LIGHTS],
 }
 
 /// The composite's dynamic-light terms (`DynComp` in `rt_game.wgsl`).
@@ -567,7 +571,7 @@ impl GameRt {
                 RtLightKind::Directional { .. } => None,
             });
             pts = own.collect();
-            pts.truncate(MAX_LIGHTS);
+            pts.truncate(ROOM_LIGHTS);
         }
         if std::env::var_os("SOR_DYN_LIST").is_some() && self.dynl.frame % 30 == 0 {
             for (d, l) in &pts {

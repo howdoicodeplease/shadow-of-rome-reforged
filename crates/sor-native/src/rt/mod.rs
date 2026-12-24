@@ -43,6 +43,8 @@ pub mod omm;
 pub mod reference;
 pub mod people;
 pub mod relight;
+mod join;
+pub mod rr_up;
 mod scene;
 pub mod skin;
 mod view;

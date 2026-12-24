@@ -124,7 +124,7 @@ fn part(z: f32) -> ModelDraw {
         part: PartKey { instance: 0x50_0000, part: 0 },
         mesh: MeshKey { addr: 0x10_0000, generation: 0 },
         program: ModelProgram::Base,
-        joints: vec![ID, ID],
+        joints: vec![ID, ID].into(),
         camera: Camera { wc, ws, offset: [2048.0 - 32.0, 2048.0 - 32.0], fog_scale: 0.0 },
         lights: ModelLights { lv, lc },
         alpha: 0x80,
@@ -224,7 +224,7 @@ fn two_matrix_skinning_moves_the_part() {
     let mut d = part(1000.0);
     let mut shifted = ID;
     shifted[3] = [20.0, 0.0, 0.0, 1.0];
-    d.joints = vec![ID, shifted];
+    d.joints = vec![ID, shifted].into();
     let mut mesh = quad(5.0);
     for v in &mut mesh.vertices {
         // Rigid on joint 1 (VU address 4): mat_b = 0 means "A, unweighted".

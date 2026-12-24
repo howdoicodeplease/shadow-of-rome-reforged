@@ -178,6 +178,6 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
 fn fs_material_mv(i: VOut) -> MvOut {
     var o: MvOut;
     o.color = material_shade(i);
-    o.motion = i.motion;
+    o.motion = moved(i);
     return o;
 }

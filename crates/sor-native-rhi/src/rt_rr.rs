@@ -33,8 +33,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rhi_vk::Context;
-use sor_native::rt::game::{GameRt, PtOutputs, RtTarget};
+use sor_native::rt::game::{GameRt, PtCamera, PtOutputs, RtTarget};
 use sor_native::rt::gpu::{self as g, RtGpu};
+use sor_native::rt::rr_up::{RrUp, RrUpInputs};
 use sor_upscale::{RayReconstructionVk, RrFlags, RrFrame, RrImageVk, RrInputsVk, RrPreset, RrQuality, RrSdkVk, RrVkDevice};
 
 use crate::rt_vk::RtVk;
@@ -72,19 +73,33 @@ pub struct RrFrameInfo {
     pub frame_time_ms: f32,
 }
 
+impl RrFrameInfo {
+    fn camera(&mut self, c: &PtCamera) {
+        self.reset |= c.reset;
+        self.world_to_view = c.world_to_view;
+        self.view_to_clip = c.view_to_clip;
+        // The frame was traced moved by the scene's jitter; RR takes it
+        // with DLSS's sign (SOR_RR_JITTER=- flips it, =0 drops it).
+        self.jitter = match std::env::var("SOR_RR_JITTER").as_deref().map(str::trim) {
+            Ok("0") => [0.0; 2],
+            Ok("-") => [-c.jitter[0], -c.jitter[1]],
+            _ => c.jitter,
+        };
+    }
+}
+
 impl Default for RrFrameInfo {
     fn default() -> Self {
         RrFrameInfo { reset: false, jitter: [0.0; 2], world_to_view: IDENTITY, view_to_clip: IDENTITY, frame_time_ms: 0.0 }
     }
 }
 
-/// RR's frame scalars for the path tracer's outputs of `size`.
-pub fn rr_frame(size: [u32; 2], info: &RrFrameInfo) -> RrFrame {
+/// RR's frame scalars for a picture of `size` whose motion is scaled by
+/// `mv_scale`.
+pub fn rr_frame(size: [u32; 2], mv_scale: [f32; 2], info: &RrFrameInfo) -> RrFrame {
     RrFrame {
         jitter: info.jitter,
-        // Our motion is current minus previous; RR wants previous minus
-        // current, both in render pixels.
-        mv_scale: [-1.0, -1.0],
+        mv_scale,
         render_size: size,
         reset: info.reset,
         world_to_view: info.world_to_view,
@@ -94,7 +109,58 @@ pub fn rr_frame(size: [u32; 2], info: &RrFrameInfo) -> RrFrame {
     }
 }
 
-/// RR features kept at once (one per render size in use).
+/// One Ray Reconstruction evaluation: inputs whose top-left `render` pixels
+/// are the picture, `result` of `output` pixels.
+#[derive(Clone, Copy)]
+pub struct RrJob {
+    pub color: g::Image,
+    pub diffuse_albedo: g::Image,
+    pub specular_albedo: g::Image,
+    /// Roughness in alpha.
+    pub normal_roughness: g::Image,
+    pub depth: g::Image,
+    pub motion: g::Image,
+    /// Motion texels to render pixels, previous minus current.
+    pub mv_scale: [f32; 2],
+    pub specular_hit_distance: Option<g::Image>,
+    pub color_before: Option<g::Image>,
+    pub result: g::Image,
+    pub render: [u32; 2],
+    pub output: [u32; 2],
+    pub quality: RrQuality,
+}
+
+impl RrJob {
+    /// The path tracer's outputs denoised at their own size.
+    fn denoise(o: &PtOutputs, result: g::Image) -> Self {
+        RrJob {
+            color: o.color,
+            diffuse_albedo: o.diffuse_albedo,
+            specular_albedo: o.specular_albedo,
+            normal_roughness: o.normal_roughness,
+            depth: o.depth,
+            motion: o.motion,
+            // Our motion is current minus previous; RR wants previous minus
+            // current, both in render pixels.
+            mv_scale: [-1.0, -1.0],
+            specular_hit_distance: rr_spec_hit().then_some(o.specular_hit_distance),
+            color_before: None,
+            result,
+            render: o.size,
+            output: o.size,
+            quality: RrQuality::Dlaa,
+        }
+    }
+
+    fn reads(&self) -> Vec<g::Image> {
+        let mut v = vec![self.color, self.diffuse_albedo, self.specular_albedo, self.normal_roughness, self.depth, self.motion];
+        v.extend(self.specular_hit_distance);
+        v.extend(self.color_before);
+        v
+    }
+}
+
+/// RR features kept at once (one per render and output size in use).
 const RR_SIZES: usize = 2;
 
 /// NGX on the renderer's device and one RR feature at the path tracer's
@@ -145,35 +211,26 @@ impl PtRrVk {
         Ok(PtRrVk { features: Vec::new(), made: 0, sdk, _ctx: ctx.clone() })
     }
 
-    /// Whether a feature for render size `size` exists.
-    pub fn has(&self, size: [u32; 2]) -> bool {
-        self.features.iter().any(|f| f.render_size() == size)
+    /// Whether a feature from `render` to `output` pixels exists.
+    pub fn has(&self, render: [u32; 2], output: [u32; 2]) -> bool {
+        self.features.iter().any(|f| f.render_size() == render && f.output_size() == output)
     }
 
-    /// Records RR over `outputs` (after [`GameRt::render_pt`]) into
-    /// `denoised` (Rgba16Float, storage, the outputs' size, made by `rt`),
-    /// in `rt`'s open batch. Then `GameRt::composite_pt(.., Some(denoised))`.
+    /// Records RR over `job` (images made or imported by `rt`; the result
+    /// Rgba16Float, storage) in `rt`'s open batch.
     /// On `Err` nothing usable was recorded: use the fallback denoiser.
-    pub fn denoise(&mut self, rt: &mut RtVk, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String> {
-        let size = outputs.size;
-        if rt.image_size(denoised) != size {
-            return Err(format!("denoised image is {:?}, the path tracer renders {size:?}", rt.image_size(denoised)));
+    pub fn denoise(&mut self, rt: &mut RtVk, job: &RrJob, frame: &RrFrameInfo) -> Result<(), String> {
+        let (size, out) = (job.render, job.output);
+        if rt.image_size(job.result) != out {
+            return Err(format!("the result image is {:?}, not {out:?}", rt.image_size(job.result)));
         }
-        let inputs = [
-            outputs.color,
-            outputs.diffuse_albedo,
-            outputs.specular_albedo,
-            outputs.normal_roughness,
-            outputs.depth,
-            outputs.motion,
-            outputs.specular_hit_distance,
-            denoised,
-        ];
+        let mut inputs = job.reads();
+        inputs.push(job.result);
         // Barrier after the path tracer's last command: its writes visible,
         // every image in GENERAL.
         let cb = rt.external_commands(&inputs);
         let mut reset = frame.reset;
-        if let Some(i) = self.features.iter().position(|f| f.render_size() == size) {
+        if let Some(i) = self.features.iter().position(|f| f.render_size() == size && f.output_size() == out) {
             let f = self.features.remove(i);
             self.features.push(f);
         } else {
@@ -185,12 +242,12 @@ impl PtRrVk {
             // outside a render pass, on the context's graphics + compute
             // queue.
             let t0 = std::time::Instant::now();
-            let f = unsafe { RayReconstructionVk::new(&self.sdk, cb, size, size, RrQuality::Dlaa, RrPreset::Default, PT_RR_FLAGS) };
-            eprintln!("rr: made {}x{} in {:.1} ms", size[0], size[1], t0.elapsed().as_secs_f64() * 1000.0);
+            let f = unsafe { RayReconstructionVk::new(&self.sdk, cb, size, out, job.quality, rr_preset(), PT_RR_FLAGS) };
+            eprintln!("rr: made {}x{} -> {}x{} in {:.1} ms", size[0], size[1], out[0], out[1], t0.elapsed().as_secs_f64() * 1000.0);
             let f = f?;
             self.made += 1;
             if self.made <= 8 {
-                eprintln!("ray reconstruction: feature {} made at {}x{}", self.made, size[0], size[1]);
+                eprintln!("ray reconstruction: feature {} made at {}x{} -> {}x{}", self.made, size[0], size[1], out[0], out[1]);
             }
             self.features.push(f);
             reset = true;
@@ -200,17 +257,18 @@ impl PtRrVk {
             RrImageVk { image, view, format, size }
         };
         let i = RrInputsVk {
-            color: image(outputs.color),
-            diffuse_albedo: image(outputs.diffuse_albedo),
-            specular_albedo: image(outputs.specular_albedo),
-            normals: image(outputs.normal_roughness),
+            color: image(job.color),
+            diffuse_albedo: image(job.diffuse_albedo),
+            specular_albedo: image(job.specular_albedo),
+            normals: image(job.normal_roughness),
             roughness: None,
-            depth: image(outputs.depth),
-            motion: image(outputs.motion),
-            specular_hit_distance: rr_spec_hit().then(|| image(outputs.specular_hit_distance)),
+            depth: image(job.depth),
+            motion: image(job.motion),
+            specular_hit_distance: job.specular_hit_distance.map(image),
             specular_motion: None,
-            output: image(denoised),
-            frame: rr_frame(size, &RrFrameInfo { reset, ..*frame }),
+            color_before_transparency: job.color_before.map(image),
+            output: image(job.result),
+            frame: rr_frame(size, job.mv_scale, &RrFrameInfo { reset, ..*frame }),
         };
         let f = self.features.last_mut().expect("made above");
         // SAFETY: `cb` is recording (RtVk's open batch, after the barrier
@@ -250,21 +308,20 @@ impl PtRrDx12 {
         Ok(PtRrDx12 { features: Vec::new(), made: 0, sdk, _ctx: ctx.clone() })
     }
 
-    /// Whether a feature for render size `size` exists.
-    pub fn has(&self, size: [u32; 2]) -> bool {
-        self.features.iter().any(|f| f.render_size() == size)
+    /// Whether a feature from `render` to `output` pixels exists.
+    pub fn has(&self, render: [u32; 2], output: [u32; 2]) -> bool {
+        self.features.iter().any(|f| f.render_size() == render && f.output_size() == output)
     }
 
     /// As [`PtRrVk::denoise`], on the Direct3D 12 tracer.
-    pub fn denoise(&mut self, rt: &mut RtDx12, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String> {
-        let size = outputs.size;
-        if rt.image_size(denoised) != size {
-            return Err(format!("denoised image is {:?}, the path tracer renders {size:?}", rt.image_size(denoised)));
+    pub fn denoise(&mut self, rt: &mut RtDx12, job: &RrJob, frame: &RrFrameInfo) -> Result<(), String> {
+        let (size, out) = (job.render, job.output);
+        if rt.image_size(job.result) != out {
+            return Err(format!("the result image is {:?}, not {out:?}", rt.image_size(job.result)));
         }
-        let reads = [outputs.color, outputs.diffuse_albedo, outputs.specular_albedo, outputs.normal_roughness, outputs.depth, outputs.motion, outputs.specular_hit_distance];
-        let list = rt.external_commands(&reads, &[denoised]);
+        let list = rt.external_commands(&job.reads(), &[job.result]);
         let mut reset = frame.reset;
-        if let Some(i) = self.features.iter().position(|f| f.render_size() == size) {
+        if let Some(i) = self.features.iter().position(|f| f.render_size() == size && f.output_size() == out) {
             let f = self.features.remove(i);
             self.features.push(f);
         } else {
@@ -275,27 +332,28 @@ impl PtRrDx12 {
             // NGX records the feature's setup into the open list, ahead of
             // this frame's evaluate.
             let t0 = std::time::Instant::now();
-            let f = RayReconstructionDx12::new(&self.sdk, &list, size, size, RrQuality::Dlaa, RrPreset::Default, PT_RR_FLAGS);
-            eprintln!("rr: made {}x{} in {:.1} ms", size[0], size[1], t0.elapsed().as_secs_f64() * 1000.0);
+            let f = RayReconstructionDx12::new(&self.sdk, &list, size, out, job.quality, rr_preset(), PT_RR_FLAGS);
+            eprintln!("rr: made {}x{} -> {}x{} in {:.1} ms", size[0], size[1], out[0], out[1], t0.elapsed().as_secs_f64() * 1000.0);
             let f = f?;
             self.made += 1;
             if self.made <= 8 {
-                eprintln!("ray reconstruction (Direct3D 12): feature {} made at {}x{}", self.made, size[0], size[1]);
+                eprintln!("ray reconstruction (Direct3D 12): feature {} made at {}x{} -> {}x{}", self.made, size[0], size[1], out[0], out[1]);
             }
             self.features.push(f);
             reset = true;
         }
         let raw = |i: g::Image| rt.raw_image(i);
         let (color, diffuse, specular, normals, depth, motion, output) = (
-            raw(outputs.color),
-            raw(outputs.diffuse_albedo),
-            raw(outputs.specular_albedo),
-            raw(outputs.normal_roughness),
-            raw(outputs.depth),
-            raw(outputs.motion),
-            raw(denoised),
+            raw(job.color),
+            raw(job.diffuse_albedo),
+            raw(job.specular_albedo),
+            raw(job.normal_roughness),
+            raw(job.depth),
+            raw(job.motion),
+            raw(job.result),
         );
-        let hit = raw(outputs.specular_hit_distance);
+        let hit = job.specular_hit_distance.map(raw);
+        let before = job.color_before.map(raw);
         let i = RrInputsDx12 {
             color: &color,
             diffuse_albedo: &diffuse,
@@ -304,10 +362,11 @@ impl PtRrDx12 {
             roughness: None,
             depth: &depth,
             motion: &motion,
-            specular_hit_distance: rr_spec_hit().then_some(&hit),
+            specular_hit_distance: hit.as_ref(),
             specular_motion: None,
+            color_before_transparency: before.as_ref(),
             output: &output,
-            frame: rr_frame(size, &RrFrameInfo { reset, ..*frame }),
+            frame: rr_frame(size, job.mv_scale, &RrFrameInfo { reset, ..*frame }),
         };
         let f = self.features.last_mut().expect("made above");
         // The images are RtDx12's, freed only once the frame's fence value
@@ -325,12 +384,12 @@ pub enum RrBe {
 }
 
 impl RrBe {
-    /// Whether a feature for render size `size` exists.
-    pub fn has(&self, size: [u32; 2]) -> bool {
+    /// Whether a feature from `render` to `output` pixels exists.
+    pub fn has(&self, render: [u32; 2], output: [u32; 2]) -> bool {
         match self {
-            RrBe::Vk(r) => r.has(size),
+            RrBe::Vk(r) => r.has(render, output),
             #[cfg(windows)]
-            RrBe::Dx(r) => r.has(size),
+            RrBe::Dx(r) => r.has(render, output),
         }
     }
 }
@@ -339,8 +398,8 @@ impl RrBe {
 pub trait RrHost: RtGpu {
     /// Starts NGX for RR on this backend's device.
     fn start_rr(&mut self) -> Result<RrBe, String>;
-    /// Records RR over `outputs` into `denoised` (see [`PtRrVk::denoise`]).
-    fn denoise(&mut self, rr: &mut RrBe, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String>;
+    /// Records `job` (see [`PtRrVk::denoise`]).
+    fn denoise(&mut self, rr: &mut RrBe, job: &RrJob, frame: &RrFrameInfo) -> Result<(), String>;
     /// Lets go of RR once the GPU no longer uses it.
     fn drop_rr(&mut self, rr: RrBe) {
         // Vulkan: RR's drop waits for the device itself.
@@ -353,9 +412,9 @@ impl RrHost for RtVk {
         PtRrVk::new(self.context()).map(RrBe::Vk)
     }
 
-    fn denoise(&mut self, rr: &mut RrBe, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String> {
+    fn denoise(&mut self, rr: &mut RrBe, job: &RrJob, frame: &RrFrameInfo) -> Result<(), String> {
         match rr {
-            RrBe::Vk(r) => r.denoise(self, outputs, denoised, frame),
+            RrBe::Vk(r) => r.denoise(self, job, frame),
             #[cfg(windows)]
             RrBe::Dx(_) => Err("Direct3D 12 RR on the Vulkan tracer".into()),
         }
@@ -368,9 +427,9 @@ impl RrHost for RtDx12 {
         PtRrDx12::new(self.context()).map(RrBe::Dx)
     }
 
-    fn denoise(&mut self, rr: &mut RrBe, outputs: &PtOutputs, denoised: g::Image, frame: &RrFrameInfo) -> Result<(), String> {
+    fn denoise(&mut self, rr: &mut RrBe, job: &RrJob, frame: &RrFrameInfo) -> Result<(), String> {
         match rr {
-            RrBe::Dx(r) => r.denoise(self, outputs, denoised, frame),
+            RrBe::Dx(r) => r.denoise(self, job, frame),
             RrBe::Vk(_) => Err("Vulkan RR on the Direct3D 12 tracer".into()),
         }
     }
@@ -402,6 +461,38 @@ pub struct PtDenoiser {
     /// The frame being traced is drawn at a size the renderer is about to
     /// leave (`hold_new_sizes`): no new feature for it.
     hold: bool,
+    /// RR as the upscaler (`SOR_RR_UP`).
+    up: RrUp,
+    up_last: Option<Instant>,
+}
+
+/// `SOR_RR_UP=1`: Ray Reconstruction cleans and upscales the finished
+/// picture in one go, in DLSS Super Resolution's place
+/// (`sor_native::rt::rr_up`). Off by default: RR at the render size, then
+/// Super Resolution.
+pub fn rr_up_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RR_UP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `SOR_RR_FAKE=1`: with `SOR_RR_UP=1`, a plain average over the pictures
+/// takes RR's place, so the way runs on any GPU (tests).
+pub fn rr_fake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RR_FAKE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What the display copy knows for [`PtDenoiser::up_resolve`].
+#[derive(Clone, Copy, Debug)]
+pub struct UpResolve {
+    /// The picture is an in-between one.
+    pub between: bool,
+    pub render: [u32; 2],
+    pub output: [u32; 2],
+    pub quality: RrQuality,
+    /// Motion texels to render pixels, previous minus current.
+    pub mv_scale: [f32; 2],
+    pub reset: bool,
 }
 
 impl PtDenoiser {
@@ -439,7 +530,9 @@ impl PtDenoiser {
         let now = Instant::now();
         let frame_time_ms = self.last.map_or(0.0, |t| now.duration_since(t).as_secs_f32() * 1000.0);
         self.last = Some(now);
-        if !rt.render_pt(gpu, target) {
+        // While RR cleans the picture: plain random samples (`render_plain`).
+        let plain = want_rr && self.unavailable.is_none();
+        if !render_plain(gpu, rt, target, plain) {
             return false;
         }
         let denoised = if want_rr { self.rr(gpu, rt, frame_time_ms) } else { None };
@@ -461,7 +554,7 @@ impl PtDenoiser {
         // A size only seen on one frame (the full-resolution first frame
         // after a load) gets the path tracer's own denoiser, not a feature
         // of its own (crate::settle).
-        let has = self.rr.as_ref().is_some_and(|r| r.has(outputs.size));
+        let has = self.rr.as_ref().is_some_and(|r| r.has(outputs.size, outputs.size));
         if !has {
             if self.hold {
                 return None;
@@ -495,26 +588,92 @@ impl PtDenoiser {
         };
         let mut info = RrFrameInfo { reset: !self.was_active, frame_time_ms, ..Default::default() };
         if let Some(c) = rt.pt_camera() {
-            info.reset |= c.reset;
-            info.world_to_view = c.world_to_view;
-            info.view_to_clip = c.view_to_clip;
-            // The frame was traced moved by the scene's jitter; RR takes
-            // it with DLSS's sign (SOR_RR_JITTER=- flips it, =0 drops it).
-            info.jitter = match std::env::var("SOR_RR_JITTER").as_deref().map(str::trim) {
-                Ok("0") => [0.0; 2],
-                Ok("-") => [-c.jitter[0], -c.jitter[1]],
-                _ => c.jitter,
-            };
+            info.camera(&c);
         }
         gpu.timer("pt_rr");
         let mut rr = self.rr.take().expect("made above");
-        let r = gpu.denoise(&mut rr, &outputs, out, &info);
+        let r = gpu.denoise(&mut rr, &RrJob::denoise(&outputs, out), &info);
         self.rr = Some(rr);
         gpu.end_timer();
         match r {
             Ok(()) => Some(out),
             Err(e) => self.fail(gpu, e),
         }
+    }
+
+    /// Whether RR (or its stand-in) can run the one-pass way.
+    pub fn up_possible(&self) -> bool {
+        rr_up_wanted() && (rr_fake() || (sor_upscale::RR_BUILT && self.unavailable.is_none()))
+    }
+
+    /// As [`Self::render`], for RR at the display copy: the picture is left
+    /// noisy and must go through [`Self::up_resolve`].
+    pub fn up_render<G: RrHost>(&mut self, gpu: &mut G, rt: &mut GameRt, target: &RtTarget) -> bool {
+        let ran = render_plain(gpu, rt, target, true);
+        if !ran {
+            return false;
+        }
+        self.was_active = false;
+        rt.composite_pt_noisy(gpu, target, &mut self.up)
+    }
+
+    /// Whether [`Self::up_render`]'s last picture of this kind still waits.
+    pub fn up_waits(&self, between: bool, render: [u32; 2]) -> bool {
+        self.up.waits(between, render)
+    }
+
+    /// The finished `picture` cleaned and upscaled into `shown` (output
+    /// size), and back into `picture`. `motion` is as large as `picture`.
+    /// On `Err` RR stays off from now on and `shown` holds nothing.
+    pub fn up_resolve<G: RrHost>(&mut self, gpu: &mut G, picture: g::Image, motion: g::Image, shown: g::Image, r: &UpResolve) -> Result<(), String> {
+        let i = self.up.colour(gpu, r.between, picture, r.render, r.output).ok_or("no traced picture waits")?;
+        let now = Instant::now();
+        let mut info = RrFrameInfo { reset: r.reset, ..Default::default() };
+        info.frame_time_ms = self.up_last.replace(now).map_or(0.0, |t| now.duration_since(t).as_secs_f32() * 1000.0);
+        if let Some(c) = &i.camera {
+            info.camera(c);
+        }
+        gpu.timer("pt_rr");
+        let done = if rr_fake() {
+            self.up.stand_in(gpu, &i, motion, r.mv_scale, info.reset);
+            Ok(())
+        } else {
+            self.up_evaluate(gpu, &i, motion, r, &info)
+        };
+        gpu.end_timer();
+        if let Err(e) = done {
+            self.fail(gpu, e.clone());
+            return Err(e);
+        }
+        gpu.timer("pt_rr_show");
+        self.up.finish(gpu, &i, shown, picture);
+        gpu.end_timer();
+        Ok(())
+    }
+
+    fn up_evaluate<G: RrHost>(&mut self, gpu: &mut G, i: &RrUpInputs, motion: g::Image, r: &UpResolve, info: &RrFrameInfo) -> Result<(), String> {
+        let mut rr = match self.rr.take() {
+            Some(r) => r,
+            None => gpu.start_rr()?,
+        };
+        let job = RrJob {
+            color: i.color,
+            diffuse_albedo: i.diffuse_albedo,
+            specular_albedo: i.specular_albedo,
+            normal_roughness: i.normal_roughness,
+            depth: i.depth,
+            motion,
+            mv_scale: r.mv_scale,
+            specular_hit_distance: None,
+            color_before: rr_before().then_some(i.color_before),
+            result: i.result,
+            render: i.render,
+            output: i.output,
+            quality: r.quality,
+        };
+        let done = gpu.denoise(&mut rr, &job, info);
+        self.rr = Some(rr);
+        done
     }
 
     fn fail<G: RrHost>(&mut self, gpu: &mut G, why: String) -> Option<g::Image> {
@@ -547,6 +706,7 @@ impl PtDenoiser {
 
     /// Frees the denoised image and RR.
     pub fn destroy<G: RrHost>(&mut self, gpu: &mut G) {
+        self.up.destroy(gpu);
         if let Some(i) = self.out.take() {
             gpu.destroy_image(i);
         }
@@ -563,7 +723,7 @@ mod tests {
     #[test]
     fn frame_negates_motion_and_passes_the_camera() {
         let info = RrFrameInfo { reset: true, frame_time_ms: 16.0, ..Default::default() };
-        let f = rr_frame([64, 48], &info);
+        let f = rr_frame([64, 48], [-1.0, -1.0], &info);
         assert_eq!(f.mv_scale, [-1.0, -1.0]);
         assert_eq!(f.render_size, [64, 48]);
         assert!(f.reset);
@@ -595,4 +755,44 @@ mod tests {
 fn rr_spec_hit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("SOR_RR_SPEC_HIT").is_ok_and(|v| v == "0"))
+}
+
+/// `SOR_RR_BEFORE=0`: the one-pass way doesn't show RR the picture without
+/// its smoke, sparks and fog.
+fn rr_before() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RR_BEFORE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`GameRt::render_pt`]; `plain`: with independent random samples in place
+/// of the screen-space dither ("Blue-noise sampling"). The dither is one
+/// slanted pattern across the whole screen, and Ray Reconstruction keeps it
+/// as part of the picture: slanted ripples on walls lit by a wide light, dots
+/// in soft shadows (its guide, 3.5, asks for uncorrelated samples).
+/// SOR_RR_DITHER=1 keeps the dither.
+fn render_plain<G: RrHost>(gpu: &mut G, rt: &mut GameRt, target: &RtTarget, plain: bool) -> bool {
+    let blue = rt.pt_settings.blue_noise;
+    rt.pt_settings.blue_noise = blue && !(plain && !rr_dither());
+    let ran = rt.render_pt(gpu, target);
+    rt.pt_settings.blue_noise = blue;
+    ran
+}
+
+/// `SOR_RR_DITHER=1`: Ray Reconstruction keeps the path tracer's dither (to
+/// compare).
+fn rr_dither() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RR_DITHER").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `SOR_RR_PRESET=d|e|f`: which of Ray Reconstruction's models runs (NVIDIA's
+/// guide 3.13: D and E are the lighter ones). Default: NVIDIA's own pick.
+fn rr_preset() -> RrPreset {
+    static P: std::sync::OnceLock<RrPreset> = std::sync::OnceLock::new();
+    *P.get_or_init(|| match std::env::var("SOR_RR_PRESET").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "d" => RrPreset::D,
+        "e" => RrPreset::E,
+        "f" => RrPreset::F,
+        _ => RrPreset::Default,
+    })
 }

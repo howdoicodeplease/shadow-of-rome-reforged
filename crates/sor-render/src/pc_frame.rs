@@ -109,6 +109,8 @@ pub(crate) struct KeptScene {
     /// (`Renderer::scan_wide_art`): without it a frame between ticks shows
     /// the 4:3 picture stretched.
     pub art: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
+    /// `PcFrame::fade_items`.
+    pub fades: crate::near_fade::Fades,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -165,6 +167,9 @@ pub(crate) struct PcFrame {
     /// `pc_begin`), and by position in `items` (`pc_check`).
     pub art_scan: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
     pub art_items: HashMap<usize, Arc<sor_gs::tex::Replacement>>,
+    /// Models in `items` (by position) that fade out near the camera, and
+    /// how solid they are (`near_fade`).
+    pub fade_items: crate::near_fade::Fades,
     /// Command indices of GS draws into other buffers that read the back
     /// buffer (the game copying the frame aside, e.g. for a later effect):
     /// in a PC tick they read the picture (`pc_reads_swap`).
@@ -269,10 +274,11 @@ impl Renderer {
     /// layout from its display copy, and on success returns the clear and
     /// the 3D items (each with whether ray tracing runs after it, from
     /// `rt_points`). `Err` names why not.
-    pub(crate) fn pc_check(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: Option<&crate::wide::Plan>) -> Result<(Clear, Vec<(Command, bool)>), &'static str> {
+    pub(crate) fn pc_check(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: Option<&crate::wide::Plan>, fades: &crate::near_fade::Fades) -> Result<(Clear, Vec<(Command, bool)>), &'static str> {
         self.pc.art_items.clear();
         self.pc.reads_at.clear();
         self.pc.reads_prev.clear();
+        self.pc.fade_items.clear();
         // Test switch: SOR_PC_FALLBACK_EVERY=N draws every Nth frame the
         // original way (fallback ticks after PC ticks).
         static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -598,6 +604,9 @@ impl Renderer {
                                 }
                                 return Err("3d before the clear");
                             }
+                            if let Some(&solid) = fades.get(&i) {
+                                self.pc.fade_items.insert(items.len(), solid);
+                            }
                             items.push((c.clone(), rt_points.binary_search(&i).is_ok()));
                         }
                         _ => return Err("other item"),
@@ -776,7 +785,7 @@ impl Renderer {
     }
 
     /// At the start of a real tick: decides whether it is drawn the PC way.
-    pub(crate) fn pc_begin(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: &crate::wide::Plan) {
+    pub(crate) fn pc_begin(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: &crate::wide::Plan, fades: &crate::near_fade::Fades) {
         if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
             eprintln!("pc: begin frame {} ({} cmds, {} vsyncs)", self.frame, cmds.len(), cmds.iter().filter(|c| matches!(c, Command::VSync { .. })).count());
             for (i, c) in cmds.iter().enumerate() {
@@ -797,12 +806,12 @@ impl Renderer {
         self.pc.copied = false;
         self.pc.tick_copied = false;
         self.pc.seed_pending = false;
-        match self.pc_check(cmds, hud, rt_points, Some(plan)) {
+        match self.pc_check(cmds, hud, rt_points, Some(plan), fades) {
             Ok((clear, items)) => {
                 self.pc.active = true;
                 self.pc.seed_pending = clear.seed;
                 self.pc.clear = Some(clear);
-                self.pc.kept = Some(KeptScene { items: items.clone(), clear, efx_at: self.pc.efx_at.clone(), copy: self.pc.copy.clone(), frame_copy: self.pc.frame_copy.clone(), art: self.pc.art_items.clone() });
+                self.pc.kept = Some(KeptScene { items: items.clone(), clear, efx_at: self.pc.efx_at.clone(), copy: self.pc.copy.clone(), frame_copy: self.pc.frame_copy.clone(), art: self.pc.art_items.clone(), fades: self.pc.fade_items.clone() });
                 self.pc.items = items;
                 self.pc.ticks += 1;
             }
@@ -1384,9 +1393,9 @@ impl Renderer {
                 self.gmark(&mut enc, l);
             }
             match c {
-                Command::Native { frame, anchor, ctx } => {
+                Command::Native { ctx, .. } => {
                     self.efx_flush(&mut enc, &mut b, mem);
-                    self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
+                    self.draw_native_faded(&mut enc, &mut b, c, kept.fades.get(&n).copied(), mem);
                     if *rt {
                         self.gmark(&mut enc, "3d before rt");
                         self.rt_run(&mut enc, &mut b);
@@ -1399,6 +1408,9 @@ impl Renderer {
                         self.embers_run(&mut enc, &mut b, ctx, mem);
                         self.atmos_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "atmosphere");
+                    }
+                    if crate::near_fade::ends(&kept.fades, n) {
+                        self.near_fade_after(&mut enc, &mut b, ctx, mem);
                     }
                 }
                 // Effect-list draws (flag set): screen-space already,

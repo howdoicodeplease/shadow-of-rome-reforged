@@ -223,6 +223,8 @@ pub(crate) enum Item {
     ButtonIcons,
     /// The HUD's weapon and item pictures sharp, or the game's (`Display::item_pictures`).
     ItemPictures,
+    /// The messages' words for the device in use, or the PS2's (`Display::message_words`).
+    MessageWords,
     /// HUD and menus on their own renderer or the PS2 path (`Display::hud_native`).
     HudRenderer,
     /// Exact (the game's HUD pictures) or Modern (HUD parts drawn by the
@@ -564,7 +566,7 @@ fn advanced_group(item: Item) -> Option<&'static str> {
     Some(match item {
         SeamlessTravel | InstantFades | FastTransitions | FastDecompress | SkipLogos | CardMessages => "Loading",
         Skip | MoreSaves => "Cutscenes and saves",
-        Confirm | OptionsScreen | Text | ButtonIcons | ItemPictures | Shape2d | TitleScreen | PauseScreen | Menus | Movies | HudStyle => "Menus and screens",
+        Confirm | OptionsScreen | Text | ButtonIcons | ItemPictures | MessageWords | Shape2d | TitleScreen | PauseScreen | Menus | Movies | HudStyle => "Menus and screens",
         Hz | Delta => "Game speed",
         GfxRenderer | GfxApi | HudRenderer | TextureSource | Renderer3d | Meshlets | TextureCompression | DebugTools => "Renderer",
         StableLighting | DynShadows | OpacityMicromaps => "Ray tracing tuning",
@@ -651,7 +653,7 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
     use Item::*;
     match tab {
         0 => Some(match item {
-            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | PauseScreen | Movies | Text | ButtonIcons | ItemPictures => "Screen",
+            Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | PauseScreen | Movies | Text | ButtonIcons | ItemPictures | MessageWords => "Screen",
             Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | EvenPace | FrameGen => "Frame rate",
             HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets | TextureCompression => "Renderer",
             SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
@@ -1038,6 +1040,7 @@ fn gfx_preset_sets(item: Item) -> bool {
             | Text
             | ButtonIcons
             | ItemPictures
+            | MessageWords
             | HudRenderer
             | TextureSource
             | Renderer3d
@@ -1122,7 +1125,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, ButtonIcons, ItemPictures, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, EvenPace, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, ButtonIcons, ItemPictures, MessageWords, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, EvenPace, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             // One row per enemy/NPC with an imported model.
             if let Some(i) = v.iter().position(|x| matches!(x, OctavianusLook)) {
@@ -2068,7 +2071,10 @@ impl SettingsMenu {
                 fx.widescreen = true;
             }
             Item::Cutscenes => {
-                d.cutscenes_43 = !d.cutscenes_43;
+                // Black bars -> fill -> 4:3 -> black bars.
+                let i = if d.cutscenes_43 { 2 } else { usize::from(d.cutscenes_fill) };
+                let i = cycle(i, 3);
+                (d.cutscenes_43, d.cutscenes_fill) = (i == 2, i == 1);
                 fx.widescreen = true;
             }
             Item::Menus => {
@@ -2093,6 +2099,7 @@ impl SettingsMenu {
                 fx.crisp = true;
             }
             Item::ButtonIcons => d.button_icons = !d.button_icons,
+            Item::MessageWords => d.message_words = !d.message_words,
             Item::ItemPictures => {
                 d.item_pictures = !d.item_pictures;
                 fx.crisp = true;
@@ -4466,6 +4473,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::Text
         | Item::ButtonIcons
         | Item::ItemPictures
+        | Item::MessageWords
         | Item::HudRenderer
         | Item::HudStyle
         | Item::TextureSource
@@ -4627,6 +4635,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Text => "Text".into(),
         Item::ButtonIcons => "Button icons".into(),
         Item::ItemPictures => "Item pictures".into(),
+        Item::MessageWords => "Message wording".into(),
         Item::HudRenderer => "HUD and menus".into(),
         Item::HudStyle => "HUD style".into(),
         Item::TextureSource => "Texture source".into(),
@@ -4852,7 +4861,12 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         .into(),
         Item::Shape2d => if d.stretch_2d { "Stretched" } else { "True shape" }.into(),
         Item::Fov => if d.fov == 100 { "Original".into() } else { format!("{}%", d.fov) },
-        Item::Cutscenes => if d.cutscenes_43 { "Original 4:3" } else { "Wide" }.into(),
+        Item::Cutscenes => match (d.cutscenes_43, d.cutscenes_fill) {
+            (true, _) => "Original 4:3",
+            (_, true) => "Fill screen",
+            _ => "Black bars",
+        }
+        .into(),
         Item::TitleScreen => if d.title_modern { "Modern 16:9" } else { "Original" }.into(),
         Item::Movies => if d.hd_movies { "HD" } else { "Original" }.into(),
         Item::PauseScreen => if d.pause_modern { "Modern" } else { "Original" }.into(),
@@ -4864,6 +4878,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         .into(),
         Item::Text => if d.crisp_text { "Crisp" } else { "Original" }.into(),
         Item::ButtonIcons => if d.button_icons { "Your device" } else { "Original PS2" }.into(),
+        Item::MessageWords => if d.message_words { "Your device" } else { "Original PS2" }.into(),
         Item::ItemPictures => if d.item_pictures { "Sharp" } else { "Original PS2" }.into(),
         Item::HudRenderer => if !d.hud_native { "Original" } else if d.hud_pc { "PC" } else { "Native" }.into(),
         Item::HudStyle => if d.hud_modern { "Modern" } else { "Exact" }.into(),
@@ -5165,9 +5180,10 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Movies => "HD plays the upscaled movies the launcher's Upscale movies extra made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution.".into(),
         Item::PauseScreen => "Modern draws the pause menu at your screen's resolution, in the same style as these settings. Every line does what it always did. Original shows the game's own menu.".into(),
         Item::TitleScreen => "Modern 16:9 draws the title screen at your screen's resolution: the picture fills a wide screen from the first frame, \"Shadow of Rome\" is drawn as sharp metal letters, and the menu lines are spaced so they never overlap. Original shows the game's own title (its 4:3 picture and sprite menu).".into(),
-        Item::Cutscenes => "Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.".into(),
+        Item::Cutscenes => "Black bars keeps the game's bars above and below in-game cutscenes. Fill screen shows them on the whole screen, as the movies are: the camera is a little closer, so a strip at each side is cut off. Original 4:3 has bars all round.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size, in messages, on the HUD and in the game's pictures. F8 also switches.".into(),
         Item::ButtonIcons => "Your device shows sharp icons for what you are playing with: PlayStation, Xbox or Nintendo buttons, or your keys and mouse. Original PS2 shows the game's own button pictures whatever you play with.".into(),
+        Item::MessageWords => "Your device makes tutorials and hints name the keys or controller buttons you are playing with (the RB button, the Left Shift key), and puts a few spelling slips in the English text right. Original PS2 keeps the game's own words. English only.".into(),
         Item::ItemPictures => "Sharp gives the small pictures on the HUD clean edges: the weapons, shields, food and other things you hold, and with the Modern HUD style the coin (drawn anew) and Octavianus's item box. The pictures stay the same. Original PS2 shows the game's own, or your texture set's.".into(),
         Item::TextureSource => "Loaded once reads each texture from the game's own texture files once, when the area loads, the way a PC game does. PC store reads them from the uploads the game repeats every frame, kept as PC images. PS2 memory decodes them from the emulated PS2 graphics memory, as the PS2 did. The picture is the same in all three.".into(),
         Item::HudStyle => "Modern draws the arena's crowd meter in code, sharp at any size: it shows the crowd's true excitement (the game's own bar jitters a few pixels every frame), moves smoothly, glows as the crowd nears its peak, pulses when it is full and rolls the salvo total up with a +N for each new salvo. Exact keeps the game's own HUD pictures.".into(),
@@ -5226,7 +5242,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::BounceRays => "Path tracing: how many pixels trace new bounce-light rays each frame. Half per frame: alternate pixels each frame, the others keep the bounce light they found last frame (re-weighted for this frame, ReSTIR), which costs about half of the bounce-light rays and looks the same when still; moving lights catch up one frame later. Every pixel: new rays everywhere every frame. Only matters with Path tracing on.".into(),
         Item::ReflectionReuse => "Path tracing lets each glossy reflection (polished metal, wet stone, armour) reuse the reflected paths it found last frame, re-weighted for this frame's view (ReSTIR path reuse). Same reflections on average with less flicker and noise, for a small cost (a few more textures read and written). Mirror-like surfaces are left as they are. Off: each frame's reflection rays alone. Only matters with Path tracing on.".into(),
         Item::OpacityMicromaps => "Ray tracing marks which parts of see-through models (hair, banners, crowd cards, grates) are solid or empty, once per model, so the graphics card skips them itself instead of asking the shader for the texture at every hit. Same picture, faster rays. Needs Vulkan and a card that supports it (for example NVIDIA RTX 40 and 50 series); elsewhere it does nothing. Off: every hit on those models is checked in the shader, as before.".into(),
-        Item::BlueNoise => "Path tracing spreads its first random choices per pixel (bounce and reflection directions, which light to sample, soft-shadow jitter) as blue noise across the screen and over frames, instead of plain random. The light is the same on average; the leftover noise is finer and evenly spread, so the denoiser (or Ray Reconstruction) gets a cleaner, steadier picture. Off: plain random, as before. Only matters with Path tracing on.".into(),
+        Item::BlueNoise => "Path tracing spreads its first random choices per pixel (bounce and reflection directions, which light to sample, soft-shadow jitter) as blue noise across the screen and over frames, instead of plain random. The light is the same on average; the leftover noise is finer and evenly spread, so the denoiser gets a cleaner, steadier picture. Off: plain random. Only matters with Path tracing on and Ray Reconstruction off: Ray Reconstruction always gets plain random (it kept the blue noise as slanted ripples on walls).".into(),
         Item::RadianceCache => "Path tracing keeps a cache of the light bouncing around the world (a SHaRC-style hash grid). On: bounce light also carries light from every further bounce, so rooms and shaded corners fill with light more like the real thing, and most bounce rays take the cached light instead of tracing on, which is faster. Off: one or two bounces as before. Only matters with Path tracing on.".into(),
         Item::RayReconstruction => "Uses NVIDIA DLSS Ray Reconstruction to clean up the path tracer's noise: sharper, steadier light than the built-in denoiser. Needs an RTX GPU, a recent driver and a build with DLSS; otherwise the built-in denoiser is used. Only matters with Path tracing on.".into(),
         Item::DynamicLights => "Turns the game's own light sources, and every fire, torch and brazier the game drew without a light, into real lights: they flicker and throw soft shadows of characters (and, with the Full style, of levels and props) that move with the flames, and at night the moon lights the ground and casts shadows. Strong adds more firelight. Needs Ray tracing on (any level). Off keeps the game's lighting; the Original effects preset turns it off.".into(),

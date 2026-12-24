@@ -226,10 +226,20 @@ struct Img {
     copy: DXGI_FORMAT,
 }
 
+fn blas_flags(d: &BlasDesc) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    if d.refit {
+        dxr::refit_flags()
+    } else {
+        dxr::build_flags(d.fast_build)
+    }
+}
+
 struct BlasRec {
     buf: RawResource,
     scratch: RawResource,
     desc: BlasDesc,
+    /// The meshes of one made with `create_joined_blas`.
+    joined: Vec<BlasDesc>,
 }
 
 struct TlasRec {
@@ -248,6 +258,20 @@ struct Pipe {
     groups: Vec<(GroupLayout, u32)>,
     vertex_stride: u32,
     depth: Option<DepthState>,
+}
+
+/// `SOR_GPU_LOG=FILE` with `SOR_RT_GPU_TIMES=1`: `FILE.rt.csv`, one line
+/// per traced frame (the number of lines, the file).
+fn rt_log() -> Option<&'static std::sync::Mutex<(u32, std::io::BufWriter<std::fs::File>)>> {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<(u32, std::io::BufWriter<std::fs::File>)>>> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        use std::io::Write;
+        let path = format!("{}.rt.csv", std::env::var("SOR_GPU_LOG").ok()?);
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path).ok()?);
+        writeln!(f, "start,steps").ok()?;
+        Some(std::sync::Mutex::new((0, f)))
+    })
+    .as_ref()
 }
 
 /// GPU timestamps of one frame.
@@ -1160,6 +1184,21 @@ impl RtDx12 {
     fn read_timers(&mut self, t: &Timers) {
         let Some(data) = t.readback.read() else { return };
         let tick = |i: u32| u64::from_le_bytes(data[i as usize * 8..i as usize * 8 + 8].try_into().unwrap());
+        if let Some(f) = rt_log() {
+            // `SOR_GPU_LOG`: this frame's start on the GPU's clock (ms, as in
+            // sor-render's gpu log) and its phases.
+            use std::io::Write;
+            let ms = |t: u64| t as f64 * 1000.0 / self.timestamp_hz;
+            if let Some(&(_, first, _)) = t.phases.first() {
+                let steps: Vec<String> = t.phases.iter().map(|&(n, a, b)| format!("{n}={:.2}", ms(tick(b).saturating_sub(tick(a))))).collect();
+                let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = writeln!(f.1, "{:.3},{}", ms(tick(first)), steps.join(";"));
+                f.0 += 1;
+                if f.0 % 120 == 0 {
+                    let _ = f.1.flush();
+                }
+            }
+        }
         for &(name, a, b) in &t.phases {
             let ms = tick(b).saturating_sub(tick(a)) as f64 * 1000.0 / self.timestamp_hz;
             match self.times.iter_mut().find(|e| e.0 == name) {
@@ -1457,11 +1496,46 @@ impl RtGpu for RtDx12 {
 
     fn create_blas(&mut self, desc: &BlasDesc) -> Blas {
         let geometry = dxr::triangles(0, 12, desc.vertex_count, 0, desc.index_count, desc.opaque);
-        let inputs = dxr::blas_inputs(&geometry, dxr::build_flags(desc.fast_build));
+        let inputs = dxr::blas_inputs(&geometry, blas_flags(desc));
         let info = dxr::prebuild(self.dxr(), &inputs);
         let buf = dxr::as_buffer(&self.ctx, info.ResultDataMaxSizeInBytes, "rt blas").expect("rt_dx12: BLAS memory");
-        let scratch = dxr::scratch_buffer(&self.ctx, info.ScratchDataSizeInBytes, "rt blas scratch").expect("rt_dx12: BLAS scratch memory");
-        Blas(self.blases.insert(BlasRec { buf, scratch, desc: *desc }))
+        let scratch = dxr::scratch_buffer(&self.ctx, info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes), "rt blas scratch").expect("rt_dx12: BLAS scratch memory");
+        Blas(self.blases.insert(BlasRec { buf, scratch, desc: *desc, joined: Vec::new() }))
+    }
+
+    fn create_joined_blas(&mut self, parts: &[BlasDesc]) -> Blas {
+        let geometries: Vec<_> = parts.iter().map(|d| dxr::triangles(0, 12, d.vertex_count, 0, d.index_count, d.opaque)).collect();
+        let inputs = dxr::blas_inputs_of(&geometries, dxr::build_flags(false));
+        let info = dxr::prebuild(self.dxr(), &inputs);
+        let buf = dxr::as_buffer(&self.ctx, info.ResultDataMaxSizeInBytes, "rt joined blas").expect("rt_dx12: BLAS memory");
+        let scratch = dxr::scratch_buffer(&self.ctx, info.ScratchDataSizeInBytes, "rt joined blas scratch").expect("rt_dx12: BLAS scratch memory");
+        Blas(self.blases.insert(BlasRec { buf, scratch, desc: parts[0], joined: parts.to_vec() }))
+    }
+
+    fn build_joined_blas(&mut self, blas: Blas, parts: &[BlasBuild]) {
+        let list = self.must_record("build_joined_blas");
+        let list4 = self.list4.clone().expect("rt_dx12: the command list is not an ID3D12GraphicsCommandList4 (no DXR)");
+        let mut needs = Needs::default();
+        for b in parts {
+            needs.add(Key::Buf(b.vertices.0), SHADER_READ);
+            needs.add(Key::Buf(b.indices.0), SHADER_READ);
+        }
+        self.barriers(&list, &needs);
+        let rec = self.blases.get(blas.0);
+        assert_eq!(rec.joined.len(), parts.len(), "rt_dx12: a joined BLAS is built from the meshes it was made for");
+        let geometries: Vec<_> = rec
+            .joined
+            .iter()
+            .zip(parts)
+            .map(|(d, b)| {
+                let v = self.buffers.get(b.vertices.0).res.address() + b.first_vertex as u64 * b.vertex_stride as u64;
+                let i = self.buffers.get(b.indices.0).res.address() + b.first_index as u64 * 4;
+                dxr::triangles(v, b.vertex_stride as u64, d.vertex_count, i, d.index_count, d.opaque)
+            })
+            .collect();
+        // The TLAS build after it waits for it (`build_acceleration_structures`
+        // starts with a barrier).
+        dxr::build(&list4, &dxr::blas_inputs_of(&geometries, dxr::build_flags(false)), rec.buf.address(), rec.scratch.address());
     }
 
     fn create_tlas(&mut self, max_instances: u32) -> Tlas {
@@ -1528,8 +1602,12 @@ impl RtGpu for RtDx12 {
             let v = self.buffers.get(b.vertices.0).res.address() + b.first_vertex as u64 * b.vertex_stride as u64;
             let i = self.buffers.get(b.indices.0).res.address() + b.first_index as u64 * 4;
             let geometry = dxr::triangles(v, b.vertex_stride as u64, rec.desc.vertex_count, i, rec.desc.index_count, rec.desc.opaque);
-            let inputs = dxr::blas_inputs(&geometry, dxr::build_flags(rec.desc.fast_build));
-            dxr::build(&list4, &inputs, rec.buf.address(), rec.scratch.address());
+            let inputs = dxr::blas_inputs(&geometry, blas_flags(&rec.desc));
+            if b.update {
+                dxr::update(&list4, &inputs, rec.buf.address(), rec.scratch.address());
+            } else {
+                dxr::build(&list4, &inputs, rec.buf.address(), rec.scratch.address());
+            }
         }
         if !blas.is_empty() {
             dxr::uav_barrier(&list, None);

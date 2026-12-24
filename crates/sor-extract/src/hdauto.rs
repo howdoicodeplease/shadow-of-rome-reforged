@@ -19,6 +19,10 @@
 //! subdivided and sees the same smoothed normals at its ends; open borders,
 //! creases and edges next to kept triangles stay straight, so the pieces on
 //! either side still meet.
+//!
+//! No rounded piece may pass through another one: a helmet swelled over the
+//! thin strap lying on it, a chest through its shirt. Such edges bulge less,
+//! or not at all ([`keep_layers`]).
 
 use std::collections::HashMap;
 
@@ -181,7 +185,8 @@ fn edge_key(smooth: &Smooth, a: &ModelVertex, b: &ModelVertex) -> (EdgeKey, bool
 /// Edges that may bulge: used by at least two triangles (in any group),
 /// all of them subdivided. Open borders, creases (the sides' normals fall
 /// in different clusters) and edges next to kept triangles stay straight.
-fn round_edges(meshes: &[&ModelMesh], smooth: &Smooth) -> HashMap<EdgeKey, bool> {
+/// The value is the share of the full bulge (1, or 0).
+fn round_edges(meshes: &[&ModelMesh], smooth: &Smooth) -> HashMap<EdgeKey, f32> {
     let mut acc: HashMap<EdgeKey, (u32, bool)> = HashMap::new();
     for m in meshes {
         for t in triangles(m) {
@@ -198,11 +203,151 @@ fn round_edges(meshes: &[&ModelMesh], smooth: &Smooth) -> HashMap<EdgeKey, bool>
             }
         }
     }
-    acc.into_iter().map(|(k, (users, ok))| (k, ok && users >= 2)).collect()
+    acc.into_iter().map(|(k, (users, ok))| (k, if ok && users >= 2 { 1.0 } else { 0.0 })).collect()
+}
+
+/// How far each edge (k, k+1) of a triangle bulges, computed with the ends in
+/// key order so both triangles of an edge get the same numbers; None: the edge
+/// stays straight.
+fn bulges(c: &[ModelVertex; 3], smooth: &Smooth, round: &HashMap<EdgeKey, f32>) -> [Option<[f32; 3]>; 3] {
+    let sn = c.map(|v| smooth.of(&v).1);
+    std::array::from_fn(|e| {
+        let (i, j) = (e, (e + 1) % 3);
+        let (k, flip) = edge_key(smooth, &c[i], &c[j]);
+        let share = round.get(&k).copied().filter(|s| *s > 0.0)?;
+        let (a, b) = if flip { (j, i) } else { (i, j) };
+        let (pa, pb, na, nb) = (c[a].pos, c[b].pos, sn[a], sn[b]);
+        // pi_a(pb) + pi_b(pa) - pa - pb.
+        let d = sub(pb, pa);
+        Some(scale(add(scale(na, -dot(d, na)), scale(nb, dot(d, nb))), share))
+    })
+}
+
+/// A point of a triangle by its corner weights: flat, and how far the
+/// rounding moves it.
+fn rounded(c: &[ModelVertex; 3], bulge: &[Option<[f32; 3]>; 3], w: [f32; 3], roundness: f32) -> ([f32; 3], [f32; 3]) {
+    let flat = (0..3).fold([0.0; 3], |p, k| add(p, scale(c[k].pos, w[k])));
+    let mut by = [0.0; 3];
+    for e in 0..3 {
+        if let Some(b) = bulge[e] {
+            by = add(by, scale(b, w[e] * w[(e + 1) % 3] * roundness));
+        }
+    }
+    (flat, by)
+}
+
+/// Whether the way from `a` to `b` crosses the triangle, at least `inside`
+/// (as a corner weight) away from its edges.
+fn crosses(a: [f32; 3], b: [f32; 3], t: &[[f32; 3]; 3], inside: f32) -> bool {
+    let (e1, e2, d) = (sub(t[1], t[0]), sub(t[2], t[0]), sub(b, a));
+    let h = cross(d, e2);
+    let det = dot(e1, h);
+    if det.abs() < 1e-12 {
+        return false;
+    }
+    let s = sub(a, t[0]);
+    let u = dot(s, h) / det;
+    let q = cross(s, e1);
+    let v = dot(d, q) / det;
+    let at = dot(e2, q) / det;
+    u >= inside && v >= inside && u + v <= 1.0 - inside && (0.0..=1.0).contains(&at)
+}
+
+/// Takes back the bulge of edges whose triangles would come through another
+/// piece of the model that faces the same way (a strap on a helmet, a shirt
+/// on a chest): halved a few times, then none.
+fn keep_layers(meshes: &[&ModelMesh], smooth: &Smooth, round: &mut HashMap<EdgeKey, f32>, opt: Options) {
+    struct Tri {
+        p: [[f32; 3]; 3],
+        n: [f32; 3],
+        lo: [f32; 3],
+        hi: [f32; 3],
+    }
+    let mut corners = Vec::new();
+    let mut all = Vec::new();
+    for m in meshes {
+        for t in triangles(m) {
+            let c = t.map(|i| m.vertices[i]);
+            if degenerate(&c) {
+                continue;
+            }
+            let p = c.map(|v| v.pos);
+            // The side it shows, from the normals (the strips wind both ways).
+            let mut n = normalize(cross(sub(p[1], p[0]), sub(p[2], p[0])));
+            if dot(n, add(add(c[0].normal, c[1].normal), c[2].normal)) < 0.0 {
+                n = scale(n, -1.0);
+            }
+            let lo = std::array::from_fn(|k| p[0][k].min(p[1][k]).min(p[2][k]));
+            let hi = std::array::from_fn(|k| p[0][k].max(p[1][k]).max(p[2][k]));
+            corners.push(c);
+            all.push(Tri { p, n, lo, hi });
+        }
+    }
+    let size = {
+        let lo = all.iter().fold([f32::MAX; 3], |a, t| std::array::from_fn(|k| a[k].min(t.lo[k])));
+        let hi = all.iter().fold([f32::MIN; 3], |a, t| std::array::from_fn(|k| a[k].max(t.hi[k])));
+        let d = sub(hi, lo);
+        dot(d, d).sqrt()
+    };
+    // Layers closer than this lie on each other.
+    let gap = size * 5e-4;
+    const STEPS: usize = 6;
+    for pass in 0..4 {
+        let mut less = std::collections::HashSet::new();
+        for (c, t) in corners.iter().zip(&all) {
+            let b = bulges(c, smooth, round);
+            if !uniform(c) || b.iter().all(Option::is_none) {
+                continue;
+            }
+            let mut ways = Vec::new();
+            for i in 0..=STEPS {
+                for j in 0..=STEPS - i {
+                    let w = [(STEPS - i - j) as f32, i as f32, j as f32].map(|x| x / STEPS as f32);
+                    let (flat, by) = rounded(c, &b, w, opt.roundness);
+                    let far = dot(by, by).sqrt();
+                    if far > gap * 0.1 {
+                        let past = scale(by, gap / far);
+                        ways.push((sub(flat, past), add(add(flat, by), past), w.iter().all(|x| *x > 0.0)));
+                    }
+                }
+            }
+            if ways.is_empty() {
+                continue;
+            }
+            let lo: [f32; 3] = std::array::from_fn(|k| ways.iter().fold(f32::MAX, |m, (a, b, _)| m.min(a[k]).min(b[k])));
+            let hi: [f32; 3] = std::array::from_fn(|k| ways.iter().fold(f32::MIN, |m, (a, b, _)| m.max(a[k]).max(b[k])));
+            let hit = all.iter().any(|o| {
+                if (0..3).any(|k| o.lo[k] > hi[k] || o.hi[k] < lo[k]) || dot(o.n, t.n) <= 0.3 {
+                    return false;
+                }
+                // A piece that starts at this triangle's own corners (a fringe
+                // on a forehead) touches it there: only what crosses well
+                // inside both counts. Three shared corners: the same triangle.
+                match o.p.iter().filter(|p| t.p.iter().any(|q| key(**p) == key(*q))).count() {
+                    0 => ways.iter().any(|(a, b, _)| crosses(*a, *b, &o.p, -1e-3)),
+                    1 | 2 => ways.iter().any(|(a, b, inner)| *inner && crosses(*a, *b, &o.p, 0.03)),
+                    _ => false,
+                }
+            });
+            if hit {
+                for e in 0..3 {
+                    less.insert(edge_key(smooth, &c[e], &c[(e + 1) % 3]).0);
+                }
+            }
+        }
+        if less.is_empty() {
+            break;
+        }
+        for k in less {
+            if let Some(s) = round.get_mut(&k) {
+                *s = if pass == 3 { 0.0 } else { *s * 0.5 };
+            }
+        }
+    }
 }
 
 /// One group mesh, subdivided and rounded where that is safe.
-fn refine(m: &ModelMesh, smooth: &Smooth, round: &HashMap<EdgeKey, bool>, opt: Options) -> Option<ModelMesh> {
+fn refine(m: &ModelMesh, smooth: &Smooth, round: &HashMap<EdgeKey, f32>, opt: Options) -> Option<ModelMesh> {
     let n = 1usize << opt.levels.clamp(1, 3);
     let mut out = ModelMesh::default();
     let mut tris = 0usize;
@@ -224,34 +369,14 @@ fn refine(m: &ModelMesh, smooth: &Smooth, round: &HashMap<EdgeKey, bool>, opt: O
             continue;
         }
         subdivided += 1;
-        let sn = c.map(|v| smooth.of(&v).1);
         let wind = c[2].h & WINDING;
         // Skin bits shared by all corners (weights without flags).
         let skin = c[0].h & 0x3ff;
-        // Per edge (k, k+1): the bulge direction term, computed with the
-        // ends in key order so both triangles of an edge get the same
-        // numbers, or None when the edge stays straight.
-        let bulge: [Option<[f32; 3]>; 3] = std::array::from_fn(|e| {
-            let (i, j) = (e, (e + 1) % 3);
-            let (k, flip) = edge_key(smooth, &c[i], &c[j]);
-            if !round.get(&k).copied().unwrap_or(false) {
-                return None;
-            }
-            let (a, b) = if flip { (j, i) } else { (i, j) };
-            let (pa, pb, na, nb) = (c[a].pos, c[b].pos, sn[a], sn[b]);
-            // pi_a(pb) + pi_b(pa) - pa - pb.
-            let d = sub(pb, pa);
-            Some(add(scale(na, -dot(d, na)), scale(nb, dot(d, nb))))
-        });
+        let bulge = bulges(&c, smooth, round);
         let point = |i: usize, j: usize| -> ModelVertex {
             let w = [(n - i - j) as f32 / n as f32, i as f32 / n as f32, j as f32 / n as f32];
-            let mut pos = (0..3).fold([0.0; 3], |p, k| add(p, scale(c[k].pos, w[k])));
-            for e in 0..3 {
-                if let Some(b) = bulge[e] {
-                    let uv = w[e] * w[(e + 1) % 3];
-                    pos = add(pos, scale(b, uv * opt.roundness));
-                }
-            }
+            let (flat, by) = rounded(&c, &bulge, w, opt.roundness);
+            let pos = add(flat, by);
             let normal = normalize((0..3).fold([0.0; 3], |p, k| add(p, scale(normalize(c[k].normal), w[k]))));
             let uv = [0, 1].map(|a| {
                 let f: f32 = (0..3).map(|k| f32::from(c[k].uv[a]) * w[k]).sum();
@@ -288,7 +413,8 @@ pub fn refine_model(model: &[u8], opt: Options) -> Vec<(u64, ModelMesh)> {
     let gs = groups(model);
     let meshes: Vec<&ModelMesh> = gs.iter().map(|g| &g.mesh).collect();
     let smooth = Smooth::new(&meshes);
-    let round = round_edges(&meshes, &smooth);
+    let mut round = round_edges(&meshes, &smooth);
+    keep_layers(&meshes, &smooth, &mut round, opt);
     gs.iter().filter_map(|g| refine(&g.mesh, &smooth, &round, opt).map(|m| (hdmesh::hash(&g.mesh), m))).collect()
 }
 
@@ -346,6 +472,31 @@ mod tests {
         }
         // The shared edge (1,0,0)-(0,1,0) bulges toward the tilted normals.
         assert!(r.vertices.iter().any(|x| x.pos[2].abs() > 1e-3));
+    }
+
+    #[test]
+    fn a_strap_stays_on_top() {
+        // A bent sheet and a thin strap lying just over its middle edge.
+        let m = mesh();
+        let flat = |x: f32, y: f32, h: u32| v([x, y, 0.004], [0.0, 0.0, 1.0], 4, 8, h | 20 | (13 << 5));
+        let strap = ModelMesh {
+            vertices: vec![flat(0.2, 0.2, NO_KICK), flat(0.8, 0.2, NO_KICK), flat(0.2, 0.8, WINDING), flat(0.8, 0.8, 0)],
+            batches: vec![4],
+        };
+        let smooth = Smooth::new(&[&m, &strap]);
+        let highest = |round: &HashMap<EdgeKey, f32>| {
+            let r = refine(&m, &smooth, round, Options::default()).unwrap();
+            r.vertices.iter().map(|x| x.pos[2]).fold(f32::MIN, f32::max)
+        };
+        let mut round = round_edges(&[&m, &strap], &smooth);
+        assert!(highest(&round) > 0.004, "the sheet would cover the strap");
+        keep_layers(&[&m, &strap], &smooth, &mut round, Options::default());
+        assert!(highest(&round) < 0.004);
+        // With nothing on it, it is as round as before.
+        let mut alone = round_edges(&[&m], &smooth);
+        let before = highest(&alone);
+        keep_layers(&[&m], &smooth, &mut alone, Options::default());
+        assert_eq!(highest(&alone), before);
     }
 
     #[test]

@@ -21,8 +21,8 @@ use sor_machine::Machine;
 
 use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
 
-/// The backdrop, relative to the game folder.
-pub const BACKDROP: &str = "mods/widescreen-pictures/title/backdrop.png";
+/// The backdrop, under the mods folder.
+pub const BACKDROP: &str = "widescreen-pictures/title/backdrop.png";
 
 const LIT: Rgba = rgb(0xfbf6ea, 1.0);
 const DIM: Rgba = rgb(0xd9ccb4, 0.82);
@@ -115,15 +115,19 @@ pub struct TitleScreen {
 }
 
 impl TitleScreen {
-    pub fn new(m: &mut Machine, enabled: bool, game_dir: &Path) -> TitleScreen {
+    pub fn new(m: &mut Machine, enabled: bool) -> TitleScreen {
         let handle = game::install(m);
         game::lock(&handle).enabled = enabled;
-        let backdrop_path = game_dir.join(BACKDROP);
+        let backdrop_path = crate::char_import::mods_path(BACKDROP);
+        let backdrop = read_png(&backdrop_path);
+        if backdrop.is_none() {
+            eprintln!("reforged: title screen: no backdrop picture at {}", backdrop_path.display());
+        }
         TitleScreen {
             handle,
             enabled,
             fonts: Fonts::new(),
-            backdrop: read_png(&backdrop_path),
+            backdrop,
             backdrop_path,
             last_frames: 0,
             seen_tick: 0,

@@ -49,7 +49,11 @@ pub const JOINTS: usize = 3;
 #[derive(Debug, Clone)]
 pub struct Figure {
     pub kind: Kind,
-    pub near: ModelMesh,
+    /// Up close: a mesh per picture (its key in [`Assets::pictures`]), on
+    /// the game's own pictures, so they get what named characters get
+    /// (sharper textures, materials).
+    pub near: Vec<(u64, ModelMesh)>,
+    /// Further off: one mesh on [`Assets::texture`].
     pub far: ModelMesh,
     pub height: f32,
     /// Where the upper body leans from and the head turns about.
@@ -57,12 +61,23 @@ pub struct Figure {
     pub neck: [f32; 3],
 }
 
-/// Everything the street people need from the disc: all draw with the one
-/// texture.
+/// A picture people wear up close.
+#[derive(Debug, Clone)]
+pub struct Skin {
+    /// The picture's id, or another where it is worn a second way.
+    pub key: u64,
+    pub texture: Texture,
+    /// Whether its alpha cuts holes (hair, frayed hems).
+    pub cut_out: bool,
+}
+
+/// Everything the street people need from the disc.
 #[derive(Debug, Clone, Default)]
 pub struct Assets {
     pub figures: Vec<Figure>,
+    /// All pictures in one, for everyone further off.
     pub texture: Option<Texture>,
+    pub pictures: Vec<Skin>,
 }
 
 /// What a level picture of people shows.
@@ -323,8 +338,9 @@ pub fn people(mesh: &StageMesh, pictures: &[Option<Picture>], focus: Option<Focu
     spots
 }
 
-/// `mesh` without its people: the groups that show `pictures` emptied (the
-/// shadows painted under the folded bodies stay).
+/// `mesh` without its people: the groups that show `pictures` emptied, the
+/// ragged black shadows painted under the folded bodies with them (nobody
+/// else in the crowd has one).
 pub fn without(mesh: &StageMesh, pictures: &[Option<Picture>]) -> StageMesh {
     let mut out = StageMesh::default();
     let mut at = 0usize;
@@ -338,15 +354,6 @@ pub fn without(mesh: &StageMesh, pictures: &[Option<Picture>]) -> StageMesh {
                 // afresh after what was cut.
                 if g > 0 && pictures[g - 1].is_some() {
                     for v in out.vertices.iter_mut().skip(start).take(2) {
-                        v.rgbf[3] |= 2;
-                    }
-                }
-            }
-            Some(Picture::TownBodies | Picture::SoldierBodies) => {
-                for (s, _) in patches(mesh, g) {
-                    let first = out.vertices.len();
-                    out.vertices.extend_from_slice(&mesh.vertices[s as usize..s as usize + 4]);
-                    for v in out.vertices.iter_mut().skip(first).take(2) {
                         v.rgbf[3] |= 2;
                     }
                 }
@@ -411,28 +418,42 @@ pub fn blocks(spots: &[Spot], assets: &Assets) -> Vec<Block> {
     full
 }
 
-/// A block's people as one mesh in the level's space. Joint 0 stands still;
-/// person `k` has joints `1 + 2k` (upper body) and `2 + 2k` (head).
-pub fn join(block: &Block, assets: &Assets, near: bool) -> ModelMesh {
-    let mut m = ModelMesh::default();
+/// A block's people in the level's space: far off one mesh on the shared
+/// picture (`None`), up close one per picture. Joint 0 stands still; person
+/// `k` has joints `1 + 2k` (upper body) and `2 + 2k` (head).
+pub fn join(block: &Block, assets: &Assets, near: bool) -> Vec<(Option<u64>, ModelMesh)> {
+    let mut out: Vec<(Option<u64>, ModelMesh)> = Vec::new();
     for (k, (s, &f)) in block.spots.iter().zip(&block.figures).enumerate() {
         let fig = &assets.figures[f];
-        let from = if near { &fig.near } else { &fig.far };
         let (sin, cos) = s.yaw.sin_cos();
         let turn = |v: [f32; 3]| [v[0] * cos + v[2] * sin, v[1], v[2] * cos - v[0] * sin];
         let joint = |a: u32| if a == 0 { 0 } else { a + 8 * k as u32 };
-        m.vertices.extend(from.vertices.iter().map(|v| {
-            let mut v = *v;
-            let p = turn(v.pos);
-            v.pos = [0, 1, 2].map(|i| p[i] * s.size + s.pos[i]);
-            v.normal = turn(v.normal);
-            v.mat_a = joint(v.mat_a);
-            v.mat_b = joint(v.mat_b);
-            v
-        }));
-        m.batches.extend_from_slice(&from.batches);
+        let mut add = |picture: Option<u64>, from: &ModelMesh| {
+            let i = out.iter().position(|m| m.0 == picture).unwrap_or_else(|| {
+                out.push((picture, ModelMesh::default()));
+                out.len() - 1
+            });
+            let m = &mut out[i].1;
+            m.vertices.extend(from.vertices.iter().map(|v| {
+                let mut v = *v;
+                let p = turn(v.pos);
+                v.pos = [0, 1, 2].map(|i| p[i] * s.size + s.pos[i]);
+                v.normal = turn(v.normal);
+                v.mat_a = joint(v.mat_a);
+                v.mat_b = joint(v.mat_b);
+                v
+            }));
+            m.batches.extend_from_slice(&from.batches);
+        };
+        if near {
+            for (id, m) in &fig.near {
+                add(Some(*id), m);
+            }
+        } else {
+            add(None, &fig.far);
+        }
     }
-    m
+    out
 }
 
 /// `m`, turned about `at` instead of the origin.
@@ -496,8 +517,8 @@ mod tests {
             vertices: (0..3).map(|i| ModelVertex { pos: [0.0, 60.0 * i as f32, 10.0], mat_a: 4 * i, normal: [0.0, 0.0, 1.0], mat_b: 0, uv: [0, 0], h: if i < 2 { 0x81f } else { 31 } }).collect(),
             batches: vec![3],
         };
-        let f = |kind| Figure { kind, near: m.clone(), far: m.clone(), height: 180.0, hips: [0.0, 110.0, 0.0], neck: [0.0, 154.0, 0.0] };
-        Assets { figures: vec![f(Kind::Man), f(Kind::Woman), f(Kind::Toga)], texture: None }
+        let f = |kind| Figure { kind, near: vec![(1, m.clone())], far: m.clone(), height: 180.0, hips: [0.0, 110.0, 0.0], neck: [0.0, 154.0, 0.0] };
+        Assets { figures: vec![f(Kind::Man), f(Kind::Woman), f(Kind::Toga)], ..Default::default() }
     }
 
     #[test]
@@ -516,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_leaves_walls_and_painted_shadows() {
+    fn cut_leaves_only_the_walls() {
         let mut vs = vec![v(0.0, 0.0, 0.0, 0.0, 0.0, 2), v(1.0, 0.0, 0.0, 0.0, 0.0, 2), v(0.0, 1.0, 0.0, 0.0, 0.0, 0)];
         vs.extend(a_card(0.0, 100.0));
         // A folded body: its shadow on the ground and a triangle of it.
@@ -526,10 +547,10 @@ mod tests {
         let mesh = StageMesh { vertices: vs, groups: vec![3, 4, 7, 3] };
         let pics = [None, Some(Picture::Town), Some(Picture::SoldierBodies), None];
         let c = without(&mesh, &pics);
-        assert_eq!(c.groups, vec![3, 0, 4, 3]);
+        assert_eq!(c.groups, vec![3, 0, 0, 3]);
         // The last wall closes no triangle with what was cut before it.
-        assert_eq!(c.vertices[7].rgbf[3] & 2, 2);
-        assert_eq!(c.vertices[8].rgbf[3] & 2, 2);
+        assert_eq!(c.vertices[3].rgbf[3] & 2, 2);
+        assert_eq!(c.vertices[4].rgbf[3] & 2, 2);
         let p = people(&mesh, &pics, Some(at([0.0, 0.0, -900.0])));
         assert_eq!(p[0].kind, Kind::Guard);
         assert_eq!(p[0].pos, [40.0, 5.0, 22.5]);
@@ -545,7 +566,12 @@ mod tests {
         let bs = blocks(&spots, &a);
         assert_eq!(bs.iter().map(|b| b.spots.len()).sum::<usize>(), spots.len());
         for b in &bs {
-            let m = join(b, &a, true);
+            let far = join(b, &a, false);
+            assert_eq!((far.len(), far[0].0), (1, None));
+            let near = join(b, &a, true);
+            assert_eq!((near.len(), near[0].0), (1, Some(1)));
+            assert_eq!(near[0].1, far[0].1);
+            let m = &near[0].1;
             assert_eq!(m.vertices.len(), 3 * b.spots.len());
             let j = pose(b, &a, 12.3);
             assert_eq!(j.len(), 1 + 2 * b.spots.len());

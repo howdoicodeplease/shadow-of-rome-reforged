@@ -56,6 +56,8 @@ const M_STATUS: u32 = 0x4f02;
 const M_FONT_NUM: u32 = 0x4f14;
 const M_WIN_OFS_X: u32 = 0x4f4e;
 const M_WIN_OFS_Y: u32 = 0x4f50;
+/// How far button icons are moved off the word after them (message units).
+const ICON_GAP: u16 = 3;
 /// `mStatus` bit: the message has a window.
 const STATUS_WINDOW: u8 = 4;
 
@@ -309,6 +311,16 @@ impl CallHook for Subtitles {
                     if self.moves == at {
                         let this = call.int.first().copied().unwrap_or(0);
                         let g = cx.guest();
+                        // `SOR_SUBS_FILE=PATH`: a message file (`MSG1`) in
+                        // place of the list, over the one loaded.
+                        if let Some(d) = std::env::var_os("SOR_SUBS_FILE").and_then(|p| std::fs::read(p).ok()) {
+                            let list = g.read_u32(this as u32 + M_DATA + kind * 0x34 + 4);
+                            let at = g.read_u32(list).wrapping_sub(0x40);
+                            for (k, b) in d.iter().enumerate() {
+                                g.write_u8(at + k as u32, *b);
+                            }
+                            g.call(crate::pctext::SET_DATA, &[this, u64::from(at), d.len() as u64, u64::from(kind)], &[]);
+                        }
                         g.call(0x218eb0, &[this], &[]);
                         // No window (mWindow_flag bit 2), as subtitles;
                         // `SOR_SUBS_WINDOW=1`: in the message window.
@@ -364,6 +376,12 @@ impl CallHook for Subtitles {
                 call.int[10] = (ny.round() as i32 as u16) as u64;
             }
             BUTTON => {
+                // The game's text follows its round icon with no space; a
+                // key's picture fills the icon's whole width, so all are
+                // moved off the word a little.
+                if call.caller == DISP && call.int.len() >= 3 && crate::pcterms::in_use() {
+                    call.int[1] = u64::from((call.int[1] as u16).wrapping_sub(ICON_GAP));
+                }
                 let Some(p) = self.cur else { return };
                 if call.caller != DISP || call.int.len() < 3 || p.s == 1.0 {
                     return;

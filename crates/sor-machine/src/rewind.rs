@@ -48,6 +48,7 @@ struct HostState {
     cam_ticks: [Option<CameraTick>; 2],
     cam_tick_no: u64,
     crowd_latched: u32,
+    orbit_aside: bool,
     lock_out: Option<LockOut>,
     first_person: bool,
 }
@@ -174,6 +175,7 @@ impl Rewind {
             cam_ticks: m.cam_ticks,
             cam_tick_no: m.cam_tick_no,
             crowd_latched: m.crowd_latched,
+            orbit_aside: m.orbit_aside,
             lock_out: m.lock_out,
             first_person: m.first_person,
         };
@@ -263,6 +265,7 @@ impl Rewind {
         m.cam_ticks = h.cam_ticks;
         m.cam_tick_no = h.cam_tick_no;
         m.crowd_latched = h.crowd_latched;
+        m.orbit_aside = h.orbit_aside;
         m.lock_out = h.lock_out;
         m.first_person = h.first_person;
         if let Some(hk) = m.hooks.as_mut() {
@@ -340,6 +343,7 @@ impl Boot {
             m.cam_tick_no = 0;
             m.lock_out = None;
             m.crowd_latched = 0;
+            m.orbit_aside = false;
             m.trial_asks = [0; 4];
             m.skip_event = false;
         }
@@ -364,6 +368,6 @@ pub fn deep_hashes(boot: &mut Boot) -> [u64; 5] {
     m.plat.iop.save_state(&mut w);
     let iop = h(&w.buf);
     let hooks = h(&m.hooks.as_ref().map(|x| x.net_save()).unwrap_or_default());
-    let host = h(format!("{:?} {:?} {:?} {} {} {:?} {}", m.timers, m.orbit_state, m.cam_ticks, m.cam_tick_no, m.crowd_latched, m.lock_out, m.first_person).as_bytes());
+    let host = h(format!("{:?} {:?} {:?} {} {} {:?} {} {}", m.timers, m.orbit_state, m.cam_ticks, m.cam_tick_no, m.crowd_latched, m.lock_out, m.first_person, m.orbit_aside).as_bytes());
     [h(&m.ram.spr), plat, iop, hooks, host]
 }

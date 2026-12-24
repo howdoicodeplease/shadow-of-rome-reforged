@@ -1435,6 +1435,14 @@ impl CoopMenu {
         println!("reforged: co-op assign screen for {}", item.name());
     }
 
+    /// A perf test's fight (`SOR_PERF_FIGHT`): Endless Arena's waves from the
+    /// area being played, no title and no best score kept.
+    pub fn perf_fight(&mut self) {
+        self.modes.lock().unwrap_or_else(|e| e.into_inner()).mode = Mode::Waves;
+        self.session = true;
+        self.in_run = true;
+    }
+
     fn start(&mut self, item: Item) {
         match item {
             Item::Back | Item::HostOnline | Item::JoinOnline | Item::Chapters | Item::ArenaMaker | Item::Weekly => return self.close(),

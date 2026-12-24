@@ -356,6 +356,78 @@ fn clip_w(poly: &[[f32; 4]]) -> Vec<[f32; 4]> {
     out
 }
 
+/// The most splats `decal.wgsl` takes in one draw.
+pub const SPLATS: usize = 64;
+
+/// One splat as `decal.wgsl`'s `Splat`: rows, cell, then age, strength and
+/// the game's own darkness of it (its vertex colour, around 57/6/0 for
+/// fresh blood: older or fainter splats keep theirs), and which of the
+/// draw's two textures it uses.
+pub fn splat_params(dec: &Decal, eye: V3, age: f32, tex: usize) -> [[f32; 4]; 5] {
+    let n = if dot(sub(eye, dec.origin), dec.normal) < 0.0 { scale(dec.normal, -1.0) } else { dec.normal };
+    let dark = (dec.rgba[0] as f32 / 57.0).clamp(0.55, 1.2);
+    [dec.s_row, dec.t_row, [n[0], n[1], n[2], -dot(n, dec.origin)], dec.rect, [age, (dec.rgba[3] as f32 / 128.0).min(1.0), dark, tex as f32]]
+}
+
+/// How far a splat's box reaches from its middle.
+fn size(d: &Decal, reach: Reach) -> f32 {
+    let far = |r: [f32; 2]| r[0].abs().max(r[1].abs());
+    (far(d.x).powi(2) + far(d.y).powi(2) + reach.above.max(reach.below).powi(2)).sqrt()
+}
+
+/// Whether two splats' boxes may touch.
+fn touch(a: &Decal, b: &Decal, reach: Reach) -> bool {
+    let d = sub(a.origin, b.origin);
+    dot(d, d).sqrt() <= size(a, reach) + size(b, reach)
+}
+
+/// For each splat of a draw (at most [`SPLATS`]), the ones whose boxes may
+/// touch its box, itself included, one bit each.
+pub fn neighbours(splats: &[(Decal, usize)], reach: Reach) -> Vec<u64> {
+    let mask = |a: &Decal| splats.iter().take(SPLATS).enumerate().fold(0, |m, (k, (b, _))| m | (touch(a, b, reach) as u64) << k);
+    splats.iter().map(|(a, _)| mask(a)).collect()
+}
+
+/// Splits splats into draws of at most [`SPLATS`]. A pool (splats that
+/// touch, one to the next) stays in one draw, since splats of different
+/// draws do not run together; only a pool too big for that is cut.
+pub fn batches(splats: Vec<(Decal, usize)>, reach: Reach) -> Vec<Vec<(Decal, usize)>> {
+    if splats.len() <= SPLATS {
+        return vec![splats];
+    }
+    let mut left: Vec<usize> = (0..splats.len()).collect();
+    let mut draws: Vec<Vec<usize>> = Vec::new();
+    while !left.is_empty() {
+        let mut pool = vec![left.remove(0)];
+        let mut at = 0;
+        while at < pool.len() {
+            let a = splats[pool[at]].0;
+            left.retain(|&k| {
+                let near = touch(&a, &splats[k].0, reach);
+                if near {
+                    pool.push(k);
+                }
+                !near
+            });
+            at += 1;
+        }
+        // In the order found, a cut goes between splats far apart in it.
+        for part in pool.chunks(SPLATS) {
+            match draws.iter_mut().find(|d| d.len() + part.len() <= SPLATS) {
+                Some(d) => d.extend(part),
+                None => draws.push(part.to_vec()),
+            }
+        }
+    }
+    draws
+        .into_iter()
+        .map(|mut d| {
+            d.sort_unstable();
+            d.into_iter().map(|k| splats[k]).collect()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +452,31 @@ mod tests {
             sv([2579.71, 5.03, -5394.04], [1152, 4096], 120),
         ];
         StripDraw { camera: Camera::default(), material: Material::default(), gs_alpha: None, alpha_rgb_only: None, clip: false, verts }
+    }
+
+    #[test]
+    fn a_pool_stays_in_one_draw() {
+        let reach = Reach { above: 8.0, below: 26.0 };
+        let one = strip_decals(&strip()).expect("flat splats")[0];
+        // 30 pools of 5 touching splats, far from each other, mixed up.
+        let at = |k: usize| {
+            let (pool, n) = (k % 30, k / 30);
+            let o = one.origin;
+            Decal { origin: [o[0] + pool as f32 * 1000.0 + n as f32 * 20.0, o[1], o[2]], ..one }
+        };
+        let all: Vec<_> = (0..150).map(|k| (at(k), k % 2)).collect();
+        let draws = batches(all, reach);
+        assert_eq!(draws.iter().map(Vec::len).sum::<usize>(), 150);
+        assert!(draws.iter().all(|d| d.len() <= SPLATS));
+        for d in &draws {
+            for near in neighbours(d, reach) {
+                assert_eq!(near.count_ones(), 5, "its whole pool, nothing else");
+            }
+        }
+        // One pool of 200 has to be cut, but loses nothing.
+        let big: Vec<_> = (0..200).map(|k| (Decal { origin: [k as f32 * 20.0, 0.0, 0.0], ..one }, 0)).collect();
+        let draws = batches(big, reach);
+        assert_eq!(draws.iter().map(Vec::len).collect::<Vec<_>>(), [64, 64, 64, 8]);
     }
 
     #[test]

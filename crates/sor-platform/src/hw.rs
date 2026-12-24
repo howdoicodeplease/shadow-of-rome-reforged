@@ -531,9 +531,17 @@ impl Hardware {
         self.set_chan_reg(ch, CHCR, chcr & !CHCR_STR);
         let stat = self.reg(D_STAT) | (1 << ch.index());
         self.regs.insert(D_STAT, stat);
+        // A frame's big list goes out as it is, with a new buffer of its
+        // size for the next one; small ones are copied to their size.
+        let data = if out.len() >= 1 << 16 && out.len() >= out.capacity() / 2 {
+            let room = out.len() + out.len() / 4;
+            std::mem::replace(&mut out, Vec::with_capacity(room))
+        } else {
+            out.as_slice().to_vec()
+        };
         self.packets.push(DmaPacket {
             channel: ch,
-            data: out.as_slice().to_vec(),
+            data,
             end,
             chunks: chunks.as_slice().to_vec(),
         });

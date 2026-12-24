@@ -26,6 +26,10 @@ std::thread_local! {
     /// Loop budget for calls started on this thread ([`set_loop_budget`]).
     static BUDGET: core::cell::Cell<u64> = const { core::cell::Cell::new(LOOP_BUDGET) };
     static REGION: core::cell::Cell<(u32, u32)> = const { core::cell::Cell::new((FRAME_BASE, 15)) };
+    /// Buffers of calls that returned, for the next calls with a frame: a
+    /// new one per call was a tenth of the game's allocations. They hold
+    /// nothing a call can see, so guest threads may share them.
+    static SPARE: core::cell::RefCell<Vec<Vec<u8>>> = const { core::cell::RefCell::new(Vec::new()) };
 }
 
 /// Gives translated calls on this host thread their own frame region: band
@@ -147,6 +151,11 @@ impl<'a> Mem<'a> {
             end <= FRAME_LIMIT,
             "translated frames exceed {FRAME_LIMIT:#x} bytes"
         );
+        if self.frame.capacity() == 0 {
+            if let Some(f) = SPARE.with(|s| s.borrow_mut().pop()) {
+                self.frame = f;
+            }
+        }
         self.frame.resize(end as usize, 0);
         self.base + base
     }
@@ -511,6 +520,11 @@ pub use crate::gen::{GenFn, GenPort};
 
 impl Drop for Mem<'_> {
     fn drop(&mut self) {
+        if self.frame.capacity() != 0 {
+            let mut f = std::mem::take(&mut self.frame);
+            f.clear();
+            let _ = SPARE.try_with(|s| s.borrow_mut().push(f));
+        }
         DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }

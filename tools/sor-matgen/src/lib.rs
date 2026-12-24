@@ -647,7 +647,10 @@ pub fn build(
                 let mut p = rule.class.params();
                 p.roughness = rule.roughness.unwrap_or(p.roughness);
                 p.metal = rule.metal.unwrap_or(p.metal);
-                p.sss = rule.sss.unwrap_or(p.sss);
+                // Cloth and fur marked by hand let no light through at all: how
+                // the renderer knows them from dull steel (`pbr_gear`).
+                let through = if rule.class == Class::Cloth { 0.0 } else { p.sss };
+                p.sss = rule.sss.unwrap_or(through);
                 p.relief = rule.relief.unwrap_or(p.relief);
                 (rule.class, p)
             }
@@ -678,10 +681,12 @@ pub fn build(
         let mut lin = [r, g, b].map(|c| srgb_to_linear(c) * gain * gain); // gain is in sqrt-luminance space
         let y = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
         let lo = if params.metal > 0.5 { 0.18 } else { 0.015 };
-        if y > 1e-5 && y < lo {
-            lin = lin.map(|c| c * lo / y);
-        } else if y <= 1e-5 {
-            lin = [lo; 3];
+        if y < lo {
+            // At most four times as strong, the rest as grey: scaled all the
+            // way, a trace of blue in black paint became bright blue.
+            lin = lin.map(|c| c * (lo / y.max(1e-6)).min(4.0));
+            let left = lo - 0.2126 * lin[0] - 0.7152 * lin[1] - 0.0722 * lin[2];
+            lin = lin.map(|c| c + left.max(0.0));
         }
         let top = lin[0].max(lin[1]).max(lin[2]);
         if top > 0.9 {

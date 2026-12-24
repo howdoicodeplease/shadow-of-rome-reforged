@@ -348,6 +348,8 @@ impl Frontend {
         let gs = Gs::load_state(g)?;
         self.vif1.load_state(v)?;
         self.gs = gs;
+        self.native.forget();
+        self.vu1_gate = Default::default();
         Ok(())
     }
 

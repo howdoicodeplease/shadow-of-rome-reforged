@@ -22,6 +22,7 @@
 mod fibers;
 pub mod blood_limit;
 pub mod slow_parts;
+pub mod tick_log;
 pub mod fades;
 pub mod comfort;
 pub mod subtitles;
@@ -209,6 +210,9 @@ pub struct Machine {
     /// (see [`AUDIENCE_MOVE`]), as it would for a player not holding them.
     /// 0 = nothing latched (the original).
     pub crowd_latched: u32,
+    /// The orbit stands aside for a first-person view (the mouse look then
+    /// goes to the game's own camera, so this is part of the game's state).
+    pub orbit_aside: bool,
     /// Online: what each player asks of Gladiator's Trial's pick card this
     /// frame ([`trial::ask`]; 0 = nothing), as their input carries it.
     pub trial_asks: [u16; 4],
@@ -223,6 +227,10 @@ pub struct Machine {
     /// Ticks since the game last asked for a movie frame (host only, not in
     /// snapshots; see [`transition::covered`]).
     pub movie_quiet: u32,
+    /// [`plain`] of the functions called lately, by a few bits of their
+    /// address: the whole table is spread over 2 MB, and a call that looks
+    /// there mostly waits for memory.
+    near: Box<[(u32, Option<GenFn>); NEAR]>,
     /// Skip the console-only boot screens (see [`pcboot`]).
     pub pc_boot: Option<pcboot::PcBoot>,
     /// The save screens' memory-card messages speak of the save folder
@@ -431,8 +439,6 @@ const PL_CONDITION: u32 = 0x20;
 const PL_HIDDEN_VIEW: u64 = 0x0010_0000_0800_1000;
 /// The player's camera request flags (bit 4: first-person eye view).
 const PL_CAM_FLAG: u32 = 0x0052_33a4;
-/// The orbit is standing aside for a first-person view (log only).
-static ORBIT_ASIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const PAD_LOCKON: u32 = 0x1_0000;
 /// First person: the player's head joint (`mModel.mpWmat` index), and the
 /// eye point from it (game units, ~1 cm).
@@ -590,6 +596,7 @@ impl Machine {
             menu: MenuProbe::default(),
             skip_event: false,
             movie_forced: None,
+            near: Box::new([(u32::MAX, None); NEAR]),
             movie_quiet: u32::MAX,
             cam_mouse: None,
             orbit: None,
@@ -601,6 +608,7 @@ impl Machine {
             lock_watch: false,
             lock_out: None,
             crowd_latched: 0,
+            orbit_aside: false,
             trial_asks: [0; 4],
             cam_ticks: [None; 2],
             cam_tick_no: 0,
@@ -697,16 +705,27 @@ const CHECKED: &[u32] = &[
     MESSAGE_SET,
 ];
 
+/// Places in [`Machine::near`].
+const NEAR: usize = 4096;
+
 /// The port of the function at `addr` when a call to it only runs the
 /// port: nothing below looks at it by address. Almost every game call is
 /// one of these, so they skip all of those checks at once.
 #[inline]
 fn plain(addr: u32) -> Option<GenFn> {
-    static T: OnceLock<Box<[Option<GenFn>]>> = OnceLock::new();
+    /// A number per code word (0: not plain) and the port of each number.
+    /// Two small tables: one of whole pointers is 8 bytes per code word,
+    /// and every call to it missed the cache.
+    struct Plain {
+        number: Box<[u16]>,
+        ports: Vec<Option<GenFn>>,
+    }
+    static T: OnceLock<Plain> = OnceLock::new();
     let t = T.get_or_init(|| {
-        let mut v = vec![None; PORT_WORDS];
+        let mut v = vec![0; PORT_WORDS];
+        let mut ports = vec![None];
         if std::env::var_os("SOR_CTRACE").is_some() {
-            return v.into_boxed_slice();
+            return Plain { number: v.into_boxed_slice(), ports };
         }
         for (i, f) in v.iter_mut().enumerate() {
             let a = i as u32 * 4;
@@ -717,16 +736,20 @@ fn plain(addr: u32) -> Option<GenFn> {
                 || mpeg::UNGUARDED.contains(&a)
                 || platform::entry(a).is_some()
                 || sor_native::hooks::lookup(a).is_some();
-            if !checked {
-                *f = ported(a);
+            if !checked && ports.len() <= u16::MAX as usize {
+                if let Some(port) = ported(a) {
+                    *f = ports.len() as u16;
+                    ports.push(Some(port));
+                }
             }
         }
-        v.into_boxed_slice()
+        Plain { number: v.into_boxed_slice(), ports }
     });
     if addr % 4 != 0 {
         return None;
     }
-    t.get(addr as usize / 4).copied().flatten()
+    let n = *t.number.get(addr as usize / 4)?;
+    t.ports[n as usize]
 }
 
 /// Ports written but not yet comparable on the oracle (`PENDING` lists).
@@ -1182,6 +1205,16 @@ impl Ctx<'_> {
     }
 }
 
+/// Four quadwords out of their bytes.
+#[inline(always)]
+fn quads(b: &[u8; 64]) -> [u128; 4] {
+    let mut out = [0; 4];
+    for (q, b) in out.iter_mut().zip(b.chunks_exact(16)) {
+        *q = u128::from_le_bytes(b.try_into().unwrap());
+    }
+    out
+}
+
 impl Guest for Ctx<'_> {
     fn resume_next(&mut self) -> (u64, Ps2F32) {
         self.resume_level()
@@ -1228,21 +1261,70 @@ impl Guest for Ctx<'_> {
         self.write_any(addr, 8, v)
     }
     fn write_u128(&mut self, addr: u32, v: u128) {
-        self.quiet_reads = 0;
-        if let Some(c) = self.m().native.as_mut() {
-            c.record(addr, 16);
-        }
-        if self.m().writers.is_some() {
-            self.note_write(addr, 16);
-        }
-        if let Region::Hw(a) = classify(addr) {
-            // FIFO writes (VIF/GIF): two 64-bit halves.
-            let m = self.m();
-            m.plat.hw_write(&mut m.ram, a, v as u64);
-            m.plat.hw_write(&mut m.ram, a + 8, (v >> 64) as u64);
+        // As for the smaller stores: main RAM with no tool watching first.
+        let m = self.m.as_mut().expect("machine held by the running guest thread");
+        if m.writers.is_none() && m.ram.plain_write(addr, &v.to_le_bytes()) {
+            self.quiet_reads = 0;
+            if let Some(c) = m.native.as_mut() {
+                c.record(addr, 16);
+            }
             return;
         }
-        self.m().ram.write_n::<16>(addr, v.to_le_bytes())
+        self.write_u128_slow(addr, v)
+    }
+
+    fn read_qw4(&mut self, addr: u32) -> [u128; 4] {
+        // Close to the spin limit the count must stop on the exact load.
+        if self.quiet_reads + 4 < SPIN_READS {
+            if let Some(b) = self.m().ram.plain_read::<64>(addr) {
+                self.quiet_reads += 4;
+                self.last_read = 0;
+                return quads(&b);
+            }
+        }
+        [0, 16, 32, 48].map(|o| self.read_u128(addr.wrapping_add(o)))
+    }
+
+    fn write_qw4(&mut self, addr: u32, v: [u128; 4]) {
+        let m = self.m.as_mut().expect("machine held by the running guest thread");
+        if m.writers.is_none() {
+            let mut b = [0u8; 64];
+            for (to, q) in b.chunks_exact_mut(16).zip(v) {
+                to.copy_from_slice(&q.to_le_bytes());
+            }
+            if m.ram.plain_write(addr, &b) {
+                self.quiet_reads = 0;
+                if let Some(c) = m.native.as_mut() {
+                    // As in `write_words`.
+                    c.record(addr, 16);
+                    c.record(addr + 16, 48);
+                }
+                return;
+            }
+        }
+        for (i, q) in v.into_iter().enumerate() {
+            self.write_u128(addr.wrapping_add(16 * i as u32), q);
+        }
+    }
+
+    fn read_qw4_for(&mut self, dst: u32, src: u32) -> Option<[u128; 4]> {
+        // Loading and storing in turn counts one load at most before the
+        // next store clears the count. A store must not reach a quadword
+        // that is still to be loaded: the same place is fine (each result
+        // goes where its own quadword was), and so is no overlap at all.
+        let same = dst == src;
+        let apart = dst.abs_diff(src) >= 64;
+        if !(same || apart) || self.quiet_reads + 1 >= SPIN_READS {
+            return None;
+        }
+        let ram = &self.m().ram;
+        // Both under their plain addresses, so no other name for a place.
+        if !ram.is_plain(dst, 64) {
+            return None;
+        }
+        let b = ram.plain_read::<64>(src)?;
+        self.last_read = 0;
+        Some(quads(&b))
     }
 
     fn write_words(&mut self, addr: u32, bytes: &[u8]) {
@@ -1335,7 +1417,11 @@ impl Ctx<'_> {
     #[inline]
     fn call_unhooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
         self.quiet_reads = 0;
-        if let Some(f) = plain(addr) {
+        let slot = &mut self.m().near[(addr >> 3 ^ addr >> 15) as usize % NEAR];
+        if slot.0 != addr {
+            *slot = (addr, plain(addr));
+        }
+        if let Some(f) = slot.1 {
             let m = self.m();
             if m.report.has_seen(addr) && !m.menu.watch.contains(&addr) {
                 m.report.calls += 1;
@@ -1568,8 +1654,10 @@ impl Ctx<'_> {
         }
         let area = self.read_u16(ORBIT_AREA_NO);
         self.quiet_reads = quiet;
-        if let Some(c) = self.m().native.as_mut() {
+        let m = self.m();
+        if let Some(c) = m.native.as_mut() {
             c.end_built(addr, dma, built, uploads, area);
+            c.cloth_ahead(&m.ram);
         }
         self.native_elide();
     }
@@ -1641,7 +1729,7 @@ impl Ctx<'_> {
         // game's camera shows them; the orbit keeps its angle for after.
         let cond = self.read_u64(pl.wrapping_add(PL_CONDITION));
         let aside = self.read_u32(PL_CAM_FLAG) & 4 != 0 || cond & PL_HIDDEN_VIEW != 0;
-        if ORBIT_ASIDE.swap(aside, std::sync::atomic::Ordering::Relaxed) != aside {
+        if std::mem::replace(&mut self.m().orbit_aside, aside) != aside {
             println!("reforged: orbit camera {}", if aside { "steps aside (first-person view)" } else { "back" });
         }
         if aside {
@@ -1964,7 +2052,7 @@ impl Ctx<'_> {
         let Some(cm) = self.m().cam_mouse else { return };
         // While the orbit has the camera the mouse turns it there; this
         // is for the frames it hands back to the game's camera.
-        if self.m().orbit_state.is_some() && !ORBIT_ASIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.m().orbit_state.is_some() && !self.m().orbit_aside {
             return;
         }
         if caller != CAM_CTRL_MOVE || int.get(3).map(|&a| a as u32) != Some(this.wrapping_add(0xec)) {
@@ -2240,6 +2328,25 @@ impl Ctx<'_> {
             return v;
         }
         self.read_other(addr, n)
+    }
+
+    #[inline(never)]
+    fn write_u128_slow(&mut self, addr: u32, v: u128) {
+        self.quiet_reads = 0;
+        if let Some(c) = self.m().native.as_mut() {
+            c.record(addr, 16);
+        }
+        if self.m().writers.is_some() {
+            self.note_write(addr, 16);
+        }
+        if let Region::Hw(a) = classify(addr) {
+            // FIFO writes (VIF/GIF): two 64-bit halves.
+            let m = self.m();
+            m.plat.hw_write(&mut m.ram, a, v as u64);
+            m.plat.hw_write(&mut m.ram, a + 8, (v >> 64) as u64);
+            return;
+        }
+        self.m().ram.write_n::<16>(addr, v.to_le_bytes())
     }
 
     #[inline(never)]

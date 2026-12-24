@@ -107,6 +107,12 @@ fn density_soft(x: vec3<f32>, bend: vec3<f32>, seed: vec3<f32>) -> f32 {
     return clamp(body * 1.35 - (1.0 - lumps) * P.tune.z, 0.0, 1.0);
 }
 
+// How much of a puff's colour is flame (as `sor_native::smoke::heat`):
+// fires tint theirs orange (green 0.57 of red), dust is sand (0.86 and up).
+fn heat(c: vec3<f32>) -> f32 {
+    return clamp((0.84 - c.g / max(c.r, 1e-3)) / 0.22, 0.0, 1.0);
+}
+
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(scene_depth));
@@ -153,10 +159,17 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let sl = P.sun_dir.xyz;
 
     // Smoke colour: the game's own darkness for this puff, never quite
-    // black; what is orange in it is the glow of the flames under it.
+    // black; what is flame orange in it is the glow of the flames under it.
+    // The game draws dust with the same puffs, tinted like sand: that tint
+    // is the dust's own colour, and it neither glows nor burns.
     let grey = min(i.color.r, min(i.color.g, i.color.b));
-    let albedo = P.tune2.y * vec3(1.0, 0.95, 0.9) * (0.75 + 2.0 * grey);
-    let hot = max(i.color.rgb - vec3(grey), vec3(0.0)) + vec3(0.0, 0.06, 0.05) * i.color.r;
+    let hue = heat(i.color.rgb);
+    let own = mix(vec3(1.0), i.color.rgb / max(max(i.color.r, i.color.g), max(i.color.b, 1e-3)), (1.0 - hue) * smoothstep(0.2, 0.4, i.color.r));
+    // Sand in the air is pale and lets the light through.
+    let sand = (1.0 - hue) * smoothstep(0.2, 0.4, i.color.r) * smoothstep(0.08, 0.2, 1.0 - i.color.b / max(i.color.r, 1e-3));
+    let albedo = P.tune2.y * mix(vec3(1.0, 0.95, 0.9), vec3(2.0), sand) * own * (0.75 + 2.0 * grey);
+    let shadow = P.tune.w * (1.0 - 0.7 * sand);
+    let hot = (max(i.color.rgb - vec3(grey), vec3(0.0)) + vec3(0.0, 0.06, 0.05) * i.color.r) * hue;
 
     let steps = 3;
     let dt = (t1 - t0) / f32(steps);
@@ -172,8 +185,8 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let a = 1.0 - exp(-den * P.tune.x * dt / r);
         // Shaded by the smoke between here and each light.
         let to_f = density_soft(x + fl * 0.35, bend, i.seed.xyz);
-        let shade_f = exp(-(to_f + den * 0.4) * P.tune.w);
-        let shade_s = exp(-(max(1.0 - dot(x, x), 0.0) * 0.5 + den - 0.8 * dot(x, sl)) * P.tune.w * 0.8);
+        let shade_f = exp(-(to_f + den * 0.4) * shadow);
+        let shade_s = exp(-(max(1.0 - dot(x, x), 0.0) * 0.5 + den - 0.8 * dot(x, sl)) * shadow * 0.8);
         let sky = 0.65 + 0.35 * dot(x, up);
         let lit = P.fire.rgb * fall * shade_f * 1.6 + P.sun.rgb * shade_s + P.ambient.rgb * sky * (1.15 - 0.6 * den);
         let c1 = albedo * lit + hot * P.tune2.z * shade_f;

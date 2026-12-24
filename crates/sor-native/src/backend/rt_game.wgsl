@@ -110,7 +110,11 @@ struct PreLitTargets {
 @fragment
 fn fs_pre_lit(i: PreOut) -> PreLitTargets {
     let t = pre_targets(i);
-    return PreLitTargets(t.normal_rough, t.info, vec4<f32>(i.color.rgb, 1.0));
+    // How much of the pixel a soft-edged draw covers (`game::SOFT_EDGE`):
+    // the rest of it shows what lies behind.
+    let covers = textureSampleGrad(albedo_layers, pack_samp, pre_uv(i.uv), i32(max(pd.cut.x, 0.0)), dpdx(i.uv), dpdy(i.uv)).a;
+    let soft = pd.cut.z == 0.0 && pd.cut.w > 1.5;
+    return PreLitTargets(t.normal_rough, t.info, vec4<f32>(i.color.rgb, select(1.0, covers, soft)));
 }
 
 struct PreTargets {
@@ -228,6 +232,9 @@ fn pre_targets(i: PreOut) -> PreTargets {
     var o: PreTargets;
     rough = mix(rough, 0.05, wet);
     // Metal -1: a painted figure, matte (`PBR_MATTE`).
+    if pd.params.z <= 0.75 {
+        metal = pbr_fuzz(rough, metal, skin);
+    }
     o.normal_rough = vec4<f32>(pbr_oct_encode(n), rough, select(metal, -1.0, pd.cut.z > 0.0));
     // y: skin amount, z: the pack's ambient occlusion, w: bump shading / 2.
     // A level part that glows by itself (a window pane, 1) and water (0.5)
@@ -379,6 +386,66 @@ fn same_surface(gd: f32, traced: f32, k: f32) -> bool {
     return traced > 0.0 && gd - traced <= max(c.misc.y, traced * c.misc.x) * k;
 }
 
+// How far over the level (game units) a layer the game lays on it can be:
+// ground stains sit within 1.5, peeling plaster on walls up to 12.
+const LAID_ON: f32 = 12.0;
+
+// Whether the game's surface (depth `gd`) is a layer laid on the level's
+// (`pd`): grit, puddles, stains and plaster that write depth. They are a hair over
+// it, but seen along the ground that is a long way down the ray, and they
+// kept the game's own light in patches.
+fn on_level(p: vec2<i32>, pd: f32, gd: f32) -> bool {
+    if textureLoad(pre_info, p, 0).x <= 0.75 {
+        return false;
+    }
+    let n = pbr_oct_decode(textureLoad(pre_normal, p, 0).xy);
+    let at = vec2<f32>(p) + 0.5;
+    let a = c.world_from_pixel * vec4<f32>(at, pd, 1.0);
+    let b = c.world_from_pixel * vec4<f32>(at, gd, 1.0);
+    return abs(dot(b.xyz / b.w - a.xyz / a.w, n)) <= LAID_ON;
+}
+
+// The solid part of the surface beside pixel `p`, where the picture mixes a
+// soft edge (a leaf, a thin bar) with what is behind it: that one's bare
+// colour, w 0 when there is none.
+fn solid_beside(p: vec2<i32>, pd: f32) -> vec4<f32> {
+    let last = vec2<i32>(textureDimensions(pre_depth)) - vec2<i32>(1);
+    var best = SOLID;
+    var found = vec4<f32>(0.0);
+    for (var k = 0; k < 9; k++) {
+        let q = clamp(p + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), last);
+        let d = textureLoad(pre_depth, q, 0);
+        if d <= 0.0 || abs(d - pd) > pd * 0.02 + 4e-6 || textureLoad(pre_info, q, 0).x <= 0.75 {
+            continue;
+        }
+        let l = textureLoad(pre_light, q, 0);
+        if l.a > best {
+            best = l.a;
+            found = vec4<f32>(textureLoad(scene_color, q, 0).rgb / max(l.rgb * (255.0 / 128.0), vec3<f32>(0.02)), 1.0);
+        }
+    }
+    return found;
+}
+
+// Whether all around pixel `p` lies the same surface: a soft edge there is
+// grit or a stain on it, and what shows through is under the same light. (A
+// leaf's edge has something further off beside it.) Mixed with the game's
+// own light, grit in a traced shadow came out as bright dots.
+fn lies_flat(p: vec2<i32>, pd: f32) -> bool {
+    let last = vec2<i32>(textureDimensions(pre_depth)) - vec2<i32>(1);
+    for (var k = 0; k < 9; k++) {
+        let q = clamp(p + vec2<i32>(k % 3 - 1, k / 3 - 1), vec2<i32>(0), last);
+        let d = textureLoad(pre_depth, q, 0);
+        if abs(d - pd) > pd * 0.02 + 4e-6 || textureLoad(pre_info, q, 0).x <= 0.75 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Coverage from which a pixel is taken to show its surface alone.
+const SOLID: f32 = 0.9;
+
 // The bare surface at level pixel `p`: the game's picture (`base`) with its
 // stored light (`was`) divided out. Where that light changes sharply (the
 // rim of a painted shadow), the two passes can put the pixel on different
@@ -441,6 +508,9 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         matched = n >= 5;
     }
+    if !matched && gd > pd && pd > 0.0 && on_level(p, pd, gd) {
+        matched = true;
+    }
     if u32(c.eye.w) == 8u {
         // Debug: where the prepass and the game's depth agree.
         if matched {
@@ -499,9 +569,17 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             // The painted view outside a window.
             discard;
         }
-        let was = textureLoad(pre_light, p, 0).rgb * (255.0 / 128.0);
+        let stored = textureLoad(pre_light, p, 0);
+        let was = stored.rgb * (255.0 / 128.0);
         var bare = base / max(was, vec3<f32>(0.02));
-        if level {
+        let edge = level && stored.a <= SOLID && !lies_flat(p, pd);
+        if edge {
+            let s = solid_beside(p, pd);
+            if s.w == 0.0 {
+                discard;
+            }
+            bare = s.rgb;
+        } else if level {
             bare = bare_level(p, pd, base, was);
         }
         let most = max(bare.r, max(bare.g, bare.b));
@@ -519,7 +597,7 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         var shine = vec3<f32>(0.0);
         var sf0 = select(mix(pbr_f0(bare, metallic), vec3<f32>(0.028), skin), PBR_MATTE, matte);
         if !level && !matte {
-            sf0 = pbr_dull(sf0, bare, roughness, metallic);
+            sf0 = pbr_fuzz_f0(pbr_dull(sf0, bare, roughness, metallic), nr.w);
         }
         if lights > 0u {
             let sun = c.light_col[0].rgb * vis_ao.r;
@@ -542,6 +620,9 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             // was drawn over it (water, haze) and stays as the game has it.
             let over = smoothstep(1.05, 1.6, min(most, max(base.r, max(base.g, base.b)) / (max(was.r, max(was.g, was.b)) + 0.02)));
             col = mix(col, base, over);
+        }
+        if edge && rv != 10u {
+            col = mix(base, col, stored.a);
         }
         return vec4<f32>(col, 1.0);
     }
@@ -714,7 +795,7 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let albedo = clamp(base * 1.4, vec3<f32>(0.0), vec3<f32>(1.0));
     var f0 = mix(pbr_f0(albedo, metallic), vec3<f32>(0.028), skin);
     if info.x <= 0.75 {
-        f0 = pbr_dull(f0, albedo, roughness, metallic);
+        f0 = pbr_fuzz_f0(pbr_dull(f0, albedo, roughness, metallic), nr.w);
     }
     var spec = vec3<f32>(0.0);
     for (var i = 0u; i < min(lights, 3u); i = i + 1u) {

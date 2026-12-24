@@ -244,7 +244,11 @@ fn material_shade(i: VOut) -> vec4<f32> {
         // Skin: wrapped diffuse, the extra light reddened, and light seen
         // through thin parts (ears, fingers) from behind.
         let w = 0.5 * sss;
-        let wrapped = max((raw + w * len) / (1.0 + w), 0.0);
+        // Only the light's direction wraps, not its flat share (the offset):
+        // with that in, a light with a large one came out below `lit`, and
+        // the difference took red away: grey-green skin in lit rooms.
+        let flat_share = P.lv[3][k];
+        let wrapped = max(max((raw - flat_share + w * len) / (1.0 + w) + flat_share, 0.0), lit);
         // Light through from behind only at thin edges (the outline seen
         // against the light), not over a whole back or arm.
         let back = pow(clamp(dot(v, -l), 0.0, 1.0), 4.0) * 0.25 * sss * (1.0 - n_dot_v) * (1.0 - n_dot_v);
@@ -294,6 +298,6 @@ fn fs_material(i: VOut) -> @location(0) vec4<f32> {
 fn fs_material_mv(i: VOut) -> MvOut {
     var o: MvOut;
     o.color = material_shade(i);
-    o.motion = i.motion;
+    o.motion = moved(i);
     return o;
 }

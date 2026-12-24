@@ -163,7 +163,17 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
                         last.n = qc.xyz;
                         last.lo = qb.rgb;
                         last.p = rt_luma(qb.rgb * spec_f_cos(s, d / dl, a, n_dot_v));
-                        last.w_sum = last.p * qa.w * last_m;
+                        // A path found by a rare ray at the lobe's edge
+                        // carries a large weight. On people (moving) and with
+                        // the camera turning, the lobe can come to point at
+                        // it, and that weight then made a white speck. So a
+                        // kept path never gets brighter than it was (a little
+                        // more each frame added up to a speck all the same),
+                        // and it counts for less the more the surface turned
+                        // to or from it, so new paths soon take over.
+                        let grown = last.p / max(qc.w, 1e-9);
+                        last_m = max(1.0, last_m * clamp(min(grown, 1.0 / max(grown, 1e-9)), 0.1, 1.0));
+                        last.w_sum = min(last.p, qc.w) * qa.w * last_m;
                     }
                 }
             }

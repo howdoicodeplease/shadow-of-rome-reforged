@@ -9,6 +9,7 @@
 //! [`Ps2F32`] (ADR 0003).
 
 use crate::guest::Guest;
+use sor_ps2::matrix::{apply, apply_rows, M4, V4};
 use sor_ps2::Ps2F32;
 
 fn a(int: &[u64], i: usize) -> u32 {
@@ -26,20 +27,13 @@ const I: Ps2F32 = Ps2F32::ONE;
 
 /// A quadword as four raw lanes, x first.
 type Raw = [u32; 4];
-/// Four lanes as PS2 floats, x first.
-type V4 = [Ps2F32; 4];
-/// Four quadwords of a matrix, in memory order.
-type M4 = [V4; 4];
 
 fn ld(g: &mut dyn Guest, at: u32) -> Raw {
-    let v = g.read_u128(at & !15);
-    [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32]
+    split(g.read_u128(at & !15))
 }
 
 fn st(g: &mut dyn Guest, at: u32, q: Raw) {
-    let [x, y, z, w] = q.map(u128::from);
-    let v = x | y << 32 | z << 64 | w << 96;
-    g.write_u128(at & !15, v);
+    g.write_u128(at & !15, join(q));
 }
 
 fn f(q: Raw) -> V4 {
@@ -58,35 +52,33 @@ fn stf(g: &mut dyn Guest, at: u32, v: V4) {
     st(g, at, b(v));
 }
 
+fn split(v: u128) -> Raw {
+    [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32]
+}
+
+fn join(q: Raw) -> u128 {
+    let [x, y, z, w] = q.map(u128::from);
+    x | y << 32 | z << 64 | w << 96
+}
+
 fn ld_raw4(g: &mut dyn Guest, at: u32) -> [Raw; 4] {
-    [0u32, 16, 32, 48].map(|o| ld(g, at.wrapping_add(o)))
+    g.read_qw4(at & !15).map(split)
 }
 
 fn st_raw4(g: &mut dyn Guest, at: u32, m: [Raw; 4]) {
-    for (j, q) in m.into_iter().enumerate() {
-        st(g, at.wrapping_add(16 * j as u32), q);
-    }
-}
-
-/// `MULAx`, `MADDAy`, `MADDAz`, `MADDw` with the quadwords of `m` as `fs`
-/// and the lanes of `v` broadcast: the core of every apply.
-fn apply(m: &M4, v: V4) -> V4 {
-    // A plain loop: `map` left a call per lane here, in the most used
-    // number maths of the game.
-    let mut out = [Z; 4];
-    for i in 0..4 {
-        let acc = m[0][i] * v[0];
-        let acc = m[1][i].mul_add(v[1], acc);
-        let acc = m[2][i].mul_add(v[2], acc);
-        out[i] = m[3][i].mul_add(v[3], acc);
-    }
-    out
+    g.write_qw4(at & !15, m.map(join));
 }
 
 /// Each quadword of `src` times `m`, stored in turn to `dst`. A result is
 /// written before the next source quadword is read, as in the original
 /// loop, so `dst == src` behaves the same.
 fn apply_each(g: &mut dyn Guest, m: &M4, dst: u32, src: u32) {
+    if let Some(q) = g.read_qw4_for(dst & !15, src & !15) {
+        let mut rows = q.map(|v| f(split(v)));
+        apply_rows(m, &mut rows);
+        g.write_qw4(dst & !15, rows.map(|r| join(b(r))));
+        return;
+    }
     for j in 0..4u32 {
         let v = ldf(g, src.wrapping_add(16 * j));
         stf(g, dst.wrapping_add(16 * j), apply(m, v));

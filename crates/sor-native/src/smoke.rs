@@ -41,6 +41,86 @@ pub struct Puff {
     pub color: [f32; 3],
 }
 
+/// How much of a puff's colour is flame (as `smoke.wgsl`'s `heat`). The
+/// game draws fire smoke and dust with the same puffs: a fire's are orange
+/// (green 0.57 of red) until they cool to grey, dust is sand (0.86 and up).
+pub fn heat(c: [f32; 3]) -> f32 {
+    ((0.84 - c[1] / c[0].max(1e-3)) / 0.22).clamp(0.0, 1.0)
+}
+
+/// One puff of the sand that blows through the arenas, as the game keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct SandPuff {
+    /// Its address in the game: the same while it lives.
+    pub id: u32,
+    pub pos: [f32; 3],
+    /// Where its source is.
+    pub from: [f32; 3],
+    /// Half the side of the game's square (world units).
+    pub half: f32,
+    pub rgba: [u8; 4],
+}
+
+/// The arenas' drifting sand by its colour: a faint film (alpha 34 of 128
+/// at most) of 133, 119, 95 and darker shades of it. Kicked up dust is
+/// redder and denser, foam and smoke are grey.
+pub fn is_sand(rgba: [u8; 4]) -> bool {
+    let [r, g, b, a] = rgba.map(u32::from);
+    r > 0 && a <= 40 && r >= g && 100 * g >= 85 * r && 100 * b >= 65 * r && 100 * b <= 80 * r
+}
+
+/// The game's radius (`SandPuff::half`) to the ball's (measured: what the
+/// game draws of a puff, put back into the world).
+const SAND_BALL: f32 = 2.95;
+/// How fast the sand drifts (world units a second).
+const SAND_WIND: f32 = 110.0;
+/// From one gust to the next along the wind (world units).
+const GUST: f32 = 420.0;
+
+/// How strongly the wind blows (0 lull, 1 gust) `far` world units down the
+/// wind from the source `from`, at `time` seconds. The gusts travel with
+/// the sand, so one leaves the source, crosses the arena and is gone; each
+/// source has its own.
+pub fn gust(from: [f32; 3], far: f32, time: f32) -> f32 {
+    let own = (from[0] * 0.37 + from[2] * 0.73).rem_euclid(1000.0) as i32;
+    let x = (time * SAND_WIND - far) / GUST;
+    let at = |x: f32, s: u32| {
+        let (i, t) = (x.floor(), x - x.floor());
+        let t = t * t * (3.0 - 2.0 * t);
+        let v = |i: f32| hash(i as i32, own, 0, s)[0];
+        v(i) + (v(i + 1.0) - v(i)) * t
+    };
+    let v = at(x, 21) * 0.7 + at(x * 2.3 + 5.0, 22) * 0.3;
+    let v = ((v - 0.25) / 0.5).clamp(0.0, 1.0);
+    v * v * (3.0 - 2.0 * v)
+}
+
+/// The arena's drifting sand as balls of dust: the game's own puffs, where
+/// they are and as big and dense as they are, `back` ticks before the last
+/// one (`vel`: how far each went in it). Gusts thicken them and lift them
+/// a little, lulls leave a thin haze. (Thinner than the game's numbers:
+/// all of a cloud shows now, balls hold more than flat squares, and people
+/// fight in it.)
+pub fn sand_puffs(sand: &[SandPuff], vel: &[[f32; 3]], back: f32, time: f32, up: f32) -> Vec<Puff> {
+    sand.iter()
+        .zip(vel)
+        .map(|(s, v)| {
+            let (dx, dz) = (s.pos[0] - s.from[0], s.pos[2] - s.from[2]);
+            let far = (dx * dx + dz * dz).sqrt();
+            let g = gust(s.from, far, time);
+            let radius = s.half * SAND_BALL * (0.9 + 0.15 * g);
+            let mut pos: [f32; 3] = std::array::from_fn(|k| s.pos[k] - v[k] * back);
+            // The faint tops of a gust, not its middle, reach over heads.
+            pos[1] += up * radius * 0.12 * g;
+            let h = hash(s.id as i32, (s.id >> 16) as i32, 7, 23);
+            // Its slow roll down the wind shows in the noise.
+            let seed = std::array::from_fn(|k| (h[k] - [dx, 0.0, dz][k] * 0.0004).rem_euclid(1.0));
+            let alpha = (s.rgba[3] as f32 / 128.0 * (0.3 + 0.6 * g)).min(1.0);
+            Puff { pos, radius, seed, alpha, color: std::array::from_fn(|k| s.rgba[k] as f32 / 128.0 * 0.9) }
+        })
+        .collect()
+}
+
 /// The smoke of one fire this frame.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SmokeDraw {
@@ -60,6 +140,11 @@ pub struct SmokeDraw {
     pub ambient: [f32; 3],
     /// World up, +1 or -1 along y.
     pub up: f32,
+    /// What is left of a ball with the eye in it. 0 for smoke: a screen
+    /// full of it hides the game. Thin sand stays, or it would come and go
+    /// as the camera circles the player.
+    #[serde(default)]
+    pub inside: f32,
 }
 
 type V3 = [f32; 3];
@@ -139,11 +224,22 @@ fn invert(m: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
     Some(std::array::from_fn(|c| std::array::from_fn(|r| a[r][4 + c])))
 }
 
-/// A ball closer to the eye than this many of its radii is not drawn (the
-/// eye is about to enter it: a screen full of smoke hides the game and is
-/// the dearest kind to draw); it fades out from [`NEAR_FULL`].
+/// A ball closer to the eye than this many of its radii is down to
+/// [`SmokeDraw::inside`] (the eye is about to enter it: a screen full of
+/// smoke hides the game and is the dearest kind to draw); it fades from
+/// [`NEAR_FULL`].
 const NEAR_GONE: f32 = 1.1;
 const NEAR_FULL: f32 = 2.0;
+/// Around the eye a ball's square does not fit in front of it: the whole
+/// picture is covered instead, up to this many radii away (farther ones
+/// are beside or behind the view).
+const AROUND: f32 = 3.0;
+/// More than any picture's size (GS pixels).
+const COVER: f32 = 4096.0;
+
+fn project(m: &Mat4, w: V3) -> [f32; 4] {
+    std::array::from_fn(|l| m[0][l] * w[0] + m[1][l] * w[1] + m[2][l] * w[2] + m[3][l])
+}
 
 /// The puffs as camera-facing quads around their balls, far to near, in
 /// `decal.wgsl`'s vertex layout with the fields renamed (`smoke.wgsl`).
@@ -163,25 +259,37 @@ pub fn vertices(d: &SmokeDraw, rel: &Mat4, eye: V3, out: &mut Vec<crate::decal::
     for (dist, c, p) in order {
         let r = p.radius;
         let near = ((dist / r - NEAR_GONE) / (NEAR_FULL - NEAR_GONE)).clamp(0.0, 1.0);
-        let alpha = p.alpha * near * near * (3.0 - 2.0 * near);
+        let alpha = p.alpha * (d.inside + (1.0 - d.inside) * near * near * (3.0 - 2.0 * near));
         if r <= 0.0 || alpha < 0.004 {
             continue;
         }
-        let n = c.map(|v| v / dist);
-        let right = unit(cross(n, if n[1].abs() < 0.95 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
-        let up = cross(right, n);
-        // The ball's outline in perspective is a little wider than it.
-        let h = r * dist / (dist * dist - r * r).sqrt();
         let mut q = [([0f32; 2], 0f32); 4];
-        let mut ok = true;
-        for (k, (sx, sy)) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
-            let w: V3 = std::array::from_fn(|l| c[l] + (right[l] * sx + up[l] * sy) * h);
-            let s: [f32; 4] = std::array::from_fn(|l| rel[0][l] * w[0] + rel[1][l] * w[1] + rel[2][l] * w[2] + rel[3][l]);
-            ok &= s[3] > 1e-6;
-            q[k] = ([s[0] / s[3], s[1] / s[3]], s[2] / s[3]);
+        let mut ok = dist > r * 1.02;
+        if ok {
+            let n = c.map(|v| v / dist);
+            let right = unit(cross(n, if n[1].abs() < 0.95 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }));
+            let up = cross(right, n);
+            // The ball's outline in perspective is a little wider than it.
+            let h = r * dist / (dist * dist - r * r).sqrt();
+            for (k, (sx, sy)) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
+                let w: V3 = std::array::from_fn(|l| c[l] + (right[l] * sx + up[l] * sy) * h);
+                let s = project(rel, w);
+                ok &= s[3] > 1e-6;
+                q[k] = ([s[0] / s[3], s[1] / s[3]], s[2] / s[3]);
+            }
         }
         if !ok {
-            continue;
+            // The way the eye looks.
+            let ahead = unit([rel[0][3], rel[1][3], rel[2][3]]);
+            if d.inside <= 0.0 || dist > r * AROUND || dot(c, ahead) < -r {
+                continue;
+            }
+            let s = project(rel, ahead.map(|v| v * r));
+            if s[3] <= 1e-6 {
+                continue;
+            }
+            let [ox, oy] = [s[0] / s[3], s[1] / s[3]];
+            q = [(-COVER, -COVER), (COVER, -COVER), (-COVER, COVER), (COVER, COVER)].map(|(x, y)| ([ox + x, oy + y], s[2] / s[3]));
         }
         let z = q.iter().map(|v| v.1).sum::<f32>() / 4.0;
         let v = |k: usize| crate::decal::DecalVertex {
@@ -322,6 +430,7 @@ mod tests {
             sun: [0.0; 3],
             ambient: [0.1; 3],
             up: 1.0,
+            inside: 0.0,
         }
     }
 
@@ -358,6 +467,32 @@ mod tests {
     }
 
     #[test]
+    fn sand_stays_around_the_eye_and_smoke_goes() {
+        let (rel, _, eye) = eye_view(&view()).unwrap();
+        let count = |inside: f32, off: [f32; 3], r: f32| {
+            let pos = std::array::from_fn(|k| eye[k] + off[k]);
+            let puff = Puff { pos, radius: r, alpha: 0.5, color: [1.0, 0.93, 0.74], ..Default::default() };
+            let d = SmokeDraw { camera: Camera::default(), material: material(), puffs: vec![puff], fire: [0.0; 3], fire_size: 1.0, fire_light: 0.0, time: 0.0, sun_dir: [0.0; 3], sun: [0.0; 3], ambient: [0.0; 3], up: 1.0, inside };
+            let mut v = Vec::new();
+            vertices(&d, &rel, eye, &mut v);
+            v
+        };
+        // In it, and with its middle just behind the eye.
+        for off in [[10.0, 0.0, 50.0], [0.0, 0.0, -60.0], [90.0, 0.0, 5.0]] {
+            assert!(count(0.0, off, 100.0).is_empty());
+            let v = count(0.4, off, 100.0);
+            assert_eq!(v.len(), 6, "{off:?}");
+            assert!(v[1].xy[0] - v[0].xy[0] > 2000.0 && (v[0].alpha - 0.2).abs() < 0.02);
+        }
+        // Behind, or far off to the side: nothing to draw.
+        assert!(count(0.4, [0.0, 0.0, -120.0], 100.0).is_empty());
+        assert!(count(0.4, [500.0, 0.0, 0.0], 100.0).is_empty());
+        // No jump as the eye goes in.
+        let (a, b) = (count(0.4, [0.0, 0.0, 103.0], 100.0), count(0.4, [0.0, 0.0, 101.0], 100.0));
+        assert!((a[0].alpha - b[0].alpha).abs() < 0.01);
+    }
+
+    #[test]
     fn atlas_tiles() {
         let a = noise_atlas();
         let at = |x: usize, y: usize| &a[(y * ATLAS + x) * 4..][..4];
@@ -373,6 +508,35 @@ mod tests {
 
     fn material() -> Material {
         smoke_material()
+    }
+
+    #[test]
+    fn gusts_travel_with_the_wind() {
+        let from = [4288.0, 0.0, -2981.0];
+        let all: Vec<f32> = (0..600).map(|t| gust(from, 0.0, t as f32 * 0.5)).collect();
+        assert!(all.iter().any(|g| *g > 0.9) && all.iter().any(|g| *g < 0.1), "gusts and lulls");
+        // A puff keeps the gust it left with.
+        for t in 0..50 {
+            let (a, b) = (gust(from, 0.0, t as f32), gust(from, SAND_WIND * 5.0, t as f32 + 5.0));
+            assert!((a - b).abs() < 1e-2, "{a} {b}");
+        }
+        // No jumps from tick to tick.
+        for t in 0..6000 {
+            let (a, b) = (gust(from, 300.0, t as f32 / 60.0), gust(from, 300.0, (t + 1) as f32 / 60.0));
+            assert!((a - b).abs() < 0.03, "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn sand_stays_where_the_game_has_it() {
+        let s = SandPuff { id: 0x1c1a3e0, pos: [2047.0, 2.0, -5020.0], from: [2715.0, -4.0, -6082.0], half: 86.0, rgba: [133, 119, 95, 15] };
+        let v = [-1.0, 0.0, 1.6];
+        let now = sand_puffs(&[s], &[v], 0.0, 3.0, 1.0)[0];
+        let half = sand_puffs(&[s], &[v], 0.5, 3.0, 1.0)[0];
+        assert_eq!([now.pos[0], now.pos[2]], [2047.0, -5020.0]);
+        assert_eq!([half.pos[0], half.pos[2]], [2047.5, -5020.8]);
+        assert!(now.radius > 215.0 && now.radius < 300.0 && now.alpha > 0.02 && now.alpha < 0.2);
+        assert_eq!(heat(now.color), 0.0);
     }
 }
 

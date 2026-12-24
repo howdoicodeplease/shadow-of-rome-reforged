@@ -493,7 +493,7 @@ fn work_casters(
         return;
     }
     let jnt = g.read_u16(jhead + 2) as u32;
-    let joints: Vec<Mat4> = (0..jnt.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
+    let joints: Joints = (0..jnt.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
     // The model, then (detailed) the models attached to it this frame.
     for (mi, &model) in std::iter::once(&model).chain(extra.iter()).enumerate() {
     let head = g.read_u32(model + MODEL_PARTS_HEAD);

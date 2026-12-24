@@ -48,13 +48,7 @@ pub(super) const SCENE_WS: u32 = 0x4d3930;
 pub(super) const PART_STRIDE: u32 = 0x180;
 
 pub(super) fn mat4(g: &mut dyn Guest, at: u32) -> Mat4 {
-    let mut m = [[0.0f32; 4]; 4];
-    for (c, col) in m.iter_mut().enumerate() {
-        for (r, v) in col.iter_mut().enumerate() {
-            *v = f32::from_bits(g.read_u32(at + (c as u32 * 16) + r as u32 * 4));
-        }
-    }
-    m
+    g.read_qw4(at).map(|q| [0, 32, 64, 96].map(|s| f32::from_bits((q >> s) as u32)))
 }
 
 /// The GS state the part's env packet sets, by register address.
@@ -255,7 +249,7 @@ fn unseen(g: &mut dyn Guest, this: u32, attr: u32) -> Option<Built> {
         return None;
     }
     let jnt_num = g.read_u16(skel_module + 2) as u32;
-    let joints: Vec<Mat4> = (0..jnt_num.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
+    let joints: Joints = (0..jnt_num.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
     // A model with levels of detail that was never in view has not picked
     // one yet (`mDisp_status` 0): the detailed one.
     let unpicked = g.read_u8(module + 6) == 1 && g.read_u8(this + 0x131) == 0;
@@ -289,7 +283,7 @@ fn unseen(g: &mut dyn Guest, this: u32, attr: u32) -> Option<Built> {
                 part: PartKey { instance: this, part: p << 8 | gi | MODEL_UNSEEN },
                 mesh,
                 program,
-                joints: if program == ModelProgram::World { Vec::new() } else { joints.clone() },
+                joints: if program == ModelProgram::World { Joints::none() } else { joints.clone() },
                 camera,
                 lights: ModelLights { lv: [[0.0; 4]; 4], lc: [[0.0; 4]; 4] },
                 alpha: 0x80,
@@ -372,7 +366,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
     }
     let jnt_num = g.read_u16(skel_module + 2) as u32;
     let wnmat = g.read_u32(skel + 0x164);
-    let joints: Vec<Mat4> = (0..jnt_num.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
+    let joints: Joints = (0..jnt_num.min(64)).map(|j| mat4(g, wnmat + j * 64)).collect();
     let (lc_at, lv_at) = (g.read_u32(this + 0x15c), g.read_u32(this + 0x160));
     let lc = mat4(g, lc_at);
     let lv = mat4(g, lv_at);
@@ -584,7 +578,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
                 part: PartKey { instance: if refl.is_some() { this | 0x8000_0000 } else { this }, part: p << 8 | gi },
                 mesh,
                 program,
-                joints: if program == ModelProgram::World { Vec::new() } else { joints.clone() },
+                joints: if program == ModelProgram::World { Joints::none() } else { joints.clone() },
                 camera,
                 lights: lights.clone(),
                 // The reflection's `fix_alpha` 0 replaces the part's alpha.
@@ -600,7 +594,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
                     part: PartKey { instance: this, part: p << 8 | gi | 0x40 },
                     mesh,
                     program,
-                    joints: if program == ModelProgram::World { Vec::new() } else { joints.clone() },
+                    joints: if program == ModelProgram::World { Joints::none() } else { joints.clone() },
                     camera,
                     lights,
                     alpha: me0 as u8,

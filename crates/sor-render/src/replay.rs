@@ -78,8 +78,8 @@ pub(crate) struct ReplayState {
     /// Planar shadow casters' joints, by part, of the frame before the
     /// newest and of the newest (casters are drawn with the scene camera
     /// times their flattening, so only their joints are kept).
-    shadow_prev: HashMap<PartKey, Vec<Mat4>>,
-    shadow_cur: HashMap<PartKey, Vec<Mat4>>,
+    shadow_prev: HashMap<PartKey, sor_native::items::Joints>,
+    shadow_cur: HashMap<PartKey, sor_native::items::Joints>,
     /// During a replay: the scene camera's move from the newest frame to
     /// the moment drawn (Ws, Wc), from the first model drawn; shadow
     /// casters get the same move.
@@ -139,14 +139,14 @@ impl Renderer {
     /// Called before a real frame that will be kept runs: copies aside the
     /// targets it draws into (see `ReplayState::before`).
     pub fn before_frame(&mut self, cmds: &[Command]) {
-        let expanded = self.expand_native_ui(cmds);
+        let (expanded, fades) = self.drawn_list(cmds);
         // A tick drawn the PC way is drawn again without touching any
         // buffer (`pc_frame`): nothing to copy aside.
         if self.pc_frame() {
             let list = expanded.as_deref().unwrap_or(cmds);
             let hud = if self.ui.on { crate::ui_layer::split(list, &self.ui.displayed, &|c| self.native_mark(c)) } else { Vec::new() };
-            let rt = self.rt_points(list);
-            if self.pc_check(list, &hud, &rt, None).is_ok() {
+            let rt = self.rt_points(list, &fades);
+            if self.pc_check(list, &hud, &rt, None, &fades).is_ok() {
                 self.replay.keys.clear();
                 return;
             }
@@ -245,7 +245,7 @@ impl Renderer {
         self.vr_kept();
         let main = if regs.en(0) { 0 } else { 1 };
         let shown = regs.circuit(main).fbp;
-        let expanded = self.expand_native_ui(&cmds);
+        let (expanded, _) = self.drawn_list(&cmds);
         // No in-between frames of a movie: nothing in it moves between
         // ticks, and drawing it again re-uploads its picture.
         let movie = self.movie.is_some();
@@ -531,7 +531,7 @@ impl Renderer {
                 let gpu = gpu_lerp && s.draws.iter().all(sor_native_rhi::supports_model);
                 for d in &mut s.draws {
                     if let Some(j) = cam(&d.part.seen(), &mut d.camera, Some(&d.joints), gpu, &mut motion, &mut first_move) {
-                        d.joints = j;
+                        d.joints = j.into();
                     }
                 }
                 Item::Models(s)
@@ -539,7 +539,7 @@ impl Renderer {
             Item::Model(mut d) => {
                 let gpu = gpu_lerp && sor_native_rhi::supports_model(&d);
                 if let Some(j) = cam(&d.part, &mut d.camera, Some(&d.joints), gpu, &mut motion, &mut first_move) {
-                    d.joints = j;
+                    d.joints = j.into();
                 }
                 Item::Model(d)
             }
@@ -573,7 +573,7 @@ impl Renderer {
                         c.draw.camera.ws = interp::mul(&mws, &c.draw.camera.ws);
                         c.draw.camera.wc = interp::mul(&mwc, &c.draw.camera.wc);
                         if let Some(j0) = self.replay.shadow_prev.get(&c.draw.part) {
-                            c.draw.joints = interp::lerp_joints(j0, &c.draw.joints, alpha);
+                            c.draw.joints = interp::lerp_joints(j0, &c.draw.joints, alpha).into();
                         }
                     }
                 }

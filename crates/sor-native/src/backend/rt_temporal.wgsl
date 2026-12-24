@@ -115,7 +115,26 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var variance = max(m2 - m1 * m1, 0.0);
     // Too little history to trust the estimate: assume it is noisy.
     if count < 4.0 {
-        variance = max(variance, m1 * m1 * 4.0 / count + 1e-3);
+        // How bright the light is here comes from the samples around it on
+        // the same surface: a first sample that found none said there was no
+        // noise either, and the filter kept it as a black dot.
+        var sum = l;
+        var w = 1.0;
+        for (var i = 0; i < 9; i += 1) {
+            let o = vec2<i32>(i % 3 - 1, i / 3 - 1) * 2;
+            let q = p + o;
+            if i == 4 || any(q < vec2<i32>(0)) || any(q >= size) {
+                continue;
+            }
+            let qg = textureLoad(geo, q, 0);
+            if qg.z <= 0.0 || abs(qg.z - g.z) > 0.08 * g.z || dot(pbr_oct_decode(qg.xy), n) < 0.85 {
+                continue;
+            }
+            sum += rt_luma(textureLoad(raw_gi, q, 0).rgb);
+            w += 1.0;
+        }
+        let around = max(m1, sum / w);
+        variance = max(variance, around * around * 4.0 / count + 1e-3);
     }
 
     textureStore(out_vis, p, o_vis);

@@ -268,7 +268,7 @@ pub struct ModelDraw {
     pub program: ModelProgram,
     /// Joint matrices from VU1 address 0, 4 qwords each, columns first (the
     /// VU multiplies `M[0]*x + M[1]*y + M[2]*z + M[3]`).
-    pub joints: Vec<Mat4>,
+    pub joints: Joints,
     pub camera: Camera,
     pub lights: ModelLights,
     /// Per-part alpha (0x3ee.z): object ID or fade, written to the target's
@@ -276,6 +276,72 @@ pub struct ModelDraw {
     pub alpha: u8,
     pub material: Material,
     pub target: TargetKey,
+}
+
+/// A pose, shared by every draw of its model: one is up to 4 KB, a model
+/// has a draw per part and pass, and draws are copied several times on
+/// their way to the screen. Reads like the `Vec` it holds; writing to one
+/// that is shared copies it first.
+#[derive(Clone, Default, PartialEq)]
+pub struct Joints(std::sync::Arc<Vec<Mat4>>);
+
+impl Joints {
+    /// No joints (shared, so it costs nothing).
+    pub fn none() -> Joints {
+        static NONE: std::sync::OnceLock<Joints> = std::sync::OnceLock::new();
+        NONE.get_or_init(Joints::default).clone()
+    }
+}
+
+impl std::ops::Deref for Joints {
+    type Target = Vec<Mat4>;
+    fn deref(&self) -> &Vec<Mat4> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Joints {
+    fn deref_mut(&mut self) -> &mut Vec<Mat4> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for Joints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl From<Vec<Mat4>> for Joints {
+    fn from(v: Vec<Mat4>) -> Joints {
+        Joints(std::sync::Arc::new(v))
+    }
+}
+
+impl FromIterator<Mat4> for Joints {
+    fn from_iter<I: IntoIterator<Item = Mat4>>(it: I) -> Joints {
+        it.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl<'a> IntoIterator for &'a Joints {
+    type Item = &'a Mat4;
+    type IntoIter = std::slice::Iter<'a, Mat4>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Serialize for Joints {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Joints {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Joints, D::Error> {
+        Vec::<Mat4>::deserialize(d).map(Joints::from)
+    }
 }
 
 impl ModelProgram {
@@ -560,6 +626,19 @@ impl PostEnv {
     pub fn screfc_u32(&self, off: u32) -> u32 {
         let i = off.wrapping_sub(Self::SCREFC_AT) as usize;
         self.screfc.get(i..i + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    /// The effects' scissor lines (`mEnv`, top and bottom) opened to
+    /// `0..bottom`: the game narrows them to the picture between its
+    /// cutscene bars, and a renderer that leaves the bars out needs the
+    /// effects on the whole picture.
+    pub fn open_scissor(&mut self, bottom: u32) {
+        for (off, v) in [(0x78c0, 0), (0x78c4, bottom)] {
+            let i = (off - Self::SCREFC_AT) as usize;
+            if let Some(b) = self.screfc.get_mut(i..i + 4) {
+                b.copy_from_slice(&u32::to_le_bytes(v));
+            }
+        }
     }
 
     /// The 4x4 float matrix at guest address `addr` (inside the camera

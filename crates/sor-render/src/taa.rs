@@ -245,6 +245,10 @@ pub(crate) struct Taa {
     pub(crate) fsr: Option<sor_upscale::ffx::Fsr>,
     pub(crate) xess: Option<sor_upscale::xess::Xess>,
     dlss_out: Option<(gpu::Texture, gpu::TextureView)>,
+    /// The picture Ray Reconstruction upscaled (`Renderer::rr_up_resolve`).
+    pub(crate) rr_out: Option<(gpu::Texture, gpu::TextureView)>,
+    /// It took the last picture, not the upscaler.
+    pub(crate) by_rr: bool,
     pub dlss_error: Option<String>,
     pub dlss_frames: u64,
     /// Upscaler resolution and its result for the present
@@ -1042,6 +1046,19 @@ impl Renderer {
                 self.taa.real_copies as f64
             }
         };
+        if let Some(p) = &plan {
+            self.taa.up.last = Some((size, *p, frame));
+            // Path traced, still noisy: Ray Reconstruction upscales too.
+            if let Some(v) = self.rr_up_resolve(enc, src, mkey.1, p, k, now) {
+                let sharpen = self.taa_sharpness();
+                let later = crate::upscale::one_show() && !self.lens_waits();
+                let v = if sharpen > 0.0 && !later { self.taa_sharpen(enc, &v, (p.out[0], p.out[1]), sharpen) } else { v };
+                let v = self.lens_late(enc, src, v, p.base, p.render, p.out);
+                self.upscale_store(p, v.texture().clone(), v, if later { sharpen } else { 0.0 });
+                return None;
+            }
+        }
+        self.taa.reset |= std::mem::replace(&mut self.taa.by_rr, false);
         if self.taa.vendor() && !self.dlss_settling(size, plan.as_ref()) {
             match self.dlss_resolve(enc, mkey, size, k, plan.as_ref(), now) {
                 Ok(v) => {
@@ -1409,6 +1426,21 @@ impl Renderer {
         view.clone()
     }
 
+    /// Ticks since the picture the upscaler saw last (motion is one tick
+    /// long), for a picture of time `now`; starts the history over after a
+    /// gap.
+    pub(crate) fn upscaler_step(&mut self, now: f64) -> f32 {
+        let f = match self.taa.t_dlss {
+            Some(t) if !self.taa.reset && now >= t - 1e-6 && now - t <= 3.0 => (now - t) as f32,
+            _ => {
+                self.taa.reset = true;
+                1.0
+            }
+        };
+        self.taa.t_dlss = Some(now);
+        f.max(1e-4)
+    }
+
     /// NGX for DLSS started ahead of the first DLSS frame (`prewarm`).
     /// Returns whether it was started now; a failure is left for the
     /// first frame to find and report as before.
@@ -1588,15 +1620,7 @@ impl Renderer {
         // Motion is one tick long: scaled to the time since the picture
         // DLSS saw last (in-between frames are fractions of a tick; a
         // picture shown again after its alpha-1 in-between is no time).
-        let f = match self.taa.t_dlss {
-            Some(t) if !self.taa.reset && now >= t - 1e-6 && now - t <= 3.0 => (now - t) as f32,
-            _ => {
-                self.taa.reset = true;
-                1.0
-            }
-        };
-        self.taa.t_dlss = Some(now);
-        let f = f.max(1e-4);
+        let f = self.upscaler_step(now);
         dlss_log(|| format!("dlss frame {} src {src:#x} replay {:?} now {now:.3} f {f:.3} jitter {:?} reset {} cuts {} mv_scale {:?} base {base:?} zkey {:#x} render {render:?} out {out:?}", self.frame, self.replay_alpha(), self.taa.jitter_px, self.taa.reset, self.taa.cuts, [k[0] * f, k[1] * f], self.taa.motion[&mkey].zkey));
         let mut color = self.targets[&src].tex.create_view(&Default::default());
         if hdr {

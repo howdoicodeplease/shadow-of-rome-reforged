@@ -310,6 +310,7 @@ impl Renderer {
     pub(crate) fn embers_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) {
         self.fixtures_note_camera();
         self.smoke_note_camera();
+        self.sand_run(enc, b, ctx, mem);
         if !embers_on() {
             if !self.embers.sparks.is_empty() {
                 self.embers = Embers::default();

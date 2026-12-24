@@ -240,6 +240,9 @@ pub struct BlasDesc {
     pub opaque: bool,
     /// Prefer fast build (rebuilt every frame) over fast trace.
     pub fast_build: bool,
+    /// Can be brought to its vertices' new places ([`BlasBuild::update`])
+    /// instead of built again.
+    pub refit: bool,
     /// Opacity micromap of a cut-out (non-opaque) mesh, same triangle
     /// count; `None` traces every candidate through the shader.
     pub micromap: Option<Micromap>,
@@ -256,6 +259,9 @@ pub struct BlasBuild {
     pub vertex_stride: u32,
     pub indices: Buffer,
     pub first_index: u32,
+    /// Only move the boxes to where the vertices are now: the BLAS
+    /// ([`BlasDesc::refit`]) was built before from the same triangles.
+    pub update: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -367,6 +373,14 @@ pub trait RtGpu {
     }
 
     fn create_blas(&mut self, desc: &BlasDesc) -> Blas;
+    /// One BLAS over several meshes, a geometry each, in order (a hit's
+    /// `geometry_index` tells which). Their micromaps are not used.
+    fn create_joined_blas(&mut self, parts: &[BlasDesc]) -> Blas;
+    /// Records the build of a [`create_joined_blas`](Self::create_joined_blas)
+    /// one: `parts` in the same order, all naming that BLAS. Goes before the
+    /// [`build_acceleration_structures`](Self::build_acceleration_structures)
+    /// that uses it.
+    fn build_joined_blas(&mut self, blas: Blas, parts: &[BlasBuild]);
     /// True when [`RtGpu::create_micromap`] can make micromaps.
     fn micromaps(&self) -> bool {
         false

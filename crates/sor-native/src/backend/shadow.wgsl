@@ -192,6 +192,10 @@ fn map_shadow(p: vec2<f32>) -> f32 {
         return 0.0;
     }
     let bias = 0.5 * texel / max(P.map2.z, 1e-6);
+    // Ground further from the light than the map is deep counts as at its
+    // far end, where an empty texel (1) stands: past it, it would be darker
+    // than nothing, a hard-edged dark patch wherever no caster is.
+    let depth = min(m.z, 1.0);
     // Tangent axes of the map for the disc of taps.
     let ru = radius / P.map2.x;
     let rv = radius / P.map2.y;
@@ -206,13 +210,13 @@ fn map_shadow(p: vec2<f32>) -> f32 {
         let occ = textureLoad(a, tc, 0);
         let near = min(min(occ.x, occ.y), min(occ.z, occ.w));
         let wt = exp(-2.5 * t);
-        sum += select(0.0, wt, m.z > near + bias);
+        sum += select(0.0, wt, depth > near + bias);
         wsum += wt;
     }
     if (P.map2.w > 1.5 && P.map2.w < 2.5) {
         let tc = clamp(vec2<i32>(floor(m.xy * msize)), vec2(0), vec2<i32>(msize) - 1);
         let occ = textureLoad(a, tc, 0);
-        return select(0.0, 1.0, m.z > min(min(occ.x, occ.y), min(occ.z, occ.w)) + bias);
+        return select(0.0, 1.0, depth > min(min(occ.x, occ.y), min(occ.z, occ.w)) + bias);
     }
     // Grazing light fades the shadow in, as the lighting does.
     return sum / wsum * smoothstep(0.02, 0.2, ndl);

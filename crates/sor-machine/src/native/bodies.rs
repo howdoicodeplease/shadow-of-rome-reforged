@@ -277,7 +277,7 @@ mod tests {
             part: PartKey { instance: inst, part: 0 },
             mesh: MeshKey { addr: inst, generation: 1 },
             program: ModelProgram::Base,
-            joints: Vec::new(),
+            joints: Vec::new().into(),
             camera: Camera { wc: [[0.0; 4]; 4], ws: [[0.0; 4]; 4], offset: [0.0; 2], fog_scale: 0.0 },
             lights: ModelLights { lv: [[0.0; 4]; 4], lc: [[0.0; 4]; 4] },
             alpha: 0,

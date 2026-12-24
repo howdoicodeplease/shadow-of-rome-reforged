@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 pub mod debug_draws;
+mod beside;
 mod depth_fx;
 pub mod effects;
 pub mod font;
@@ -39,6 +40,8 @@ mod native_gs;
 pub mod native_vk;
 mod prof;
 mod native_frame;
+mod near_fade;
+mod sea;
 mod movie_caption;
 mod native_movie;
 mod native_post;
@@ -122,7 +125,7 @@ mod vr;
 pub use framegen::{FgFrame, FgImage, FgSlot};
 pub use vr::{split_rects, split_views, SplitView, VrEye, VrFovea, VrShown, VrTargets, VrView};
 mod gpu_prof;
-pub use gpu_prof::{forget_between_gpu_ms, gpu_frame_ms, gpu_profile_text};
+pub use gpu_prof::{forget_between_gpu_ms, gpu_frame_ms, gpu_log_epoch, gpu_profile_text};
 pub mod post;
 
 pub use thread::RenderThread;
@@ -317,6 +320,10 @@ pub struct Settings {
     /// their black bars) at the game's 4:3 framing, the middle of the wide
     /// picture, with bars at the sides.
     pub cutscenes_43: bool,
+    /// PC option, with `widescreen` and not `cutscenes_43`: in-game
+    /// cutscenes fill the screen instead of keeping the game's black bars
+    /// above and below (see `Renderer::fill_cutscene`).
+    pub cutscenes_fill: bool,
     /// PC option, with `widescreen`: screens with no 3D (title, menus,
     /// briefings, game over) fill the wide picture. They stay where the
     /// 4:3 picture has them, at their true shape, and the sides show a
@@ -387,6 +394,7 @@ impl Default for Settings {
             hud_aspect: f32::INFINITY,
             fov: 1.0,
             cutscenes_43: false,
+            cutscenes_fill: false,
             fill_menus: true,
             wide_art: true,
             haze: true,
@@ -773,6 +781,9 @@ pub struct Renderer {
     pub device: gpu::Device,
     pub queue: gpu::Queue,
     settings: Settings,
+    /// The field of view asked for (`Settings::fov`); a cutscene that fills
+    /// the screen narrows the one in `settings` (`fill_cutscene`).
+    fov_set: f32,
     shader: gpu::ShaderModule,
     _present_shader: gpu::ShaderModule,
     uniform_layout: gpu::BindGroupLayout,
@@ -965,6 +976,7 @@ pub struct Renderer {
     /// The game's own effects drawn natively (`native_post`).
     post_native: native_post::PostPool,
     frame_native: native_frame::FramePool,
+    near_fade: near_fade::NearFade,
     /// Frames between ticks (see `replay`).
     replay: replay::ReplayState,
     /// The PC frame (`pc_frame`).
@@ -1054,7 +1066,7 @@ impl Renderer {
             match sor_native_rhi::vk::VkNative::new(ctx.clone(), self.device.clone()) {
                 Ok(r) => {
                     eprintln!("sor-render: native scene items draw through Vulkan (rhi-vk)");
-                    self.scene.rhi = Some(native_scene::Rhi::Vk(r));
+                    self.scene.rhi.set(Some(native_scene::Rhi::Vk(r)));
                 }
                 Err(e) => eprintln!("sor-render: native Vulkan scene renderer: {e}; drawing them with wgpu"),
             }
@@ -1074,7 +1086,7 @@ impl Renderer {
             match sor_native_rhi::dx12::Dx12Native::new(ctx.clone(), self.device.clone()) {
                 Ok(r) => {
                     eprintln!("sor-render: native scene items draw through D3D12 (rhi-dx12)");
-                    self.scene.rhi = Some(native_scene::Rhi::Dx12(r));
+                    self.scene.rhi.set(Some(native_scene::Rhi::Dx12(r)));
                 }
                 Err(e) => eprintln!("sor-render: native D3D12 scene renderer: {e}; drawing them with wgpu"),
             }
@@ -1291,6 +1303,7 @@ impl Renderer {
             post,
             post_native: Default::default(),
             frame_native: Default::default(),
+            near_fade: Default::default(),
             replay: Default::default(),
             pc: Default::default(),
             pc_present_k: None,
@@ -1372,6 +1385,7 @@ impl Renderer {
             untimed_replay: false,
             hold_picture: false,
             light_frames: 0,
+            fov_set: settings.fov,
             wide: wide::WideState::default(),
             stats_next: 0,
             display_next: read_out::ReadOut::default(),
@@ -1627,7 +1641,7 @@ impl Renderer {
                 return s.clone();
             }
         }
-        let tex = self.new_color(t.width, t.height, ["feedback copy", "fbmsk copy"][slot]);
+        let tex = self.new_color_px(size.width, size.height, ["feedback copy", "fbmsk copy"][slot]);
         self.scratch[slot] = Some(tex.clone());
         if slot == 0 {
             self.fb_copy = None;
@@ -1645,7 +1659,7 @@ impl Renderer {
         r: [u32; 4],
     ) {
         let t = &self.targets[&key];
-        let [sx, sy] = self.settings.scale;
+        let [sx, sy] = self.scale_of(key);
         let (tw, th) = (t.tex.width(), t.tex.height());
         let x0 = ((r[0] as f32 * sx).floor() as u32).min(tw);
         let y0 = ((r[1] as f32 * sy).floor() as u32).min(th);
@@ -1672,6 +1686,19 @@ impl Renderer {
             },
         );
         self.work[1] += 1;
+    }
+
+    /// Texels per GS pixel of target `key`: the global scale, or the
+    /// target's own where it was made at another (the PC picture of a
+    /// stretching display copy, and what is copied from it; `new_color_px`).
+    /// Read and clipped at the global scale, a pillar blended back from such
+    /// a copy stood an eighth too low.
+    fn scale_of(&self, key: u32) -> [f32; 2] {
+        let s = self.settings.scale;
+        let Some(t) = self.targets.get(&key) else { return s };
+        // Pixel sizes are rounded: one texel off is still the global scale.
+        let own = |k: f32, gs: u32, px: u32| if (gs as f32 * k - px as f32).abs() <= 1.0 { k } else { px as f32 / gs.max(1) as f32 };
+        [own(s[0], t.width, t.tex.width()), own(s[1], t.height, t.tex.height())]
     }
 
     fn new_color(&self, w: u32, h: u32, label: &str) -> gpu::Texture {
@@ -1831,10 +1858,11 @@ impl Renderer {
         }
         self.replay_new_frame();
         self.pc_slot_report("exec-start");
-        // Native 2D lists become the draws they make, in place, before
-        // anything else looks at the frame (see `native_ui`).
-        let expanded = self.expand_native_ui(cmds);
+        // The list as it is drawn, before anything else looks at the frame.
+        let (expanded, fades) = self.drawn_list(cmds);
         let cmds: &[Command] = expanded.as_deref().unwrap_or(cmds);
+        let filled = self.fill_cutscene(cmds);
+        let cmds: &[Command] = filled.as_deref().unwrap_or(cmds);
         let mut b = Batch::default();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let mut since_submit = 0usize;
@@ -1904,10 +1932,10 @@ impl Renderer {
         let profiling = std::env::var_os("SOR_RENDER_STATS").is_some();
         let mut last: Option<(usize, std::time::Instant)> = None;
         // Ray tracing runs after each frame's last native 3D item.
-        let rt_points = self.rt_points(cmds);
+        let rt_points = self.rt_points(cmds, &fades);
         if self.replay.alpha.is_none() {
             self.pc.art_scan = art.clone();
-            self.pc_begin(cmds, &hud, &rt_points, &plan);
+            self.pc_begin(cmds, &hud, &rt_points, &plan, &fades);
             self.pc_seed_shown(&mut enc);
         }
         let census = std::env::var_os("SOR_FRAME_CENSUS").is_some();
@@ -2145,8 +2173,8 @@ impl Renderer {
                 Command::MemRead(_) => {}
                 // Native renderer items (sor-native): drawn by the native
                 // host once it is attached; ignored otherwise.
-                Command::Native { frame, anchor, ctx } => {
-                    self.draw_native(&mut enc, &mut b, *frame, *anchor, ctx, mem);
+                Command::Native { ctx, .. } => {
+                    self.draw_native_faded(&mut enc, &mut b, c, fades.get(&i).copied(), mem);
                     if rt_points.binary_search(&i).is_ok() {
                         let l = self.gprof_label(c);
                         self.gmark(&mut enc, l);
@@ -2160,6 +2188,9 @@ impl Renderer {
                         self.embers_run(&mut enc, &mut b, ctx, mem);
                         self.atmos_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "atmosphere");
+                    }
+                    if near_fade::ends(&fades, i) {
+                        self.near_fade_after(&mut enc, &mut b, ctx, mem);
                     }
                 }
                 Command::VSync { .. } => {
@@ -2289,6 +2320,31 @@ impl Renderer {
         ) && self.targets.keys().any(|k| k & 0xffff == page)
     }
 
+    /// In-game cutscenes that fill a wide screen (`Settings::cutscenes_fill`),
+    /// as the movies do: the game's black bars are left out and the camera
+    /// is brought closer by as much, so the shot keeps the framing the game
+    /// gave it between them. The bars slide in and out over about a second,
+    /// and the camera moves with them. Returns the commands without the
+    /// bars while there are any.
+    fn fill_cutscene(&mut self, cmds: &[Command]) -> Option<Vec<Command>> {
+        let st = self.settings;
+        self.settings.fov = self.fov_set;
+        self.wide.bars_hidden = false;
+        if !st.widescreen || !st.cutscenes_fill || st.cutscenes_43 || self.movie.as_ref().is_some_and(|m| m.active(self.movie_now())) {
+            return None;
+        }
+        // The camera is the native renderer's: VU1's 3D is already
+        // projected, so a frame with any keeps its bars.
+        if cmds.iter().any(|c| matches!(c, Command::Draw(d) if d.path == 1)) {
+            return None;
+        }
+        let height = self.display.1 as f32;
+        let ([top, bottom], out) = self.wide.take_bars(cmds, self.display.0 as f32, height)?;
+        self.settings.fov = self.fov_set / wide::bars_zoom(top, bottom, height, st.picture_aspect());
+        self.wide.bars_hidden = true;
+        Some(out)
+    }
+
     /// The 2D shape changes for `cmds` on a wide picture (empty otherwise).
     fn plan_wide(&mut self, cmds: &[Command]) -> wide::Plan {
         let st = self.settings;
@@ -2299,6 +2355,7 @@ impl Renderer {
         let aspect = if st.widescreen { st.picture_aspect() } else { 4.0 / 3.0 };
         let mut lay = wide::Layout::new(self.display.0, aspect, st.hud_aspect);
         lay.cy = self.display.1 as f32;
+        lay.height = self.display.1 as f32;
         // EE-projected 3D scales about the camera's centre, as VU1's does
         // (it used the read-out height, the bottom: with a wider field of
         // view flames and glows slid down).
@@ -2350,7 +2407,8 @@ impl Renderer {
         if self.scene.rhi.is_some() || !self.scene.queued.is_empty() {
             // Native hand-overs (and DLSS, `taa`) recorded since the last
             // submit go first, in order (see `native_scene::Rhi`).
-            let mut cbs = std::mem::take(&mut self.scene.queued);
+            self.scene.start_recording();
+            let mut cbs = self.scene.queued.take();
             cbs.push(enc.finish());
             let index = self.queue.submit(cbs);
             if let (Some(r), Some(i)) = (self.scene.rhi.as_mut(), Some(&index)) {
@@ -3038,10 +3096,10 @@ impl Renderer {
             let read = read_box(d);
             let tat = self.target_as_texture(enc, b, t0, d.palette.as_deref(), mem, fbp, read);
             self.note_write(fbp, wbox);
-            if let Some((bind, mode, zbits, zmap)) = tat {
+            if let Some((bind, mode, zbits, zmap, src)) = tat {
                 u.zmap = zmap;
-                u.sc[0] = self.settings.scale[0];
-                u.sc[1] = self.settings.scale[1];
+                u.sc[0] = src[0];
+                u.sc[1] = src[1];
                 u.tex[3] = mode as f32;
                 u.texa[3] = zbits;
                 tex_bind = TexBind::TargetCopy(bind);
@@ -3080,7 +3138,7 @@ impl Renderer {
                     && d.kind == sor_gs::draw::DrawKind::Sprites
                     && (1..=5).contains(&mode)
                 {
-                    uv_shift = sprite_uv_shift(&d.vertices, self.settings.scale);
+                    uv_shift = sprite_uv_shift(&d.vertices, self.scale_of(fbp));
                 }
             } else if let Some((h, w, hh)) = self
                 .art_now
@@ -3258,7 +3316,7 @@ impl Renderer {
             };
             self.pending_dst = None;
         }
-        let [sx, sy] = self.settings.scale;
+        let [sx, sy] = self.scale_of(fbp);
         u.rt = [tw as f32, th as f32, depth_scale(st), 1.0];
         u.sc[2] = 0.5 / sx;
         u.sc[3] = 0.5 / sy;
@@ -3649,7 +3707,7 @@ impl Renderer {
         mem: &LocalMemory,
         dst: u32,
         read: Option<[u32; 4]>,
-    ) -> Option<(Arc<Bind>, u32, f32, [u32; 4])> {
+    ) -> Option<(Arc<Bind>, u32, f32, [u32; 4], [f32; 2])> {
         let _prof = prof::time(prof::Part::TargetTex);
         if t0.tbp0() % 32 != 0 {
             return None;
@@ -3722,7 +3780,7 @@ impl Renderer {
                 _ => 16.0,
             };
             let bind = self.make_bind(None, None, Some(&copy));
-            return Some((Arc::new(bind), mode, bits, zmap));
+            return Some((Arc::new(bind), mode, bits, zmap, self.settings.scale));
         }
         // A Z format read from a colour buffer: the game copies buffers with
         // Z swizzling on both sides (read and FRAME), which cancels out, so
@@ -3831,10 +3889,11 @@ impl Renderer {
             None
         };
         let bind = self.make_bind(Some(&copy), pal_tex.as_ref(), None);
+        let scale = self.scale_of(key);
         // A 32-bit format read from a buffer drawn as 16-bit: rebuild the
         // words from pairs of 16-bit pixels.
         if wrote16 && p != psm::CT16 && p != psm::CT16S {
-            return Some((Arc::new(bind), mode + 10, 0.0, [t0.tbw().max(1), fbw, 0, 0]));
+            return Some((Arc::new(bind), mode + 10, 0.0, [t0.tbw().max(1), fbw, 0, 0], scale));
         }
         // A 16-bit format read from a buffer drawn as 32-bit: each texel is
         // one half of a word that sits at another pixel.
@@ -3844,9 +3903,10 @@ impl Renderer {
                 16,
                 0.0,
                 [t0.tbw().max(1), fbw, (p == psm::CT16S) as u32, 0],
+                scale,
             ));
         }
-        Some((Arc::new(bind), mode, 0.0, [0; 4]))
+        Some((Arc::new(bind), mode, 0.0, [0; 4], scale))
     }
 
     /// A texture bind group; missing parts use 1x1 dummies.
@@ -4056,9 +4116,9 @@ impl Renderer {
                 self.pipeline(pipe_for(r, zbp));
             }
         }
-        let [sx, sy] = self.settings.scale;
         for &(i, j, zbp) in &runs {
             let fbp = draws[i].fbp;
+            let [sx, sy] = if draws[i].ui { self.settings.scale } else { self.scale_of(fbp) };
             let target = &self.targets[&fbp];
             let color_view = if draws[i].ui {
                 match self.ui.layers.get(&fbp) {
@@ -5043,7 +5103,19 @@ impl Renderer {
         }
     }
 
-    fn expand_native_ui(&mut self, cmds: &[Command]) -> Option<Vec<Command>> {
+    /// A frame's commands as they are drawn (`None`: as they are): scenery
+    /// fading out close to the camera is part of the scene (`near_fade`;
+    /// those models by index), and native 2D lists are the draws they make,
+    /// in place (`native_ui`). What the 2D passes note by index
+    /// (`efx.idx`, `wide.hud_elems`) is for this list.
+    fn drawn_list(&mut self, cmds: &[Command]) -> (Option<Vec<Command>>, near_fade::Fades) {
+        let (faded, fades) = self.near_fades(cmds).unzip();
+        let mut fades = fades.unwrap_or_default();
+        let expanded = self.expand_native_ui(faded.as_deref().unwrap_or(cmds), &mut fades);
+        (expanded.or(faded), fades)
+    }
+
+    fn expand_native_ui(&mut self, cmds: &[Command], fades: &mut near_fade::Fades) -> Option<Vec<Command>> {
         let _prof = prof::time(prof::Part::NativeUi);
         self.efx.idx.clear();
         self.wide.hud_elems.clear();
@@ -5060,7 +5132,11 @@ impl Renderer {
         }
         let mut out = Vec::with_capacity(cmds.len() + 64);
         let mut table_tex = std::mem::take(&mut self.ui_table_tex);
-        for c in cmds {
+        let faded = std::mem::take(fades);
+        for (i, c) in cmds.iter().enumerate() {
+            if let Some(&solid) = faded.get(&i) {
+                fades.insert(out.len(), solid);
+            }
             out.push(c.clone());
             let Command::Native { frame, anchor, ctx } = c else { continue };
             let table = self.native.get(frame).and_then(|f| f.tex_table.clone()).filter(|_| sor_native::textab::enabled());
@@ -5123,7 +5199,7 @@ impl Renderer {
             Some(sor_native::Item::Models(_) | sor_native::Item::Stage(_)) => true,
             // Fx joins on a backend that draws it (D3D12).
             Some(i @ (sor_native::Item::Fx(_) | sor_native::Item::Shadows(_))) => {
-                self.scene.rhi.as_ref().is_some_and(|r| r.supports(i))
+                self.scene.rhi.is_some() && sor_native_rhi::supports(i)
             }
             _ => false,
         };
@@ -5291,7 +5367,9 @@ impl Renderer {
         self.settings.fix_2d = s.fix_2d;
         self.settings.hud_aspect = s.hud_aspect;
         self.settings.fov = s.fov;
+        self.fov_set = s.fov;
         self.settings.cutscenes_43 = s.cutscenes_43;
+        self.settings.cutscenes_fill = s.cutscenes_fill;
         self.settings.fill_menus = s.fill_menus;
         self.settings.wide_art = s.wide_art;
         self.settings.haze = s.haze;
@@ -5703,7 +5781,7 @@ impl Drop for Renderer {
         // The Vulkan context wraps this renderer's device without owning
         // it: let it go (and free what it made) while the device lives.
         // The native scene renderer first: it frees on that context.
-        self.scene.rhi = None;
+        self.scene.rhi.set(None);
         self.scene.queued.clear();
         if let Some(vk) = self.vk.take() {
             let _ = vk.wait_idle();

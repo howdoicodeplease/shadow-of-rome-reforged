@@ -64,6 +64,18 @@ pub fn mods_dir() -> PathBuf {
     MODS_DIR.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| crate::display::game_folder().join("mods"))
 }
 
+/// A file or folder of a mod (`rel` is under the mods folder): from the mods
+/// folder the game loaded, or, when it is not there, from the one beside the
+/// exe.
+pub fn mods_path(rel: &str) -> PathBuf {
+    first_there(&[mods_dir(), crate::display::game_folder().join("mods")], rel)
+}
+
+/// `rel` in the first of `roots` that has it; in the first root if none has.
+fn first_there(roots: &[PathBuf], rel: &str) -> PathBuf {
+    roots.iter().map(|r| r.join(rel)).find(|p| p.exists()).unwrap_or_else(|| roots[0].join(rel))
+}
+
 /// Where players can drop model files (the picker starts there; without a
 /// picker, the newest model there is imported).
 pub fn import_dir() -> PathBuf {
@@ -462,6 +474,23 @@ impl<W: Write> ZipWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mod_pictures_come_from_the_loaded_mods_folder() {
+        let root = std::env::temp_dir().join(format!("sor-mods-path-{}", std::process::id()));
+        let (loaded, beside) = (root.join("elsewhere"), root.join("mods"));
+        let rel = crate::title_screen::BACKDROP;
+        for r in [&loaded, &beside] {
+            std::fs::create_dir_all(r.join(rel).parent().unwrap()).unwrap();
+        }
+        let roots = [loaded.clone(), beside.clone()];
+        assert_eq!(first_there(&roots, rel), loaded.join(rel));
+        std::fs::write(beside.join(rel), b"x").unwrap();
+        assert_eq!(first_there(&roots, rel), beside.join(rel));
+        std::fs::write(loaded.join(rel), b"x").unwrap();
+        assert_eq!(first_there(&roots, rel), loaded.join(rel));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn names_are_folder_safe() {

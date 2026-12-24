@@ -54,7 +54,10 @@ struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) @interpolate(linear) color: vec4<f32>,
     @location(1) @interpolate(linear) stq: vec3<f32>,
-    @location(2) @interpolate(linear) motion: vec2<f32>,
+    // Last frame's x, y, w times Q and this frame's place, both from the
+    // picture's middle in GS pixels (`moved`).
+    @location(2) @interpolate(linear) motion: vec3<f32>,
+    @location(6) @interpolate(linear) now: vec2<f32>,
     // XYZF2.F, 0..255.
     @location(3) @interpolate(linear) fog: f32,
     // 1: PRIM.FGE cleared (a clipped piece, Prim1).
@@ -205,10 +208,14 @@ fn gs_vertex(r: Rec, rgb: vec3<f32>, no_fog: bool) -> VOut {
     let z = s.z * q;
     let jx = xy + P.jitter.xy;
     o.pos = vec4(jx.x / P.offset_size.z * 2.0 - 1.0, 1.0 - jx.y / P.offset_size.w * 2.0, clamp(z * P.misc.y, 0.0, 1.0), 1.0);
-    o.motion = vec2(0.0);
+    o.motion = vec3(0.0, 0.0, 1.0);
+    o.now = vec2(0.0);
     if (P.jitter.z != 0.0) {
         let pp = P.prev_ws * p;
-        o.motion = pp.xy / pp.w - s.xy * q;
+        // About the picture's middle, so the small numbers stay exact.
+        let mid = P.offset_size.xy + P.offset_size.zw * 0.5;
+        o.motion = vec3(pp.xy - mid * pp.w, pp.w) * q;
+        o.now = s.xy * q - mid;
     }
     o.color = vec4(rgb, P.misc.x);
     if ((P.flags.x & 64u) != 0u) {
@@ -231,6 +238,12 @@ fn gs_vertex(r: Rec, rgb: vec3<f32>, no_fog: bool) -> VOut {
     let f = min(P.misc.w * s.z * q, 255.0);
     o.fog = clamp(select(f, f + 256.0, f < 0.0), 0.0, 255.0);
     o.no_fog = u32(no_fog);
+    if (P.misc.w < 0.0) {
+        // Our own fog on the harbour's sea (sor-render `sea`), also on
+        // clipped pieces; the pixel holds it to 0..255.
+        o.fog = -P.misc.w * s.z * q;
+        o.no_fog = 0u;
+    }
     return o;
 }
 
@@ -561,6 +574,9 @@ fn shade(i: VOut) -> vec4<f32> {
             // Alpha carries the height: the texture is opaque. Crevices
             // darken a little (light reaches less of them).
             t = vec4(t.rgb * mix(0.78, 1.0, r.z), 128.0);
+        } else if (P.jitter.w < 0.0) {
+            // Relief not searched: the path tracer's light covers this.
+            t = vec4(textureSampleGrad(tex, samp, uv0, du1, du2).rgb * 255.0, 128.0);
         } else if (ground) {
             t = textureSampleGrad(tex, samp, uv0, du1, du2) * 255.0;
         } else {
@@ -621,6 +637,19 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     return shade(i);
 }
 
+// Screen motion to last frame in GS pixels (previous - current). Worked out
+// here, at the pixel: worked out at the corners and spread over the triangle
+// it bends on big near ones (the ground at the camera's feet), and is
+// nonsense where a corner lies behind the camera.
+fn moved(i: VOut) -> vec2<f32> {
+    if (i.motion.z <= 1e-6) {
+        // Behind the camera last frame: nothing there to look back at.
+        return vec2(4096.0);
+    }
+    let m = i.motion.xy / i.motion.z - i.now;
+    return select(m, vec2(0.0), abs(m) < vec2(1e-3));
+}
+
 struct MvOut {
     @location(0) color: vec4<f32>,
     @location(1) motion: vec2<f32>,
@@ -630,6 +659,6 @@ struct MvOut {
 fn fs_mv(i: VOut) -> MvOut {
     var o: MvOut;
     o.color = shade(i);
-    o.motion = i.motion;
+    o.motion = moved(i);
     return o;
 }

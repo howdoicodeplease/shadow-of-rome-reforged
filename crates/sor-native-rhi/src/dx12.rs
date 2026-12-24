@@ -619,6 +619,15 @@ impl Dx12Native {
         self.upload_rgba(key, width, height, rgba, "native texture");
     }
 
+    /// [`Self::upload_texture`] with its levels made beforehand
+    /// ([`texture_levels`] with this backend's mip setting, any thread).
+    pub fn upload_texture_levels(&mut self, key: u64, levels: &[(u32, u32, Vec<u8>)]) {
+        let Some(&(width, height, _)) = levels.first() else { return };
+        self.pack.clear(crate::packtex::Slot::Texture(key));
+        let img = self.rgba_image(levels, "native texture");
+        self.put_texture(key, img, width, height);
+    }
+
     fn upload_rgba(&mut self, key: u64, width: u32, height: u32, rgba: &[u8], name: &str) {
         let levels = texture_levels(width, height, rgba, self.prep.smooth_textures);
         let img = self.rgba_image(&levels, name);

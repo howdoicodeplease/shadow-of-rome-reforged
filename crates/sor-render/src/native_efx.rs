@@ -221,6 +221,31 @@ fn vertices(d: &Draw, size: [f32; 2]) -> Vec<FxVertex> {
         .collect()
 }
 
+/// `SOR_EFX_LOG=1`: one line per effect draw and texture cell (what it is,
+/// where and in which colours), to tell the game's effects apart.
+fn log_draw(frame: u64, i: usize, d: &Draw, verts: &[FxVertex], mem: &LocalMemory) {
+    let id = d.texture.as_ref().map_or(0, |t| t.get(mem).id);
+    let mut cells: std::collections::BTreeMap<[i32; 4], (u32, [f32; 4], [f32; 4], [f32; 4])> = Default::default();
+    for t in verts.chunks_exact(6) {
+        let mm = |f: &dyn Fn(&FxVertex) -> f32| t.iter().map(f).fold((f32::MAX, f32::MIN), |a, v| (a.0.min(v), a.1.max(v)));
+        let (s, w) = (mm(&|v| v.st[0]), mm(&|v| v.st[1]));
+        let (x, y) = (mm(&|v| v.xy[0]), mm(&|v| v.xy[1]));
+        let e = cells.entry([s.0, w.0, s.1, w.1].map(|v| v.round() as i32)).or_insert((0, [f32::MAX, f32::MAX, f32::MIN, f32::MIN], [255.0; 4], [0.0; 4]));
+        e.0 += 1;
+        e.1 = [e.1[0].min(x.0), e.1[1].min(y.0), e.1[2].max(x.1), e.1[3].max(y.1)];
+        for v in t {
+            for k in 0..4 {
+                e.2[k] = e.2[k].min(v.rgba[k] as f32);
+                e.3[k] = e.3[k].max(v.rgba[k] as f32);
+            }
+        }
+    }
+    let s = &d.state;
+    for (c, (n, b, lo, hi)) in cells.iter().take(6) {
+        eprintln!("efx-log f{frame} d{i} tex {id:016x} cell {c:?} n {n} at {b:.0?} rgba {lo:.0?}..{hi:.0?} alpha {:02x} abe {} fst {} test {:x}", s.alpha.0 & 0xff, s.abe, s.fst, s.test.0);
+    }
+}
+
 impl Renderer {
     /// A 2D effect-list draw (screen-space overlay, not placed in the
     /// world) taken by the fx pipeline too when the PC frame is on: it is
@@ -293,6 +318,9 @@ impl Renderer {
         }
         let size = d.texture.as_ref().map_or([1.0, 1.0], |t| [t.width as f32, t.height as f32]);
         let verts = vertices(d, size);
+        if std::env::var_os("SOR_EFX_LOG").is_some() {
+            log_draw(self.frame, i, d, &verts, mem);
+        }
         let smoke = self.smoke_draw(i, d, &verts, mem);
         let new_set = |draws| FxSet { instance: EFFECT_OT, draws, target: TargetKey { fbp: 0, fbw: 8, psm: 0, zbuf: None } };
         let (ctx, _, sets) = self.efx.pending.get_or_insert_with(|| {

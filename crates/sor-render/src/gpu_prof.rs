@@ -7,6 +7,8 @@
 //! back later through buffer mapping (never by waiting), and the last
 //! table is kept for bug reports ([`gpu_profile_text`]). `SOR_GPU_PROF=1`:
 //! every frame, and the table goes to stderr every 60 timed frames.
+//! `SOR_GPU_LOG=FILE`: every frame, one CSV line each ([`gpu_log_epoch`]),
+//! to find which frames took the GPU long and in which step.
 
 use crate::Renderer;
 use std::collections::BTreeMap;
@@ -19,6 +21,10 @@ const N: u32 = 512;
 const RING: usize = 3;
 /// One presented frame in this many is timed (without `SOR_GPU_PROF`).
 const EVERY: u64 = 8;
+
+/// Timed frames that can wait at once with `SOR_GPU_LOG`: none is missed when
+/// the GPU falls behind.
+const RING_LOG: usize = 8;
 
 /// The step from a submit in the middle of a frame to the next work: the GPU
 /// may stand idle there until the frame's rest is recorded. Listed, but not
@@ -48,6 +54,24 @@ pub fn forget_between_gpu_ms() {
     FRAME_MS.lock().unwrap_or_else(|e| e.into_inner())[1] = None;
 }
 
+static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// The moment `SOR_GPU_LOG`'s `handed` column counts from (the app's own
+/// logs share it). Its first call counts.
+pub fn gpu_log_epoch(t: std::time::Instant) {
+    let _ = EPOCH.set(t);
+}
+
+/// `SOR_GPU_LOG`'s file, with its header line.
+fn gpu_log() -> Option<std::io::BufWriter<std::fs::File>> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(std::env::var_os("SOR_GPU_LOG")?).ok()?);
+    // `handed`: the frame's last work given to the GPU (ms); `start`, `end`:
+    // its first and last mark on the GPU's own clock (ms); `busy`: between
+    // them, without the waits for the CPU; `steps`: ms after each `=`.
+    writeln!(f, "kind,handed,start,end,busy,steps").ok()?;
+    Some(f)
+}
 
 struct Slot {
     set: gpu::QuerySet,
@@ -63,6 +87,8 @@ struct Waiting {
     between: bool,
     /// A hidden replay of a load warm-up: not counted.
     untimed: bool,
+    /// When its last work went to the GPU.
+    handed: std::time::Instant,
     ready: Arc<AtomicBool>,
 }
 
@@ -79,6 +105,8 @@ pub(crate) struct GpuProf {
     frames: [u32; 2],
     sums: [BTreeMap<&'static str, (f64, u32)>; 2],
     totals: [f64; 2],
+    log: Option<std::io::BufWriter<std::fs::File>>,
+    log_lines: u32,
 }
 
 impl GpuProf {
@@ -87,8 +115,9 @@ impl GpuProf {
             return None;
         }
         let verbose = std::env::var_os("SOR_GPU_PROF").is_some();
+        let log = gpu_log();
         let buf = |usage, label| device.create_buffer(&gpu::BufferDescriptor { label: Some(label), size: u64::from(N) * 8, usage, mapped_at_creation: false });
-        let slots = (0..RING)
+        let slots = (0..if log.is_some() { RING_LOG } else { RING })
             .map(|_| Slot {
                 set: device.create_query_set(&gpu::QuerySetDescriptor { label: Some("gpu prof"), ty: gpu::QueryType::Timestamp, count: N }),
                 resolve: buf(gpu::BufferUsages::QUERY_RESOLVE | gpu::BufferUsages::COPY_SRC, "gpu prof resolve"),
@@ -101,13 +130,15 @@ impl GpuProf {
             cur: None,
             labels: Vec::new(),
             waiting: Vec::new(),
-            every: if verbose { 1 } else { EVERY },
+            every: if verbose || log.is_some() { 1 } else { EVERY },
             shown: 0,
             verbose,
             period: queue.get_timestamp_period(),
             frames: [0; 2],
             sums: Default::default(),
             totals: [0.0; 2],
+            log,
+            log_lines: 0,
         })
     }
 
@@ -157,6 +188,21 @@ impl GpuProf {
                 let idle: f64 = (1..n).filter(|&j| w.labels[j] == WAIT).map(|j| ms(ts[j - 1], ts[j])).sum();
                 let total = ms(ts[0], ts[n - 1]) - idle;
                 self.totals[k] += total;
+                if let Some(f) = self.log.as_mut() {
+                    use std::io::Write;
+                    let mut steps: BTreeMap<&str, f64> = BTreeMap::new();
+                    for j in 1..n {
+                        *steps.entry(w.labels[j]).or_default() += ms(ts[j - 1], ts[j]);
+                    }
+                    let steps: Vec<String> = steps.iter().filter(|(_, t)| **t >= 0.05).map(|(l, t)| format!("{l}={t:.2}")).collect();
+                    let handed = EPOCH.get().map_or(0.0, |e| w.handed.saturating_duration_since(*e).as_secs_f64() * 1000.0);
+                    let at = |t: u64| t as f64 * period / 1e6;
+                    let _ = writeln!(f, "{},{handed:.3},{:.3},{:.3},{total:.3},{}", if w.between { "between" } else { "game" }, at(ts[0]), at(ts[n - 1]), steps.join(";"));
+                    self.log_lines += 1;
+                    if self.log_lines % 120 == 0 {
+                        let _ = f.flush();
+                    }
+                }
                 self.frames[k] += 1;
                 let mut f = FRAME_MS.lock().unwrap_or_else(|e| e.into_inner());
                 let t = total as f32;
@@ -210,7 +256,7 @@ impl Renderer {
     /// time here, and counts what follows until the next work as [`WAIT`].
     pub(crate) fn gmark_wait(&mut self, enc: &mut gpu::CommandEncoder) {
         #[cfg(windows)]
-        if self.gprof.as_ref().is_some_and(|p| p.cur.is_some()) && matches!(self.scene.rhi, Some(crate::native_scene::Rhi::Dx12(_))) {
+        if self.gprof.as_ref().is_some_and(|p| p.cur.is_some()) && matches!(self.scene.rhi.as_ref(), Some(crate::native_scene::Rhi::Dx12(_))) {
             let done = std::mem::replace(enc, self.device.create_command_encoder(&Default::default()));
             self.submit_with_native(done);
             self.gmark(enc, WAIT);
@@ -277,7 +323,7 @@ impl Renderer {
                 let ready = Arc::new(AtomicBool::new(false));
                 let r = Arc::clone(&ready);
                 s.read.map_async(gpu::MapMode::Read, .., move |_| r.store(true, Ordering::Release));
-                p.waiting.push(Waiting { slot, labels, between, untimed, ready });
+                p.waiting.push(Waiting { slot, labels, between, untimed, handed: std::time::Instant::now(), ready });
             } else {
                 p.slots[slot].busy.store(false, Ordering::Release);
             }

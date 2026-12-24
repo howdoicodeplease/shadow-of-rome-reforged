@@ -67,9 +67,9 @@ const ARENA_STAGE: u16 = 0x7;
 
 /// Blocks whose nearest point is this close are drawn in full detail, until
 /// they are `FAR_AGAIN` away; their mesh is made from `PREPARE` on.
-const NEAR: f32 = 900.0;
-const FAR_AGAIN: f32 = 1100.0;
-const PREPARE: f32 = 1500.0;
+const NEAR: f32 = 1200.0;
+const FAR_AGAIN: f32 = 1400.0;
+const PREPARE: f32 = 1800.0;
 /// Blocks further than this move every fourth frame (a quarter of them each).
 const SLOW: f32 = 1800.0;
 /// Meshes sent a frame, at most (each costs the render thread an upload).
@@ -87,12 +87,26 @@ enum Load {
     Failed,
 }
 
-/// One of a block's two meshes.
+/// Meshes by the picture they wear (`None`: the shared one).
+type Worn<T> = Vec<(Option<u64>, T)>;
+
+/// One of a block's two versions.
 enum Mesh {
     None,
-    Making(Receiver<ModelMesh>),
-    Made(ModelMesh),
-    Sent(MeshKey),
+    Making(Receiver<Worn<ModelMesh>>),
+    /// Made, some of it sent.
+    Made(Worn<ModelMesh>, Worn<MeshKey>),
+    Sent(Worn<MeshKey>),
+}
+
+impl Mesh {
+    /// The meshes the renderer holds.
+    fn sent(self) -> Worn<MeshKey> {
+        match self {
+            Mesh::Made(_, k) | Mesh::Sent(k) => k,
+            Mesh::None | Mesh::Making(_) => Vec::new(),
+        }
+    }
 }
 
 struct Group {
@@ -250,9 +264,7 @@ impl StreetPass {
         self.gone.extend(key);
         for g in groups {
             for m in [g.far, g.near] {
-                if let Mesh::Sent(k) = m {
-                    self.gone.push(k);
-                }
+                self.gone.extend(m.sent().into_iter().map(|x| x.1));
             }
         }
     }
@@ -401,8 +413,14 @@ impl StreetPass {
         if ready {
             if !self.texture_sent {
                 self.texture_sent = true;
-                frame.textures.extend(assets.texture.clone().map(Into::into));
+                let all = assets.texture.iter().chain(assets.pictures.iter().map(|p| &p.texture));
+                frame.textures.extend(all.map(|t| Arc::new(t.clone())));
             }
+            // A picture's texture, and whether it has holes.
+            let look = |key: Option<u64>| match key {
+                Some(key) => assets.pictures.iter().find(|p| p.key == key).map_or((None, false), |p| (Some(p.texture.id), p.cut_out)),
+                None => (assets.texture.as_ref().map(|t| t.id), true),
+            };
             for (mesh, camera, fog) in &drawn {
                 let Some(Part { state: Some(State::Live { groups, key: cut }), .. }) = self.parts.get_mut(mesh) else { continue };
                 swap.insert(*mesh, *cut);
@@ -416,45 +434,48 @@ impl StreetPass {
                     if away < SLOW || g.joints.is_empty() || (now + i as u64) % 4 == 0 {
                         g.joints = st::pose(&g.block, &assets, t);
                     }
-                    let (Mesh::Sent(k), near) = (if g.close { (&g.near, true) } else { (&g.far, false) }) else { continue };
+                    let (Mesh::Sent(meshes), near) = (if g.close { (&g.near, true) } else { (&g.far, false) }) else { continue };
                     counts.people += g.block.spots.len();
-                    counts.draws += 1;
+                    counts.draws += meshes.len();
                     counts.near += if near { g.block.spots.len() } else { 0 };
-                    counts.vertices += g.block.figures.iter().map(|&f| if near { &assets.figures[f].near } else { &assets.figures[f].far }.vertices.len()).sum::<usize>();
+                    counts.vertices += g.block.figures.iter().map(|&f| {
+                        let f = &assets.figures[f];
+                        if near { f.near.iter().map(|m| m.1.vertices.len()).sum() } else { f.far.vertices.len() }
+                    }).sum::<usize>();
                     // The light where they stand, not the first drawn
                     // character's, which changed with who was in view.
                     let mid = [0, 1, 2].map(|k| (g.block.lo[k] + g.block.hi[k]) * 0.5);
                     let lights = Some(lights).filter(|_| borrow).or_else(|| super::lights::model_lights(ram, mid, super::lights::Pick::Place)).unwrap_or(lights);
-                    draws.push(ModelDraw {
+                    draws.extend(meshes.iter().map(|&(picture, k)| ModelDraw {
                         // One key per mesh: in-betweens blend a part's joints
                         // with its previous ones.
                         part: PartKey { instance: k.addr, part: 0 },
-                        mesh: *k,
+                        mesh: k,
                         program: ModelProgram::Base,
-                        joints: g.joints.clone(),
+                        joints: g.joints.clone().into(),
                         camera: *camera,
                         lights,
                         alpha,
                         material: Material {
-                            texture: assets.texture.as_ref().map(|t| TexRef::Native(t.id)),
+                            texture: look(picture).0.map(TexRef::Native),
                             filter: Filter::Linear,
                             tfx: TexFunc::Modulate,
                             tcc: true,
                             blend: Blend::Opaque,
                             depth_test: DepthTest::GreaterEqual,
                             depth_write: true,
-                            alpha_ref: Some(0x40),
+                            alpha_ref: look(picture).1.then_some(0x40),
                             fog: *fog,
-                            repeat: false,
+                            repeat: picture.is_some(),
                             alpha_fail: false,
                         },
                         target,
-                    });
+                    }));
                 }
             }
         }
         self.next = next;
-        if self.trace && now % 120 == 0 {
+        if self.trace && (now % 120 == 0 || now == 10) {
             let all: usize = self.parts.values().map(|p| if let Some(State::Live { groups, .. }) = &p.state { groups.iter().map(|g| g.block.spots.len()).sum() } else { 0 }).sum();
             eprintln!("street: {} parts drawn, {all} people placed, {} in view ({} near), {} draws, {} vertices", drawn.len(), counts.people, counts.near, counts.draws, counts.vertices);
         }
@@ -513,7 +534,7 @@ fn advance(p: &mut Part, assets: &Arc<Assets>, focus: Option<st::Focus>, frame: 
                 let spots = st::people(&mesh, &pics, focus);
                 let groups = st::blocks(&spots, &assets)
                     .into_iter()
-                    .map(|b| Group { far: Mesh::Made(st::join(&b, &assets, false)), near: Mesh::None, block: Arc::new(b), close: false, joints: Vec::new() })
+                    .map(|b| Group { far: Mesh::Made(st::join(&b, &assets, false), Vec::new()), near: Mesh::None, block: Arc::new(b), close: false, joints: Vec::new() })
                     .collect();
                 (groups, st::without(&mesh, &pics))
             };
@@ -546,13 +567,16 @@ fn advance(p: &mut Part, assets: &Arc<Assets>, focus: Option<st::Focus>, frame: 
 }
 
 fn send(m: &mut Mesh, frame: &mut NativeFrame, budget: &mut usize, key: &mut dyn FnMut(u32, u32) -> MeshKey) {
-    if *budget == 0 || !matches!(m, Mesh::Made(_)) {
-        return;
-    }
-    let k = key(PEOPLE_ADDR, st::GEN);
-    if let Mesh::Made(mesh) = std::mem::replace(m, Mesh::Sent(k)) {
+    let Mesh::Made(left, sent) = m else { return };
+    while *budget > 0 {
+        let Some((picture, mesh)) = left.pop() else { break };
         *budget -= 1;
+        let k = key(PEOPLE_ADDR, st::GEN);
         frame.uploads.push((k, mesh));
+        sent.push((picture, k));
+    }
+    if left.is_empty() {
+        *m = Mesh::Sent(std::mem::take(sent));
     }
 }
 
@@ -565,12 +589,12 @@ fn detail(g: &mut Group, assets: &Arc<Assets>, away: f32, frame: &mut NativeFram
             spawn(move || st::join(&b, &a, true)).map_or(Mesh::None, Mesh::Making)
         }
         Mesh::Making(rx) => match made(&rx) {
-            Ok(Some(m)) => Mesh::Made(m),
+            Ok(Some(m)) => Mesh::Made(m, Vec::new()),
             Ok(None) => Mesh::Making(rx),
             Err(_) => Mesh::None,
         },
-        Mesh::Sent(k) if away > PREPARE * 1.5 => {
-            gone.push(k);
+        m @ Mesh::Sent(_) if away > PREPARE * 1.5 => {
+            gone.extend(m.sent().into_iter().map(|x| x.1));
             Mesh::None
         }
         m => m,

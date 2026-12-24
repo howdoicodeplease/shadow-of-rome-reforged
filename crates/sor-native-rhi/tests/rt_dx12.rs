@@ -129,7 +129,7 @@ fn blas_tlas_two_instances() {
     let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
     g.write_buffer(verts, 0, &triangle(0.0));
     g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
-    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, micromap: None });
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, refit: false, micromap: None });
     let tlas = g.create_tlas(4);
     let instances = [
         // A: left half (x < 8 fully), t = 10.
@@ -137,7 +137,7 @@ fn blas_tlas_two_instances() {
         // B: moved right by 8 and up to z = 2 (t = 8): every pixel x >= 8.
         TlasInstance { blas, transform: translate(8.0, 2.0), custom_index: 0x00ab_cdef, mask: 0x02, cutout: false },
     ];
-    let build = [BlasBuild { blas, vertices: verts, first_vertex: 0, vertex_stride: 12, indices: idx, first_index: 0 }];
+    let build = [BlasBuild { blas, vertices: verts, first_vertex: 0, vertex_stride: 12, indices: idx, first_index: 0, update: false }];
     g.build_acceleration_structures(&build, tlas, &instances);
 
     let all = trace(&mut g, &t, tlas, 0xff);
@@ -181,10 +181,10 @@ fn blas_rebuilt_with_moved_vertices() {
     let verts = g.create_buffer("verts", 36, BufferUsage::GEOMETRY);
     let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
     g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
-    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true, micromap: None });
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true, refit: false, micromap: None });
     let tlas = g.create_tlas(1);
     let instances = [TlasInstance { blas, transform: translate(0.0, 0.0), custom_index: 3, mask: 0xff, cutout: false }];
-    let build = [BlasBuild { blas, vertices: verts, first_vertex: 0, vertex_stride: 12, indices: idx, first_index: 0 }];
+    let build = [BlasBuild { blas, vertices: verts, first_vertex: 0, vertex_stride: 12, indices: idx, first_index: 0, update: false }];
     // Frame 1: z = 0 (t = 10). Frame 2: the same BLAS rebuilt at z = 3.
     for (z, want_t) in [(0.0, 10.0), (3.0, 7.0)] {
         g.write_buffer(verts, 0, &triangle(z));
@@ -411,11 +411,12 @@ fn real_rt_pipelines() {
         wgsl: &game,
         vs: "vs_pre",
         fs: "fs_pre",
-        vertex_stride: 32,
+        vertex_stride: 36,
         attributes: &[
             VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 },
             VertexAttr { location: 1, format: VertexFormat::Float32x3, offset: 12 },
             VertexAttr { location: 2, format: VertexFormat::Float32x2, offset: 24 },
+            VertexAttr { location: 3, format: VertexFormat::Unorm8x4, offset: 32 },
         ],
         targets: &[ColorTarget { format: Format::Rgba16Float, write_alpha: true }, ColorTarget { format: Format::Rgba8Unorm, write_alpha: true }],
         depth: Some(DepthState { format: Format::Depth32Float, compare: Compare::Greater, write: true }),
@@ -431,4 +432,78 @@ fn real_rt_pipelines() {
         depth: None,
     });
     g.flush().expect("no debug layer errors");
+}
+
+/// Two meshes in one BLAS: the nearer one is cut-out (asked per hit), and a
+/// hit tells its mesh by the geometry index.
+const JOINED: &str = r#"
+enable wgpu_ray_query;
+@group(0) @binding(0) var tlas: acceleration_structure;
+@group(0) @binding(1) var out_img: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var rq: ray_query;
+    var asked = 0.0;
+    rayQueryInitialize(&rq, tlas, RayDesc(0u, 0xffu, 0.0, 100.0, vec3<f32>(vec2<f32>(id.xy) + 0.5, 10.0), vec3<f32>(0.0, 0.0, -1.0)));
+    while rayQueryProceed(&rq) {
+        let c = rayQueryGetCandidateIntersection(&rq);
+        asked += 1.0 + f32(c.geometry_index);
+        // Holes in every other column.
+        if (id.x & 1u) == 0u {
+            rayQueryConfirmIntersection(&rq);
+        }
+    }
+    let h = rayQueryGetCommittedIntersection(&rq);
+    var v = vec4<f32>(-1.0, 0.0, 0.0, asked);
+    if h.kind != RAY_QUERY_INTERSECTION_NONE {
+        v = vec4<f32>(f32(h.instance_custom_data + h.geometry_index), h.t, f32(h.primitive_index), asked);
+    }
+    textureStore(out_img, vec2<i32>(id.xy), v);
+}
+"#;
+
+#[test]
+fn joined_blas_tells_its_meshes_apart() {
+    let Some(mut g) = rt_device() else { return };
+    let mut t = trace_setup(&mut g);
+    t.pipe = g.compute_pipeline("joined test", JOINED, "main");
+    // Both cover the picture: mesh 0 at z 0, mesh 1 (cut-out) at z 4.
+    let verts = g.create_buffer("two", 72, BufferUsage::GEOMETRY);
+    let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
+    let tri = |z: f32| bytes_f32(&[-1.0, -1.0, z, 60.0, -1.0, z, -1.0, 60.0, z]);
+    g.write_buffer(verts, 0, &[tri(0.0), tri(4.0)].concat());
+    g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
+    let part = |opaque| BlasDesc { vertex_count: 3, index_count: 3, opaque, fast_build: false, refit: false, micromap: None };
+    let blas = g.create_joined_blas(&[part(true), part(false)]);
+    let build = |first_vertex| BlasBuild { blas, vertices: verts, first_vertex, vertex_stride: 12, indices: idx, first_index: 0, update: false };
+    g.build_joined_blas(blas, &[build(0), build(3)]);
+    let tlas = g.create_tlas(1);
+    g.build_acceleration_structures(&[], tlas, &[TlasInstance { blas, transform: translate(0.0, 0.0), custom_index: 20, mask: 0xff, cutout: false }]);
+    g.dispatch(t.pipe, &[Bind::new(0, 0, Res::Tlas(tlas)), Bind::new(0, 1, Res::StorageImage(t.out))], [W.div_ceil(8), H.div_ceil(8), 1]);
+    let px = f32s(&g.read_image(t.out).expect("standalone read-back"));
+    for (i, p) in px.chunks_exact(4).enumerate() {
+        // Through the holes to mesh 0.
+        let want = if i as u32 % W % 2 == 0 { [21.0, 6.0] } else { [20.0, 10.0] };
+        assert!(near(p[0], want[0]) && near(p[1], want[1]), "pixel {i}: {p:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn blas_updated_in_place() {
+    let Some(mut g) = rt_device() else { return };
+    let t = trace_setup(&mut g);
+    let verts = g.create_buffer("verts", 36, BufferUsage::GEOMETRY);
+    let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
+    g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, refit: true, micromap: None });
+    let tlas = g.create_tlas(1);
+    let instances = [TlasInstance { blas, transform: translate(0.0, 0.0), custom_index: 3, mask: 0xff, cutout: false }];
+    for (frame, z) in [0.0, 3.0, -2.5, -40.0].into_iter().enumerate() {
+        g.write_buffer(verts, 0, &triangle(z));
+        let build = [BlasBuild { blas, vertices: verts, first_vertex: 0, vertex_stride: 12, indices: idx, first_index: 0, update: frame > 0 }];
+        g.build_acceleration_structures(&build, tlas, &instances);
+        let p = trace(&mut g, &t, tlas, 0xff)[0];
+        assert!(near(p[0], 3.0) && near(p[1], 10.0 - z), "z = {z}: {p:?}");
+    }
 }

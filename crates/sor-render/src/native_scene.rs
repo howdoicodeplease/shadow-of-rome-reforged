@@ -31,13 +31,6 @@ pub(crate) enum Rhi {
 }
 
 impl Rhi {
-    /// Whether this backend draws every draw of `item` as wgpu would
-    /// (`sor_native_rhi::supports`: models, level geometry, fx, planar shadows).
-    pub(crate) fn supports(&self, item: &Item) -> bool {
-        let _ = self;
-        sor_native_rhi::supports(item)
-    }
-
     pub(crate) fn prep(&mut self) -> &mut sor_native_rhi::Prep {
         match self {
             Rhi::Vk(r) => &mut r.prep,
@@ -117,6 +110,14 @@ impl Rhi {
             Rhi::Vk(r) => r.upload_material(k, w, h, normal, rmas),
             #[cfg(windows)]
             Rhi::Dx12(r) => r.upload_material(k, w, h, normal, rmas),
+        }
+    }
+
+    fn upload_texture_levels(&mut self, k: u64, levels: &[(u32, u32, Vec<u8>)]) {
+        match self {
+            Rhi::Vk(r) => r.upload_texture_levels(k, levels),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_texture_levels(k, levels),
         }
     }
 
@@ -205,10 +206,10 @@ pub(crate) mod seams;
 pub(crate) struct NativeScene {
     pub(crate) backend: Option<Backend>,
     /// Scene items' native backend (Vulkan or D3D12), when on.
-    pub(crate) rhi: Option<Rhi>,
+    pub(crate) rhi: crate::beside::Lent<Rhi>,
     /// Command buffers recorded so far for the next `queue.submit`, in
     /// order (wgpu's, then a native hand-over, and so on).
-    pub(crate) queued: Vec<gpu::CommandBuffer>,
+    pub(crate) queued: crate::beside::Queued<Rhi>,
     /// Set once the GS path cannot go to the backend (`native_gs`).
     pub(crate) gs_rhi_off: bool,
     /// GS flushes drawn on the backend (each one's batch id).
@@ -634,7 +635,7 @@ impl Renderer {
 
     /// The target, depth buffer and view changes for a scene item at its
     /// mark; GS draws recorded so far are flushed first.
-    fn scene_prep(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) -> Prep {
+    pub(crate) fn scene_prep(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) -> Prep {
         let (fbp, fbw, fpsm) = (ctx.frame.fbp(), ctx.frame.fbw(), ctx.frame.psm());
         let st = self.settings;
         let squeeze = if st.widescreen {
@@ -709,7 +710,7 @@ impl Renderer {
         // vectors (`taa`), on the native backend too unless
         // SOR_RHI_MOTION=0 (then through the fallback backend).
         let mv_item = matches!(item, Item::Models(_) | Item::Model(_) | Item::Stage(_));
-        if self.scene.rhi.as_ref().is_some_and(|r| r.supports(&item)) && !(mv_item && self.taa_wgpu() && !rhi_motion()) {
+        if self.scene.rhi.is_some() && sor_native_rhi::supports(&item) && !(mv_item && self.taa_wgpu() && !rhi_motion()) {
             self.rhi_encode(enc, p, item);
             return;
         }
@@ -804,7 +805,58 @@ impl Renderer {
         let size = t.tex.size();
         let target = sor_native_rhi::Target { gs_size: q.gs_size, size: [size.width, size.height], zpsm: q.zpsm, has_depth: true };
         let d = &self.depths[&q.zkey];
+        // With ray tracing a big scene is recorded on the helper thread
+        // (`beside`), into its place in the queue; so are the ones that
+        // follow while it is. Without, nothing long enough goes on
+        // meanwhile and the hand-over only costs.
+        self.scene.start_recording();
+        let beside = crate::beside::on() && self.rt_enabled() && (self.scene.rhi.is_away() || draw_count(&q.items) >= BESIDE_DRAWS);
+        #[cfg(windows)]
+        let beside = beside && !(sor_native_rhi::dx12::own_list() && matches!(self.scene.rhi.as_ref(), Some(Rhi::Dx12(_))));
+        // What the path tracer paints over, as it stands now: the helper
+        // records while ray tracing already works on the next list.
+        let covered = self.rt_will_cover(q.key).unwrap_or_default();
+        if beside {
+            // What the encoding needs of the renderer, kept as it is now.
+            let (color, color_view) = (t.tex.clone(), t.view.clone());
+            let (depth, depth_view) = (d._tex.clone(), d.view.clone());
+            // Ray tracing sets this one while the scene is being recorded.
+            let relit = sor_native::rt::relight::active();
+            self.scene.queued.push(done.finish());
+            self.scene.queued.hold(move |r| {
+                let items: Vec<&Item> = q.items.iter().collect();
+                r.prep().relit = Some(relit);
+                r.prep().covered = covered;
+                let cb = match r {
+                    Rhi::Vk(r) => r.encode(
+                        &sor_native_rhi::vk::VkTarget {
+                            color: &color,
+                            color_view: &color_view,
+                            depth: Some((&depth, &depth_view)),
+                            motion: q.motion.as_ref().map(|(t, v)| (t, v)),
+                            t: target,
+                        },
+                        &items,
+                    ),
+                    #[cfg(windows)]
+                    Rhi::Dx12(r) => r.encode(
+                        &sor_native_rhi::dx12::DxTarget { color: &color, depth: Some(&depth), motion: q.motion.as_ref().map(|m| &m.0), t: target },
+                        &items,
+                    ),
+                };
+                r.prep().relit = None;
+                cb
+            });
+            // Ray tracing starts it (`rt_run`), so that the recorder is
+            // still here for the few draws that come before.
+            if self.scene.rhi.is_away() {
+                self.scene.start_recording();
+            }
+            self.gmark(enc, "native 3d (rhi)");
+            return;
+        }
         let items: Vec<&Item> = q.items.iter().collect();
+        self.scene.rhi.as_mut().expect("checked").prep().covered = covered;
         match self.scene.rhi.as_mut().expect("checked") {
             Rhi::Vk(r) => {
                 self.scene.queued.push(done.finish());
@@ -826,7 +878,7 @@ impl Renderer {
                     // Old way (SOR_DX12_OWN_LIST=1): our work so far goes to
                     // the queue first, then the native list, executed by
                     // `encode` itself on the same queue.
-                    let mut cbs = std::mem::take(&mut self.scene.queued);
+                    let mut cbs = self.scene.queued.take();
                     cbs.push(done.finish());
                     self.queue.submit(cbs);
                     let _ = r.encode(&dt, &items);
@@ -893,6 +945,9 @@ impl Renderer {
         for d in &set.draws {
             let mut d = d.clone();
             p.view(&mut d.camera);
+            if self.near_fade.now == Some(crate::near_fade::Fade::Traced) {
+                d.part.part |= sor_native::items::MODEL_UNSEEN;
+            }
             let traced_only = d.part.part & sor_native::items::MODEL_UNSEEN != 0;
             if traced_only && !self.rt_enabled() {
                 continue;
@@ -939,6 +994,10 @@ impl Renderer {
             }
         }
         drop(prep_prof);
+        if self.near_fade.now == Some(crate::near_fade::Fade::Traced) {
+            self.rt_collect_models(p.key, p.zkey, &ModelSet { instance: set.instance, draws: unseen });
+            return;
+        }
         if !out.draws.is_empty() {
             let parts: Vec<_> = out.draws.iter().map(|d| (d.part, d.camera.ws)).collect();
             if let Some((j, cut)) = self.taa_frame_parts(&parts) {
@@ -947,7 +1006,10 @@ impl Renderer {
             {
                 let _prof = crate::prof::time(crate::prof::Part::ModelsRt);
                 crate::prof::step("models: ray tracing");
-                self.rt_collect_models(p.key, p.zkey, &out);
+                // Else the tracer had it already.
+                if !matches!(self.near_fade.now, Some(crate::near_fade::Fade::Late(_))) {
+                    self.rt_collect_models(p.key, p.zkey, &out);
+                }
                 if !unseen.is_empty() {
                     self.rt_collect_models(p.key, p.zkey, &ModelSet { instance: set.instance, draws: unseen });
                 }
@@ -975,9 +1037,11 @@ impl Renderer {
     /// Texture packs: has the replacements of these materials' textures
     /// decoded together, in parallel, before the draws ask for them one by
     /// one (a new area's level and characters arrive in one frame: one
-    /// after another their PNGs held the game up for seconds).
+    /// after another their PNGs held the game up for seconds). The game's
+    /// own new textures too (`new_textures`).
     fn prefetch_packs<'m>(&mut self, mats: impl Iterator<Item = &'m Material>, ctx: &NativeCtx, mem: &LocalMemory) {
-        if self.texture_replacer.is_none() {
+        let spread = crate::beside::on();
+        if self.texture_replacer.is_none() && !spread {
             return;
         }
         let ts: Vec<GameTex<'_>> = mats
@@ -988,6 +1052,9 @@ impl Renderer {
             .collect();
         if ts.len() < 2 {
             return;
+        }
+        if spread {
+            self.scene.new_textures(&ts, self.frame);
         }
         let refs: Vec<&sor_gs::tex::Texture> = ts.iter().map(|t| &**t).collect();
         if let Some(r) = self.texture_replacer.as_mut() {
@@ -1088,6 +1155,9 @@ impl Renderer {
                 crate::prof::step("level: game texture");
                 let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
                 *ids.last_mut().expect("just pushed") = game_id(m);
+                if !self.settings.effects.on(crate::effects::Effect::Haze) {
+                    crate::sea::fog(m, game_id(m), &mut d.camera);
+                }
                 // A shadow the game paints on the level, where ray tracing
                 // casts the real one: left out like an unresolved group.
                 if matches!(m.texture, Some(TexRef::Native(id)) if sor_native::rt::relight::painted_shadow(id)) {
@@ -1221,7 +1291,7 @@ impl Renderer {
         // On a backend that draws shadows (D3D12) they join the waiting
         // native items.
         let probe = Item::Shadows(PlanarShadows { casters: Vec::new(), ..set.clone() });
-        let rhi = self.scene.rhi.as_ref().is_some_and(|r| r.supports(&probe));
+        let rhi = self.scene.rhi.is_some() && sor_native_rhi::supports(&probe);
         if rhi {
             self.rhi_flush_unless_joins(enc, b, &at);
         }
@@ -1265,6 +1335,21 @@ impl Renderer {
     }
 }
 
+/// Fewer draws than this are recorded where they are: handing them over
+/// costs about as much as recording them.
+const BESIDE_DRAWS: usize = 64;
+
+fn draw_count(items: &[Item]) -> usize {
+    items
+        .iter()
+        .map(|i| match i {
+            Item::Models(s) => s.draws.len(),
+            Item::Stage(s) => s.draws.len(),
+            _ => 1,
+        })
+        .sum()
+}
+
 /// What [`Renderer::scene_prep`] found for an item.
 /// Waiting native items (`NativeScene::waiting`).
 pub(crate) struct Pending {
@@ -1288,9 +1373,9 @@ pub(crate) fn rhi_motion() -> bool {
     *V.get_or_init(|| std::env::var("SOR_RHI_MOTION").map_or(true, |v| v != "0"))
 }
 
-struct Prep {
-    key: u32,
-    zkey: u32,
+pub(crate) struct Prep {
+    pub(crate) key: u32,
+    pub(crate) zkey: u32,
     tw: u32,
     th: u32,
     zmsk: bool,
@@ -1500,6 +1585,7 @@ impl NativeScene {
     /// Sets the wgpu backend's jitter and drops its motion history on a
     /// cut (`taa`).
     pub(crate) fn backend_begin_frame(&mut self, jitter: [f32; 2], cut: bool) {
+        self.start_recording();
         if let Some(be) = self.backend.as_mut() {
             be.begin_frame(jitter, cut);
         }
@@ -1508,9 +1594,17 @@ impl NativeScene {
         }
     }
 
+    /// Hands the held 3D recording (`queued`), if any, to the helper: before
+    /// long work that needs no recorder, anything else recorded with it,
+    /// and every submit.
+    pub(crate) fn start_recording(&mut self) {
+        self.queued.start(&mut self.rhi);
+    }
+
     /// An in-between frame starts / ends (motion history, see
     /// `sor_native::backend::Backend::replay_begin`).
     pub(crate) fn motion_replay_begin(&mut self) {
+        self.start_recording();
         if let Some(be) = self.backend.as_mut() {
             be.replay_begin();
         }
@@ -1520,6 +1614,7 @@ impl NativeScene {
     }
 
     pub(crate) fn motion_replay_end(&mut self) {
+        self.start_recording();
         if let Some(be) = self.backend.as_mut() {
             be.replay_end();
         }
@@ -1556,6 +1651,49 @@ impl NativeScene {
 
     /// A game texture by `TEX0`: the texture table's copy first, else the
     /// GS path's (`texa`: the draw's; `None` takes the context's).
+    /// Uploads the game textures of a set's draws that are new (all of a
+    /// level's in its first picture), as `native_texture_for` would one by
+    /// one, their levels and ray tracing's copies made over the cores first.
+    fn new_textures(&mut self, ts: &[GameTex<'_>], frame: u64) {
+        type Made = (Option<Vec<(u32, u32, Vec<u8>)>>, Option<sor_native::rt::game::PreparedTexture>);
+        let mut jobs: Vec<(std::sync::Arc<sor_gs::tex::Texture>, Option<bool>, bool)> = Vec::new();
+        for t in ts {
+            let to_rt = self.rt.as_ref().is_some_and(|g| g.enabled() && !g.has_texture(t.id));
+            let mips = self.rhi.as_mut().filter(|r| !r.has_texture(t.id)).map(|r| r.smooth_textures());
+            if (mips.is_none() && !to_rt) || jobs.iter().any(|j| j.0.id == t.id) {
+                continue;
+            }
+            let t = match t {
+                GameTex::Table(t) => t.clone(),
+                GameTex::Gs(t) => std::sync::Arc::new((*t).clone()),
+            };
+            jobs.push((t, mips, to_rt));
+        }
+        // One alone is as quick where it is drawn.
+        if jobs.len() < 2 {
+            return;
+        }
+        let ids: Vec<u64> = jobs.iter().map(|j| j.0.id).collect();
+        let made = sor_native::pool::global().share_map(jobs, |(t, mips, to_rt)| -> Made {
+            let bytes: &[u8] = bytemuck::cast_slice(&t.texels);
+            (
+                mips.map(|m| sor_native_rhi::texture_levels(t.width, t.height, bytes, m)),
+                to_rt.then(|| sor_native::rt::game::prepare_texture(t.width, t.height, bytes)).flatten(),
+            )
+        });
+        for (id, m) in ids.into_iter().zip(made) {
+            // Lost: made where it is drawn.
+            let Some((levels, traced)) = m else { continue };
+            if let (Some(g), Some(p)) = (self.rt.as_mut(), traced) {
+                g.add_prepared_texture(id, p);
+            }
+            if let (Some(r), Some(l)) = (self.rhi.as_mut(), levels) {
+                r.upload_texture_levels(id, &l);
+            }
+            self.textures.insert(id, frame);
+        }
+    }
+
     pub(crate) fn game_texture<'a>(&mut self, tex0: u64, texa: Option<u64>, ctx: &'a NativeCtx, mem: &'a LocalMemory) -> Option<GameTex<'a>> {
         if let Some(t) = self.table_texture(tex0, texa.unwrap_or(ctx.texa.0)) {
             return Some(GameTex::Table(t));

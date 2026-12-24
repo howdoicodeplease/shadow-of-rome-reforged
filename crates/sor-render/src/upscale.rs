@@ -55,6 +55,9 @@ pub(crate) struct CopyRegion {
 #[derive(Default)]
 pub(crate) struct UpState {
     pub result: Option<Upscaled>,
+    /// The last upscaled display copy: the source's texture size, what was
+    /// upscaled, and the renderer frame (`Renderer::rr_up_now`).
+    pub last: Option<((u32, u32), Plan, u64)>,
     easu: Option<gpu::RenderPipeline>,
     blit: Option<(gpu::RenderPipeline, gpu::Sampler)>,
     hi: Option<(gpu::Texture, gpu::TextureView)>,

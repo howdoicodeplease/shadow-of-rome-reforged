@@ -568,7 +568,7 @@ pub mod sources {
     /// Game-frame prepass (`vs_pt`, `fs_pt`) and composite (`vs_pt_full`,
     /// `fs_pt_comp`).
     pub fn game() -> String {
-        format!("{}\n{}", include_str!("../backend/pbr.wgsl"), include_str!("../backend/pt_game.wgsl"))
+        format!("{}\n{}\n{}", include_str!("../backend/pbr.wgsl"), include_str!("../backend/pt_match.wgsl"), include_str!("../backend/pt_game.wgsl"))
     }
 }
 

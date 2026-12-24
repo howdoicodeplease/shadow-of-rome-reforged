@@ -207,7 +207,10 @@ pub struct GameRtStats {
     pub stage_draws: u32,
     pub triangles: u64,
     pub instances: u32,
+    /// Level meshes among them traced as one joined piece.
+    pub joined: u32,
     pub blas_builds: u32,
+    pub blas_updates: u32,
     pub lights: u32,
     pub materials: u32,
     /// CPU time of the last frame's work here, ms.
@@ -319,6 +322,11 @@ struct PtComp {
     /// an unjittered picture (Ray Reconstruction), else 0.
     shift: [f32; 4],
 }
+
+/// How far the game's depth may be from the prepass's (relative, absolute).
+const PT_MATCH: [f32; 2] = [2e-3, 4e-6];
+/// `pt_debug` of [`GameRt::composite_pt_noisy`]'s composite.
+const PT_VIEW_NOISY: u32 = 100;
 
 const PT_PRE_FRAME_SIZE: u64 = std::mem::size_of::<PtPreFrame>() as u64;
 const PT_COMP_SIZE: u64 = std::mem::size_of::<PtComp>() as u64;
@@ -691,6 +699,9 @@ struct StageGroup {
     hi: [f32; 3],
 }
 
+/// See [`GameRt::covered`].
+pub type Covered = std::sync::Arc<std::collections::HashSet<(crate::items::PartKey, MeshKey, u32)>>;
+
 /// One prepass draw of a level group, or of its last vertices from `skip` on.
 #[derive(Clone, Copy)]
 struct StageCall {
@@ -699,7 +710,14 @@ struct StageCall {
     group: usize,
     skip: u32,
     count: u32,
+    /// A sheet laid on a wall (path tracing): drawn over it like a model's
+    /// blended parts.
+    laid: bool,
 }
+
+/// How thick a flat sheet laid on a wall can be (game units): the ones
+/// seen are 4 to 9, as a wall leans or steps.
+const LAID_SHEET: f32 = 12.0;
 
 /// The least stored light of a window pane (0x80 = 1.0).
 const PANE_LIGHT: u8 = 100;
@@ -796,6 +814,14 @@ struct TexInfo {
     /// strength: character textures keep a mask in alpha (white on gear,
     /// a grey copy on skin and cloth).
     gear: f32,
+}
+
+impl TexInfo {
+    /// What shows of it is nearly solid on the whole.
+    fn mostly_solid(&self) -> bool {
+        let (sum, there) = alpha_there(&self.rgba);
+        there > 0 && sum >= there * DENSE_ALPHA
+    }
 }
 
 enum Collected {
@@ -948,6 +974,10 @@ pub struct GameRt {
     /// The path tracer's knobs (`SOR_RT_TUNE` overrides at start); changes
     /// reach the view at the next render.
     pub pt_settings: PtSettings,
+    /// The solid draws whose surface the last path traced picture took over
+    /// whole (level: with the group; models: group 0). The game's sky,
+    /// glowing panes and whatever is not traced are not in it.
+    pub covered: Covered,
     pt: Option<PtState>,
     /// The game's textures at full size for the path tracer's prepass.
     albedo: AlbedoStore,
@@ -966,7 +996,7 @@ pub struct GameRt {
     /// Detailed crowd stand-ins (F1 "Crowd in ray tracing"): bank poses by
     /// id, this frame's people by (instance, j), and each (mesh, pose)'s
     /// geometry in person space, made once.
-    crowd_poses: HashMap<u64, Vec<Mat4>>,
+    crowd_poses: HashMap<u64, crate::items::Joints>,
     crowd_people: HashMap<(u32, u32), (u64, Mat4)>,
     crowd_bank: HashMap<(u64, u64), std::sync::Arc<BankGeo>>,
     /// Opacity micromaps of cut-out meshes, by (shape, texture, indices);
@@ -1073,6 +1103,15 @@ struct Frame {
 fn opaque_blend_old() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("SOR_RT_BLEND_CUT").is_ok_and(|v| v == "0"))
+}
+
+/// `PreDraw`'s figure shape (`pad[11]`) of a draw that is no figure but has
+/// blended edges: the prepass keeps how much of each pixel it covers.
+const SOFT_EDGE: f32 = 2.0;
+
+/// The sum of the alpha of the texels that show at all, and how many do.
+fn alpha_there(small: &[u8]) -> (u32, u32) {
+    small.chunks_exact(4).filter(|p| p[3] >= 0x10).fold((0u32, 0u32), |a, p| (a.0 + p[3] as u32, a.1 + 1))
 }
 
 /// `TexInfo::dense`: least mean alpha of the texels that show at all.
@@ -1600,8 +1639,14 @@ pub fn prepare_texture(w: u32, h: u32, rgba: &[u8]) -> Option<PreparedTexture> {
     let mean = std::array::from_fn(|c| (small.chunks_exact(4).map(|p| p[c] as f32 / 255.0).sum::<f32>() / n).powf(2.2));
     let seen: Vec<&[u8]> = small.chunks_exact(4).filter(|p| p[3] >= 0x40).collect();
     let solid = if seen.is_empty() { mean } else { std::array::from_fn(|c| (seen.iter().map(|p| p[c] as f32 / 255.0).sum::<f32>() / seen.len() as f32).powf(2.2)) };
-    let (sum, there) = small.chunks_exact(4).filter(|p| p[3] >= 0x10).fold((0u32, 0u32), |a, p| (a.0 + p[3] as u32, a.1 + 1));
-    let dense = there > 0 && sum >= there * DENSE_ALPHA;
+    let (sum, there) = alpha_there(&small);
+    // Or a cut-out shape whose outline is soft (leaves, grass, thin bars:
+    // most of what shows of them is near an edge). Water has no outline;
+    // painted shadows and stains have no solid middle.
+    let firm = small.chunks_exact(4).filter(|p| p[3] >= 0x80).count() as u32;
+    let texels = small.len() as u32 / 4;
+    let cut_out = (texels - there) * 10 >= texels && firm * 10 >= there * 6;
+    let dense = there > 0 && (sum >= there * DENSE_ALPHA || cut_out);
     let px = &rgba[..(w * h * 4) as usize];
     let min_alpha = px.chunks_exact(4).map(|c| c[3]).min().unwrap_or(0);
     let ps2_alpha = px.chunks_exact(4).all(|c| c[3] <= 0x80);
@@ -1787,6 +1832,7 @@ impl GameRt {
             stats: GameRtStats::default(),
             times: std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1"),
             path_tracing: std::env::var("SOR_RT_PT").is_ok_and(|v| v == "1"),
+            covered: Default::default(),
             pt_settings: PtSettings::from_env(PtSettings::default()),
             pt: None,
             albedo: AlbedoStore::default(),
@@ -2133,7 +2179,7 @@ impl GameRt {
     /// frame received: each pose is sent once).
     pub fn note_crowd_poses(&mut self, c: &crate::crowd::RtCrowd) {
         for (id, joints) in &c.poses {
-            self.crowd_poses.entry(*id).or_insert_with(|| joints.clone());
+            self.crowd_poses.entry(*id).or_insert_with(|| joints.clone().into());
         }
     }
 
@@ -2217,7 +2263,12 @@ impl GameRt {
 
     /// [`Self::add_texture`] with the work done beforehand
     /// ([`prepare_texture`], on any thread).
-    pub fn add_prepared_texture(&mut self, id: u64, p: PreparedTexture) {
+    pub fn add_prepared_texture(&mut self, id: u64, mut p: PreparedTexture) {
+        // A burning candle on a flat card is its own light: lit like a leaf it
+        // came out black.
+        if crate::candles::holder(id) == Some(true) {
+            p.0.dense = p.0.mostly_solid();
+        }
         self.textures.entry(id).or_insert(p.0);
     }
 
@@ -2754,12 +2805,13 @@ impl GameRt {
         });
         // An area with real lights: only those (and its fires).
         let room = self.room_now();
-        if room.map(|a| a.area) != self.relight.map(|a| a.area) {
+        if room.map(|a| (a.area, a.sun)) != self.relight.map(|a| (a.area, a.sun)) {
             self.settings_changed = true;
             self.reset_history = true;
         }
         self.relight = room;
         super::relight::set_active(room.is_some() || dump::wanted());
+        super::relight::set_night(super::relight::new_sources() && room.is_some_and(|a| a.moonlit()));
         if let Some(a) = room {
             lights = self.room_lights(&a, eye);
             ambient = a.ambient;
@@ -2880,6 +2932,7 @@ impl GameRt {
             Some((pose, place))
         };
         let mut bank_calls: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut covered = std::collections::HashSet::with_capacity(self.covered.len());
         let mut skinned = if gpu_skin {
             Vec::new()
         } else {
@@ -3153,6 +3206,9 @@ impl GameRt {
                                     self.bank_pool.at(bk, pt).expect("placed")
                                 };
                                 bank_calls.push((draws.len() as u32, at.0, at.1, at.2));
+                                if pt {
+                                    covered.insert((d.part, d.mesh, 0));
+                                }
                                 let mut pad = [0.0; 40];
                                 if pt {
                                     pad = self.pt_pad(tex, false);
@@ -3272,6 +3328,9 @@ impl GameRt {
                             // (Without a texture layer it has no alpha to blend by.)
                             let blend = pt && blend_cut && pad[0] >= 0.0 && soft_hair_on();
                             model_calls.push(ModelCall { draw: draws.len() as u32, skinned: placed.map(|p| p.first_vertex), first, count: indices.len() as u32, blend });
+                            if pt && !blend {
+                                covered.insert((d.part, d.mesh, 0));
+                            }
                             self.cut_pad(&d.material, tex, &mut pad);
                             // A gate, a door: under real lights as light as
                             // the walls around it, not as people.
@@ -3383,7 +3442,7 @@ impl GameRt {
                                     continue;
                                 }
                                 let (_, rough, metal) = self.material(Some(id), true, false);
-                                stage_calls.push(StageCall { draw: draws.len() as u32, mesh: d.mesh, group: g, skip: 0, count });
+                                stage_calls.push(StageCall { draw: draws.len() as u32, mesh: d.mesh, group: g, skip: 0, count, laid: false });
                                 draws.push(PreDraw { model, params: [rough, metal, KIND_LEVEL, 0.0], maps: sided(self.maps.params(Some(self.game_id(id)), true), side), _pad: pad });
                                 continue;
                             }
@@ -3429,7 +3488,20 @@ impl GameRt {
                                 && !opaque_blend_old()
                                 && cutout_prepass_on()
                                 && tex.and_then(|id| self.textures.get(&id)).is_some_and(|t| t.dense);
-                            if !(matches!(m.blend, Blend::Opaque) || edges) || m.alpha_fail {
+                            // Peeling plaster, moss and dirt: a flat sheet with
+                            // holes laid on a wall. Path tracing takes its colour
+                            // over the wall's (left out, it kept the game's
+                            // light, in ragged patches); rays only see the wall.
+                            let laid = pt
+                                && !edges
+                                && !unseen
+                                && matches!(m.blend, Blend::Alpha)
+                                && m.tcc
+                                && !opaque_blend_old()
+                                && cutout_prepass_on()
+                                && span <= LAID_SHEET
+                                && m.alpha_ref.is_some_and(|r| tex.and_then(|id| self.textures.get(&id)).is_some_and(|t| t.min_alpha < r));
+                            if !(matches!(m.blend, Blend::Opaque) || edges || laid) || m.alpha_fail {
                                 continue;
                             }
                             let (pid, rough, metal) = self.material(tex, true, false);
@@ -3443,6 +3515,7 @@ impl GameRt {
                             let cutout = self.cut_pad(&m, tex, &mut pad) && !self.tuning.force_opaque;
                             if edges && cutout {
                                 pad[9] = 0.5;
+                                pad[11] = SOFT_EDGE;
                             }
                             // People that are part of the level, under real
                             // lights ([`people`]).
@@ -3450,7 +3523,11 @@ impl GameRt {
                             let figure = room.and(game_tex).and_then(super::people::figure);
                             // A flat card would only shade itself and the
                             // row behind it: rays pass it by.
-                            if !matches!(figure, Some(f) if !f.body) {
+                            if !laid && !matches!(figure, Some(f) if !f.body) {
+                                let mut transform = transform;
+                                if let (Some(a), Some(t)) = (room, game_tex) {
+                                    transform[7] -= super::relight::sunk(a.area, t);
+                                }
                                 self.scene.add_instance(RtInstance {
                                     transform,
                                     mask,
@@ -3479,11 +3556,14 @@ impl GameRt {
                                 }
                                 None => KIND_LEVEL,
                             };
+                            if pt && shaded == count && !laid {
+                                covered.insert((d.part, d.mesh, g as u32));
+                            }
                             for (skip, count, glows) in [(0, shaded, 0.0), (shaded, count - shaded, 1.0)] {
                                 if count == 0 {
                                     continue;
                                 }
-                                stage_calls.push(StageCall { draw: draws.len() as u32, mesh: d.mesh, group: g, skip, count });
+                                stage_calls.push(StageCall { draw: draws.len() as u32, mesh: d.mesh, group: g, skip, count, laid });
                                 draws.push(PreDraw {
                                     model,
                                     params: [rough, metal, kind, glows],
@@ -3498,6 +3578,7 @@ impl GameRt {
             }
         }
         draw_part_flush(&mut part_at);
+        self.covered = std::sync::Arc::new(covered);
         if let Some(l) = dumped {
             l.write(self.dynl.lights(), eye);
         }
@@ -3676,7 +3757,9 @@ impl GameRt {
         }
         let sst = self.scene.stats();
         st.instances = sst.instances;
+        st.joined = sst.joined;
         st.blas_builds = sst.blas_builds;
+        st.blas_updates = sst.blas_updates;
         st.materials = self.materials.len() as u32;
 
         if self.relight.is_some() {
@@ -4243,7 +4326,9 @@ impl GameRt {
         cpu_part(3, &mut lap);
         let sst = self.scene.stats();
         st.instances = sst.instances;
+        st.joined = sst.joined;
         st.blas_builds = sst.blas_builds;
+        st.blas_updates = sst.blas_updates;
         st.materials = self.materials.len() as u32;
 
         let tg = self.targets.as_ref().expect("made by collect");
@@ -4265,13 +4350,14 @@ impl GameRt {
                 .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
                 .collect();
             let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
-            for (k, &StageCall { mesh: key, group: g, skip, count, .. }) in stage_calls.iter().enumerate() {
-                let Some(vbuf) = stage_vbufs[k] else { continue };
-                let grp = &self.stages[&key].groups[g];
-                calls.push(Draw { binds: &binds[k], vertices: Some((vbuf, (grp.first + skip) as u64 * PT_VERTEX_SIZE)), indices: None, count });
-            }
             // Blended parts go last, in the game's order.
             let mut soft: Vec<Draw> = Vec::new();
+            for (k, &StageCall { mesh: key, group: g, skip, count, laid, .. }) in stage_calls.iter().enumerate() {
+                let Some(vbuf) = stage_vbufs[k] else { continue };
+                let grp = &self.stages[&key].groups[g];
+                let to = if laid { &mut soft } else { &mut calls };
+                to.push(Draw { binds: &binds[k], vertices: Some((vbuf, (grp.first + skip) as u64 * PT_VERTEX_SIZE)), indices: None, count });
+            }
             for (k, &ModelCall { skinned, first, count, blend, .. }) in model_calls.iter().enumerate() {
                 let (vertices, ibuf) = match skinned {
                     Some(v) => ((self.gskin.prepass(), v as u64 * PT_VERTEX_SIZE), self.gskin.indices()),
@@ -4433,6 +4519,26 @@ impl GameRt {
         Some(PtCamera { world_to_view, view_to_clip, reset: p.reset, jitter: p.jitter })
     }
 
+    /// Path tracing, step two, for Ray Reconstruction at the end of the
+    /// frame ([`super::rr_up`]) in place of [`Self::composite_pt`]: the
+    /// colour goes onto the game's picture still noisy, and `up` takes the
+    /// guides. The noisy colour lights the next frame's further bounces.
+    pub fn composite_pt_noisy(&mut self, gpu: &mut dyn RtGpu, target: &RtTarget, up: &mut super::rr_up::RrUp) -> bool {
+        let Some(o) = self.pt_outputs() else { return false };
+        let camera = self.pt_camera();
+        let (debug, jitter) = (std::mem::replace(&mut self.pt_debug, PT_VIEW_NOISY), self.pt.as_mut().map(|p| std::mem::take(&mut p.jitter)));
+        let done = self.composite_pt(gpu, target, Some(o.color));
+        self.pt_debug = debug;
+        if let (Some(p), Some(j)) = (self.pt.as_mut(), jitter) {
+            p.jitter = j;
+        }
+        let Some(tg) = self.targets.as_ref().filter(|_| done) else { return false };
+        gpu.timer("pt_composite");
+        up.capture(gpu, self.between.is_some(), target.color, tg.game_depth, tg.depth, PT_MATCH, &o, camera);
+        gpu.end_timer();
+        true
+    }
+
     /// The path tracer's own buffers (demodulated illumination, the final
     /// colour), for tools and tests.
     pub fn pt_view_outputs(&self) -> Option<ptm::PtViewOutputs> {
@@ -4474,9 +4580,10 @@ impl GameRt {
             3 => (o.normal_roughness, 2.0),
             4 => (p.motion, 3.0),
             5 => (o.final_color, 4.0),
+            PT_VIEW_NOISY => (o.final_color, 5.0),
             _ => (o.final_color, 0.0),
         };
-        let comp = PtComp { misc: [2e-3, 4e-6, self.pt_settings.exposure * self.relight.map_or(1.0, |r| r.gain()), mode], shift };
+        let comp = PtComp { misc: [PT_MATCH[0], PT_MATCH[1], self.pt_settings.exposure * self.relight.map_or(1.0, |r| r.gain()), mode], shift };
         gpu.write_buffer(p.comp_buf, 0, bytemuck::bytes_of(&comp));
         let t = |binding: u32, image: Image| Bind::new(0, binding, Res::Texture(image));
         let binds = [Bind::new(0, 0, uniform(p.comp_buf, PT_COMP_SIZE)), t(1, tg.game_depth), t(2, tg.depth), t(3, image)];

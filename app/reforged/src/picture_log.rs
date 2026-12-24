@@ -43,7 +43,13 @@ fn t0() -> Instant {
     *T0.get_or_init(Instant::now)
 }
 
-fn ms(t: Instant) -> f64 {
+/// Where the log's clock starts, for other logs on the same clock.
+pub fn epoch() -> Instant {
+    t0()
+}
+
+/// Milliseconds on the log's clock.
+pub fn ms(t: Instant) -> f64 {
     t.saturating_duration_since(t0()).as_secs_f64() * 1000.0
 }
 

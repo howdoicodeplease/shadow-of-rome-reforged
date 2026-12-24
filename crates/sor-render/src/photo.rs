@@ -471,7 +471,8 @@ impl Tonemap {
             // contrast (tuned on arena shots); ACES as it is.
             look: [0.0, 0.5, step, if curve == 2 { 1.0 } else { 1.25 }],
             misc: [self.fresh as u32 as f32, if curve == 2 { 1.0 } else { 1.12 }, fast, if cut { -1.0 } else { dt }],
-            at: [0.0, 0.0, sharpen, 0.0],
+            // w: how far up the exposure may go (EV): not at all at night.
+            at: [0.0, 0.0, sharpen, if sor_native::rt::relight::night() { 0.0 } else { 1.0 }],
             ..Default::default()
         };
         let ub = bytemuck::bytes_of(&u);

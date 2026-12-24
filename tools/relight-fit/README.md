@@ -13,7 +13,9 @@ Try a list without building: `SOR_RT_RELIGHT_FILE=list.txt`. `fire` lines are
 flames from the game's own light list. `lamp` lines are placed by the solver
 where the stored light needs a source, or by hand (`MORE` in `list.py`).
 At night outdoors `MOON` in `list.py` replaces the solver's sky and sun with a
-moon (`moon` line: as `sun`, with softer shadows) and a bluish sky.
+moon (`moon` line: as `sun`, with softer shadows) and a bluish sky. `NIGHT`
+(`dim` line) says how much of them is kept, `HIDDEN` where the solver's lamps
+(`hidden` lines) are left out; `SOR_RT_LIGHTS=before` ignores both.
 All of it brighter or darker: `BRIGHTNESS` in `rt/relight.rs`; one area: its
 `gain` line.
 

@@ -162,8 +162,9 @@ fn fs_adapt(i: VOut) -> @location(0) vec4<f32> {
     // about 8% linear), part of the way and within a stop either side: the
     // game's own lighting stays the artistic intent.
     // Darkening is held to half a stop (the game's bright scenes are meant
-    // bright; a dark room never goes darker than the game drew it).
-    let want = clamp(log2(0.08) - mean, -0.5, 1.0) * u.mode.y;
+    // bright; a dark room never goes darker than the game drew it). A
+    // moonlit place isn't lifted at all (u.at.w): it would look like dusk.
+    let want = clamp(log2(0.08) - mean, -0.5, u.at.w) * u.mode.y;
     let last = textureLoad(expo, vec2<i32>(0, 0), 0);
     let prev = last.r;
     let fresh = u.misc.x > 0.5 || !(abs(prev) < 16.0);

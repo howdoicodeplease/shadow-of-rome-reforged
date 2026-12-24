@@ -10,12 +10,12 @@ use std::path::Path;
 
 use sor_native::crowd::{self as cr, Texture};
 use sor_native::items::{Mat4, ModelMesh, ModelVertex};
-use sor_native::street::{Assets, Figure, Kind};
+use sor_native::street::{Assets, Figure, Kind, Skin};
 
 use crate::crowd::{append, atlas, onto_atlas};
 use crate::{hdmesh, model, oim, pack};
 
-/// The one texture every street person draws with.
+/// The one texture everyone further off draws with.
 pub const ATLAS_ID: u64 = 0xc20d_57ee_7000_0001;
 
 /// A model in IMAGE0 (file, group, id): the files that hold it, first found
@@ -70,7 +70,18 @@ struct Worn<'a> {
     on: Option<(usize, Mat4)>,
     /// Skin under clothes (bind pose): not drawn.
     hidden: fn([f32; 3]) -> bool,
+    /// The chest and shoulders drawn in this much: the coarse bodies' few
+    /// big triangles cut through the clothes over them.
+    sink: f32,
+    /// The alpha of its picture is no hole: how much skin shines, or what
+    /// is cut out of loose locks that share the picture with the head.
+    whole: bool,
 }
+
+/// In the key of a picture worn [`Worn::whole`] (it can be worn both ways).
+const WHOLE: u64 = 1 << 63;
+
+const SINK: f32 = 3.0;
 
 fn nothing(_: [f32; 3]) -> bool {
     false
@@ -91,37 +102,25 @@ fn under_dress(p: [f32; 3]) -> bool {
 }
 
 /// `m` without the triangles `drop` names (by centroid) and the vertices
-/// only they used.
+/// only they used. A group is one strip from its first vertex to its last:
+/// it runs on across the batches (`sor_native::reference`).
 fn cull(m: &ModelMesh, drop: fn([f32; 3]) -> bool) -> ModelMesh {
-    let mut out = ModelMesh::default();
-    let mut at = 0usize;
-    for &n in &m.batches {
-        let vs = &m.vertices[at..(at + n as usize).min(m.vertices.len())];
-        at += n as usize;
-        let shown = |i: usize| {
-            i >= 2 && vs[i].h & 0x800 == 0 && {
-                let c = [0, 1, 2].map(|k| (vs[i - 2].pos[k] + vs[i - 1].pos[k] + vs[i].pos[k]) / 3.0);
-                !drop(c)
-            }
-        };
-        let start = out.vertices.len();
-        for (i, v) in vs.iter().enumerate() {
-            let s = [i, i + 1, i + 2].map(|k| k < vs.len() && shown(k));
-            if s.iter().any(|&x| x) {
-                let mut v = *v;
-                if s[0] {
-                    v.h &= !0x800;
-                } else {
-                    v.h |= 0x800;
-                }
-                out.vertices.push(v);
-            }
+    let vs = &m.vertices;
+    let shown = |i: usize| {
+        i >= 2 && i < vs.len() && vs[i].h & 0x800 == 0 && {
+            let c = [0, 1, 2].map(|k| (vs[i - 2].pos[k] + vs[i - 1].pos[k] + vs[i].pos[k]) / 3.0);
+            !drop(c)
         }
-        let kept = out.vertices.len() - start;
-        if kept > 0 {
-            out.batches.push(kept as u32);
+    };
+    let mut out = ModelMesh::default();
+    for (i, v) in vs.iter().enumerate() {
+        if (i..i + 3).any(shown) {
+            let h = if shown(i) { v.h & !0x800 } else { v.h | 0x800 };
+            out.vertices.push(ModelVertex { h, ..*v });
         }
     }
+    let n = out.vertices.len() as u32;
+    out.batches = (0..n.div_ceil(24)).map(|k| (n - k * 24).min(24)).collect();
     out
 }
 
@@ -183,22 +182,63 @@ fn regions(parents: &[Option<usize>], bind: &[[f32; 3]], chest: usize, head: usi
         .collect()
 }
 
-/// How the arms hang: degrees down from the T-pose, elbow bend, for the left
-/// (+X) and right arm.
-type Arms = [(f32, f32, f32); 2];
+/// An arm, in degrees from the T-pose of the files: how far down, how far
+/// forward, the elbow's bend and how far it bends across the body (0:
+/// straight ahead).
+type Arm = (f32, f32, f32, f32);
 
-/// Joint matrices (bind space to posed) with the arms down.
-fn stand(m: &Loaded, rig: &cr::Rig, arms: &Arms) -> Vec<Mat4> {
+/// How someone stands: the left (+X) and right arm; each leg forward and its
+/// foot turned out; the upper body bent to one side.
+#[derive(Clone, Copy)]
+struct Stance {
+    arms: [Arm; 2],
+    legs: [(f32, f32); 2],
+    bend: f32,
+}
+
+const EASY: Stance = Stance { arms: [(83.0, 3.0, 16.0, 20.0), (81.0, -3.0, 22.0, 28.0)], legs: [(-3.0, 9.0), (4.0, 14.0)], bend: 1.5 };
+/// Hands clasped in front.
+const CLASPED: Stance = Stance { arms: [(82.0, 10.0, 62.0, 56.0), (80.0, 13.0, 64.0, 58.0)], legs: [(2.0, 11.0), (-2.0, 8.0)], bend: 0.0 };
+/// Arms folded.
+const FOLDED: Stance = Stance { arms: [(74.0, 22.0, 96.0, 74.0), (74.0, 28.0, 94.0, 66.0)], legs: [(5.0, 12.0), (-4.0, 10.0)], bend: -1.5 };
+/// A hand at the chin, the other arm under it.
+const THINKS: Stance = Stance { arms: [(76.0, 20.0, 92.0, 72.0), (72.0, 34.0, 128.0, 26.0)], legs: [(-4.0, 10.0), (3.0, 12.0)], bend: 1.0 };
+/// A hand on the hip.
+const HIP: Stance = Stance { arms: [(82.0, 2.0, 18.0, 24.0), (52.0, -16.0, 84.0, 92.0)], legs: [(6.0, 14.0), (-3.0, 8.0)], bend: -2.5 };
+/// One arm bent, holding the fold of a toga.
+const FOLD: Stance = Stance { arms: [(80.0, 4.0, 84.0, 34.0), (82.0, 0.0, 16.0, 22.0)], legs: [(4.0, 12.0), (-4.0, 10.0)], bend: 1.5 };
+/// The other way round, looser.
+const LOOSE: Stance = Stance { arms: [(80.0, -4.0, 26.0, 30.0), (83.0, 6.0, 12.0, 14.0)], legs: [(4.0, 13.0), (-4.0, 9.0)], bend: -1.5 };
+
+const MEN: [Stance; 8] = [EASY, FOLDED, LOOSE, CLASPED, EASY, HIP, LOOSE, THINKS];
+const SENATORS: [Stance; 4] = [FOLD, LOOSE, FOLD, EASY];
+const WOMEN: [Stance; 4] = [CLASPED, EASY, THINKS, LOOSE];
+
+/// Joint matrices (bind space to posed) of someone standing so.
+fn stand(m: &Loaded, rig: &cr::Rig, how: &Stance) -> Vec<Mat4> {
     let n = m.bind.len();
     let mut local = vec![cr::ident(); n];
     for (side, sign) in [(0usize, 1.0f32), (1, -1.0)] {
         let Some((upper, elbow)) = rig.arms[side] else { continue };
-        let (down, forward, bend) = arms[side];
-        let (down, forward, bend) = (down.to_radians(), forward.to_radians(), bend.to_radians());
-        // Down about Z, then the whole arm forward about X.
-        local[upper] = cr::mul(&cr::rot(0, -forward), &cr::rot(2, -sign * down));
+        let (down, forward, bend, across) = how.arms[side];
+        let [down, forward, bend, across] = [down, forward, bend, across].map(f32::to_radians);
+        // Turned about its length, down about Z, then the whole arm forward.
+        local[upper] = cr::mul(&cr::rot(0, -forward), &cr::mul(&cr::rot(2, -sign * down), &cr::rot(0, across)));
         // The forearm swings forward: about Y in the arm's T-pose.
         local[elbow] = cr::rot(1, -sign * bend);
+        // The leg: the hip joint is a child of the root, below it.
+        let hip = (0..n).find(|&j| m.parents[j] == Some(0) && m.bind[j][0] * sign > 5.0 && m.bind[j][1] < 0.0);
+        let Some(hip) = hip else { continue };
+        let (step, out) = how.legs[side];
+        local[hip] = cr::mul(&cr::rot(0, -step.to_radians()), &cr::rot(1, sign * out.to_radians()));
+        // The foot stays flat.
+        if let Some(foot) = (0..n).find(|&j| m.bind[j][1] < -90.0 && m.bind[j][0] * sign > 5.0) {
+            local[foot] = cr::rot(0, step.to_radians());
+        }
+    }
+    if let (Some(chest), Some(head)) = (rig.chest, rig.head) {
+        local[chest] = cr::rot(2, how.bend.to_radians());
+        local[head] = cr::rot(2, -how.bend.to_radians());
     }
     let mut world: Vec<Mat4> = Vec::with_capacity(n);
     for j in 0..n {
@@ -209,8 +249,9 @@ fn stand(m: &Loaded, rig: &cr::Rig, arms: &Arms) -> Vec<Mat4> {
     world.iter().zip(&m.bind).map(|(w, b)| cr::mul(w, &cr::translate(b.map(|x| -x)))).collect()
 }
 
-/// One figure's mesh (per picture) from what it is made of and wears.
-fn dress(pose: &[Mat4], region: &[u32], worn: &[Worn], textures: &mut Vec<Texture>) -> Vec<(ModelMesh, u64)> {
+/// One figure's mesh (per picture, by its key) from what it is made of and
+/// wears.
+fn dress(pose: &[Mat4], region: &[u32], worn: &[Worn], pictures: &mut Vec<Skin>) -> Vec<(ModelMesh, u64)> {
     let mut out: Vec<(ModelMesh, u64)> = Vec::new();
     for w in worn {
         for g in w.from.groups.iter().filter(|g| w.parts.contains(&g.part)) {
@@ -223,6 +264,9 @@ fn dress(pose: &[Mat4], region: &[u32], worn: &[Worn], textures: &mut Vec<Textur
             if m.vertices.is_empty() {
                 continue;
             }
+            for v in m.vertices.iter_mut().filter(|v| v.pos[1] > -50.0 && v.pos[1] < 42.0 && v.pos[0].abs() < 47.0) {
+                v.pos = [0, 1, 2].map(|k| v.pos[k] - v.normal[k] * w.sink);
+            }
             if let Some((joint, at)) = &w.on {
                 // Held: all of it on one joint of the body.
                 for v in &mut m.vertices {
@@ -234,12 +278,14 @@ fn dress(pose: &[Mat4], region: &[u32], worn: &[Worn], textures: &mut Vec<Textur
                 }
             }
             settle(&mut m, pose, region);
-            if !textures.iter().any(|t| t.id == img.id) {
-                textures.push(Texture { id: img.id, width: img.width, height: img.height, texels: img.texels.clone() });
+            let key = if w.whole { img.id ^ WHOLE } else { img.id };
+            if !pictures.iter().any(|p| p.key == key) {
+                let texture = Texture { id: img.id, width: img.width, height: img.height, texels: img.texels.clone() };
+                pictures.push(Skin { key, cut_out: !w.whole && texture.texels.iter().any(|t| t >> 24 < 0x40), texture });
             }
-            match out.iter_mut().find(|(_, id)| *id == img.id) {
+            match out.iter_mut().find(|(_, id)| *id == key) {
                 Some((a, _)) => append(a, &m),
-                None => out.push((m, img.id)),
+                None => out.push((m, key)),
             }
         }
     }
@@ -298,76 +344,85 @@ const WOMAN_HEADS: [(&[usize], &[usize]); 6] = [
 /// missing is left out.
 pub fn load(game: &Path) -> Assets {
     let mut packs = HashMap::new();
-    let mut textures: Vec<Texture> = Vec::new();
+    let mut pictures: Vec<Skin> = Vec::new();
     let mut raw: Vec<Raw> = Vec::new();
     let mut get = |s: &Source| read(game, s, &mut packs);
     let (tunic, toga, gown) = (get(&TUNIC), get(&TOGA), get(&DRESS));
-    // (down, forward, elbow bend) of each arm.
-    let calm: [Arms; 3] = [
-        [(76.0, 2.0, 14.0), (74.0, -3.0, 18.0)],
-        [(70.0, 6.0, 34.0), (77.0, 0.0, 10.0)],
-        [(78.0, -4.0, 8.0), (70.0, 8.0, 30.0)],
-    ];
     if let Some(b) = get(&MAN).and_then(prepare) {
-        // Tunics: every head, the five colours in turn; togas: half as many.
-        let wear = tunic.iter().map(|t| (t, Kind::Man, &[0usize][..], &[1usize][..], TUNICS.len(), under_tunic as fn([f32; 3]) -> bool));
-        let wear = wear.chain(toga.iter().map(|t| (t, Kind::Toga, &[0usize][..], &[1usize, 2][..], 5, under_toga as _)));
+        // Tunics: every head, the five colours in turn; togas: fewer.
+        let wear = tunic.iter().map(|t| (t, Kind::Man, &[0usize][..], &[1usize][..], 2 * TUNICS.len(), under_tunic as fn([f32; 3]) -> bool));
+        let wear = wear.chain(toga.iter().map(|t| (t, Kind::Toga, &[0usize][..], &[1usize, 2][..], 9, under_toga as _)));
         for (t, kind, hi, lo, count, hidden) in wear {
             let colours: &[usize] = if kind == Kind::Man { &TUNICS } else { &[0, 1, 2] };
             for k in 0..count {
                 let (hh, hl) = MAN_HEADS[(k + k / 6) % 6];
-                let pose = stand(&b.m, &b.rig, &calm[k % 3]);
-                let mut make = |body: usize, head: usize, cloth: &[usize]| {
+                let ways: &[Stance] = if kind == Kind::Man { &MEN } else { &SENATORS };
+                let pose = stand(&b.m, &b.rig, &ways[(k + k / 8) % ways.len()]);
+                let mut make = |body: usize, head: usize, cloth: &[usize], sink: f32| {
                     let worn = [
-                        Worn { from: &b.m, parts: &[body], palette: 0, on: None, hidden },
-                        Worn { from: &b.m, parts: &[head], palette: 0, on: None, hidden: nothing },
-                        Worn { from: t, parts: cloth, palette: colours[k % colours.len()], on: None, hidden: nothing },
+                        Worn { from: &b.m, parts: &[body], palette: 0, on: None, hidden, sink, whole: false },
+                        Worn { from: &b.m, parts: &[head], palette: 0, on: None, hidden: nothing, sink: 0.0, whole: true },
+                        Worn { from: t, parts: cloth, palette: colours[k % colours.len()], on: None, hidden: nothing, sink: 0.0, whole: false },
                     ];
-                    dress(&pose, &b.region, &worn, &mut textures)
+                    dress(&pose, &b.region, &worn, &mut pictures)
                 };
-                let (near, far) = (make(16, hh, hi), make(17, hl, lo));
+                let (near, far) = (make(16, hh, hi, 2.0), make(17, hl, lo, SINK));
                 raw.push(Raw { kind, near, far, hips: b.hips, neck: b.neck });
             }
         }
     }
     if let (Some(b), Some(t)) = (get(&WOMAN).and_then(prepare), &gown) {
-        for (k, (hh, hl)) in WOMAN_HEADS.iter().enumerate() {
-            let pose = stand(&b.m, &b.rig, &calm[k % 3]);
-            let mut make = |body: &[usize], head: &[usize], cloth: usize| {
+        for (k, (hh, hl)) in WOMAN_HEADS.iter().chain(&WOMAN_HEADS).enumerate() {
+            let pose = stand(&b.m, &b.rig, &WOMEN[k % 4]);
+            let mut make = |body: &[usize], head: &[usize], cloth: usize, sink: f32| {
                 let worn = [
-                    Worn { from: &b.m, parts: body, palette: 0, on: None, hidden: under_dress },
-                    Worn { from: &b.m, parts: head, palette: 0, on: None, hidden: nothing },
-                    Worn { from: t, parts: &[cloth], palette: GOWNS[k % GOWNS.len()], on: None, hidden: nothing },
+                    Worn { from: &b.m, parts: body, palette: 0, on: None, hidden: under_dress, sink, whole: false },
+                    // The first part is the head, the others are locks and ribbons.
+                    Worn { from: &b.m, parts: &head[..1], palette: 0, on: None, hidden: nothing, sink: 0.0, whole: true },
+                    Worn { from: &b.m, parts: &head[1..], palette: 0, on: None, hidden: nothing, sink: 0.0, whole: false },
+                    Worn { from: t, parts: &[cloth], palette: GOWNS[(k + k / 6) % GOWNS.len()], on: None, hidden: nothing, sink: 0.0, whole: false },
                 ];
-                dress(&pose, &b.region, &worn, &mut textures)
+                dress(&pose, &b.region, &worn, &mut pictures)
             };
-            let (near, far) = (make(&[0, 1, 2], hh, 0), make(&[37], hl, 0));
+            let (near, far) = (make(&[0, 1, 2], hh, 0, 1.2), make(&[37], hl, 0, SINK));
             raw.push(Raw { kind: Kind::Woman, near, far, hips: b.hips, neck: b.neck });
         }
     }
-    legionaries(&mut get, &mut raw, &mut textures);
+    legionaries(&mut get, &mut raw, &mut pictures);
 
     // One picture for everyone.
     let mut out = Assets::default();
     if raw.is_empty() {
         return out;
     }
-    let (mut big, at) = atlas(&textures);
+    // The shared picture has one rule for all: alpha below one half is a hole.
+    let plain: Vec<Texture> = pictures
+        .iter()
+        .map(|p| {
+            let mut t = Texture { id: p.key, ..p.texture.clone() };
+            if !p.cut_out {
+                t.texels.iter_mut().for_each(|x| *x = *x & 0xff_ffff | 0x80 << 24);
+            }
+            t
+        })
+        .collect();
+    let (mut big, at) = atlas(&plain);
     big.id = ATLAS_ID;
     for r in raw {
-        let mut near = onto_atlas(&r.near, &at, big.width, big.height);
+        let mut near: Vec<(u64, ModelMesh)> = r.near.into_iter().map(|(m, id)| (id, m)).collect();
         let mut far = onto_atlas(&r.far, &at, big.width, big.height);
-        let (lo, hi) = near.vertices.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v.pos[1]), b.max(v.pos[1])));
-        if near.vertices.is_empty() || far.vertices.is_empty() {
+        let (lo, hi) = near.iter().flat_map(|m| &m.1.vertices).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v.pos[1]), b.max(v.pos[1])));
+        if near.is_empty() || far.vertices.is_empty() {
             continue;
         }
-        for v in near.vertices.iter_mut().chain(&mut far.vertices) {
+        for v in near.iter_mut().flat_map(|m| &mut m.1.vertices).chain(&mut far.vertices) {
             v.pos[1] -= lo;
         }
         let up = |p: [f32; 3]| [p[0], p[1] - lo, p[2]];
         out.figures.push(Figure { kind: r.kind, near, far, height: hi - lo, hips: up(r.hips), neck: up(r.neck) });
     }
     out.texture = Some(big);
+    out.pictures = pictures;
     out
 }
 
@@ -397,14 +452,8 @@ fn spear(foot: [f32; 3], length: f32) -> (ModelMesh, Texture) {
 
 /// The legionaries: with shield and spear (the ranks on the temple steps),
 /// and with empty hands (the line in front of the townspeople).
-fn legionaries(get: &mut dyn FnMut(&Source) -> Option<Loaded>, raw: &mut Vec<Raw>, textures: &mut Vec<Texture>) {
-    let Some(mut b) = get(&LEGIONARY).and_then(prepare) else { return };
-    // The skin's alpha is how much it shines, not a cut-out.
-    for t in b.m.images.iter_mut().flat_map(|i| &mut i.texels) {
-        if t.to_le_bytes()[..3].iter().any(|&c| c >= 6) {
-            *t |= 0x80 << 24;
-        }
-    }
+fn legionaries(get: &mut dyn FnMut(&Source) -> Option<Loaded>, raw: &mut Vec<Raw>, pictures: &mut Vec<Skin>) {
+    let Some(b) = get(&LEGIONARY).and_then(prepare) else { return };
     let (helmet, shield) = (get(&HELMET), get(&SHIELD));
     let (head, chest) = (b.rig.head.unwrap_or(0), b.rig.chest.unwrap_or(0));
     let feet = b.m.groups.iter().flat_map(|g| g.mesh.vertices.iter()).map(|v| v.pos[1]).fold(f32::MAX, f32::min);
@@ -413,25 +462,25 @@ fn legionaries(get: &mut dyn FnMut(&Source) -> Option<Loaded>, raw: &mut Vec<Raw
     // its rim just off the ground.
     let upright: Mat4 = [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [14.0, feet + 68.0, 26.0, 1.0]];
     for (kind, arms) in [
-        (Kind::Shield, [(66.0, 14.0, 62.0), (62.0, 10.0, 74.0)]),
-        (Kind::Guard, [(68.0, 0.0, 22.0), (70.0, 3.0, 18.0)]),
+        (Kind::Shield, [(66.0, 14.0, 62.0, 0.0), (62.0, 10.0, 74.0, 0.0)]),
+        (Kind::Guard, [(76.0, 0.0, 22.0, 20.0), (77.0, 3.0, 18.0, 16.0)]),
     ] {
         for face in [3usize, 7] {
-            let pose = stand(&b.m, &b.rig, &arms);
+            let pose = stand(&b.m, &b.rig, &Stance { arms, legs: [(0.0, 6.0); 2], bend: 0.0 });
             let mut make = |parts: &[usize], hat_part: usize, board: usize| {
-                let mut worn = vec![Worn { from: &b.m, parts, palette: 0, on: None, hidden: nothing }];
+                let mut worn = vec![Worn { from: &b.m, parts, palette: 0, on: None, hidden: nothing, sink: 0.0, whole: true }];
                 if let Some(h) = &helmet {
-                    worn.push(Worn { from: h, parts: std::slice::from_ref(if hat_part == 0 { &0 } else { &2 }), palette: 0, on: Some((head, hat)), hidden: nothing });
+                    worn.push(Worn { from: h, parts: std::slice::from_ref(if hat_part == 0 { &0 } else { &2 }), palette: 0, on: Some((head, hat)), hidden: nothing, sink: 0.0, whole: false });
                 }
                 if let (Some(s), Kind::Shield) = (&shield, kind) {
-                    worn.push(Worn { from: s, parts: std::slice::from_ref(if board == 4 { &4 } else { &2 }), palette: 0, on: Some((chest, upright)), hidden: nothing });
+                    worn.push(Worn { from: s, parts: std::slice::from_ref(if board == 4 { &4 } else { &2 }), palette: 0, on: Some((chest, upright)), hidden: nothing, sink: 0.0, whole: false });
                 }
-                let mut out = dress(&pose, &b.region, &worn, textures);
+                let mut out = dress(&pose, &b.region, &worn, pictures);
                 if kind == Kind::Shield {
                     let (m, t) = spear([-38.0, feet, 26.0], 236.0);
                     out.push((m, t.id));
-                    if !textures.iter().any(|x| x.id == t.id) {
-                        textures.push(t);
+                    if !pictures.iter().any(|p| p.key == t.id) {
+                        pictures.push(Skin { key: t.id, cut_out: false, texture: t });
                     }
                 }
                 out
@@ -444,14 +493,34 @@ fn legionaries(get: &mut dyn FnMut(&Source) -> Option<Loaded>, raw: &mut Vec<Raw
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A group is one strip: triangles that reach over the end of a batch
+    /// of 24 are drawn like the others (people had holes all over).
+    #[test]
+    fn cut_skin_leaves_every_other_triangle() {
+        let v = |i: usize| ModelVertex { pos: [i as f32, 0.0, 0.0], h: if i < 2 || i == 40 || i == 41 { 0x81f } else { 0x1f }, ..Default::default() };
+        let m = ModelMesh { vertices: (0..60).map(v).collect(), batches: vec![24, 24, 12] };
+        let triangles = |m: &ModelMesh| -> Vec<[f32; 3]> { (2..m.vertices.len()).filter(|&i| m.vertices[i].h & 0x800 == 0).map(|i| [2, 1, 0].map(|k| m.vertices[i - k].pos[0])).collect() };
+        let all = cull(&m, nothing);
+        assert_eq!(triangles(&all), triangles(&m));
+        assert_eq!(triangles(&all).len(), 56);
+        let some = cull(&m, |c| c[0] > 9.5 && c[0] < 30.5);
+        assert_eq!(triangles(&some), triangles(&m).into_iter().filter(|t| !(t[1] > 9.5 && t[1] < 30.5)).collect::<Vec<_>>());
+        assert_eq!(some.batches.iter().sum::<u32>() as usize, some.vertices.len());
+    }
+
     /// With `SOR_TEST_GAME` (an installed game folder): every kind loads;
     /// `SOR_STREET_DUMP` (a folder): the figures and their picture as files.
     #[test]
     fn loads_street_people() {
         let Some(game) = std::env::var_os("SOR_TEST_GAME") else { return };
-        let a = super::load(std::path::Path::new(&game));
+        let a = load(std::path::Path::new(&game));
+        for p in &a.pictures {
+            eprintln!("{:016x} {}x{} holes {}", p.texture.id, p.texture.width, p.texture.height, p.cut_out);
+        }
         for f in &a.figures {
-            eprintln!("{:?} near {} far {} height {:.0}", f.kind, f.near.vertices.len(), f.far.vertices.len(), f.height);
+            eprintln!("{:?} near {} far {} height {:.0}", f.kind, f.near.iter().map(|m| m.1.vertices.len()).sum::<usize>(), f.far.vertices.len(), f.height);
         }
         if let Some(d) = std::env::var_os("SOR_STREET_DUMP") {
             let d = std::path::Path::new(&d);
@@ -460,21 +529,21 @@ mod tests {
             let mut b: Vec<u8> = [t.width, t.height].iter().flat_map(|x| x.to_le_bytes()).collect();
             b.extend(t.texels.iter().flat_map(|x| x.to_le_bytes()));
             std::fs::write(d.join("atlas.bin"), b).unwrap();
+            let textures: Vec<_> = a.pictures.iter().map(|p| Texture { id: p.key, ..p.texture.clone() }).collect();
+            let at = atlas(&textures).1;
             for (i, f) in a.figures.iter().enumerate() {
-                for (n, m) in [("near", &f.near), ("far", &f.far)] {
+                let near: Vec<_> = f.near.iter().map(|(id, m)| (m.clone(), *id)).collect();
+                let near = onto_atlas(&near, &at, t.width, t.height);
+                for (n, m) in [("near", &near), ("far", &f.far)] {
                     let mut b = Vec::new();
-                    let mut at = 0;
-                    for &c in &m.batches {
-                        for (k, v) in m.vertices[at..at + c as usize].iter().enumerate() {
-                            for x in v.pos {
-                                b.extend(x.to_le_bytes());
-                            }
-                            for x in v.uv {
-                                b.extend((x as f32 / 4096.0).to_le_bytes());
-                            }
-                            b.extend((if k < 2 || v.h & 0x800 != 0 { 0.0f32 } else { 1.0 }).to_le_bytes());
+                    for v in &m.vertices {
+                        for x in v.pos {
+                            b.extend(x.to_le_bytes());
                         }
-                        at += c as usize;
+                        for x in v.uv {
+                            b.extend((x as f32 / 4096.0).to_le_bytes());
+                        }
+                        b.extend((if v.h & 0x800 != 0 { 0.0f32 } else { 1.0 }).to_le_bytes());
                     }
                     std::fs::write(d.join(format!("{i:02}_{:?}_{n}.bin", f.kind)), b).unwrap();
                 }

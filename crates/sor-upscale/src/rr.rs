@@ -306,6 +306,9 @@ pub struct RrInputsVk {
     pub specular_hit_distance: Option<RrImageVk>,
     /// Optional: motion vectors of reflected objects (Rg16Float).
     pub specular_motion: Option<RrImageVk>,
+    /// Optional: `color` before anything transparent was drawn over it (the
+    /// same format).
+    pub color_before_transparency: Option<RrImageVk>,
     /// Denoised, upscaled result (Rgba16Float with `STORAGE` usage).
     pub output: RrImageVk,
     pub frame: RrFrame,
@@ -338,6 +341,7 @@ pub struct RrInputsDx12<'a> {
     pub motion: &'a ID3D12Resource,
     pub specular_hit_distance: Option<&'a ID3D12Resource>,
     pub specular_motion: Option<&'a ID3D12Resource>,
+    pub color_before_transparency: Option<&'a ID3D12Resource>,
     pub output: &'a ID3D12Resource,
     pub frame: RrFrame,
 }
@@ -895,6 +899,7 @@ mod real {
                 (name::GBUFFER_ROUGHNESS, i.roughness.as_ref().map(|r| resource_vk(r, false))),
                 (name::SPECULAR_HIT_DISTANCE, i.specular_hit_distance.as_ref().map(|r| resource_vk(r, false))),
                 (name::GBUFFER_SPECULAR_MVEC, i.specular_motion.as_ref().map(|r| resource_vk(r, false))),
+                (name::COLOR_BEFORE_TRANSPARENCY, i.color_before_transparency.as_ref().map(|r| resource_vk(r, false))),
             ];
             for n in ngx::RESOURCE_PARAMS {
                 set_ptr(p, n, std::ptr::null_mut());
@@ -1104,6 +1109,7 @@ mod real {
                 set_res(p, name::GBUFFER_ROUGHNESS, i.roughness);
                 set_res(p, name::SPECULAR_HIT_DISTANCE, i.specular_hit_distance);
                 set_res(p, name::GBUFFER_SPECULAR_MVEC, i.specular_motion);
+                set_res(p, name::COLOR_BEFORE_TRANSPARENCY, i.color_before_transparency);
                 let mut matrices = [i.frame.world_to_view, i.frame.view_to_clip];
                 set_frame(p, &i.frame, self.render, &mut matrices);
                 // SAFETY: `cmd` is live; the resources are borrowed for the

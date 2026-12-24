@@ -157,7 +157,7 @@ fn model_part(n: u32, x: f32, z: f32, m: Material) -> ModelDraw {
         part: PartKey { instance: 0x50_0000, part: n },
         mesh: MeshKey { addr: 0x10_0000, generation: 0 },
         program: ModelProgram::Base,
-        joints: vec![ID, j1],
+        joints: vec![ID, j1].into(),
         camera: Camera { wc, ws, offset: [2048.0 - 48.0, 2048.0 - 32.0], fog_scale: 0.0 },
         lights: ModelLights { lv, lc },
         alpha: 0x70 + n as u8,
@@ -1305,7 +1305,7 @@ fn vulkan_motion_vectors_like_wgpu() {
             .map(|d| {
                 let mut ws = d.camera.ws;
                 ws[3][0] -= 5.0;
-                (d.part, d.joints.clone(), ws)
+                (d.part, d.joints.to_vec(), ws)
             })
             .collect()
     };

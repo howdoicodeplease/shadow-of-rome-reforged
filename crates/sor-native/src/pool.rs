@@ -35,6 +35,27 @@ pub fn global() -> &'static Pool {
     POOL.get_or_init(|| Pool::new(std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 8)))
 }
 
+type LaterSlot<R> = Arc<Mutex<Option<Box<dyn FnOnce() -> R + Send>>>>;
+
+/// Work handed to the pool with [`Pool::later`].
+pub struct Later<R> {
+    /// The work, until someone takes it.
+    slot: LaterSlot<R>,
+    rx: Receiver<R>,
+}
+
+impl<R> Later<R> {
+    /// The result. Work no worker has begun yet is done here, so this never
+    /// waits for a busy pool to get to it. `None`: the work panicked.
+    pub fn get(self) -> Option<R> {
+        let work = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match work {
+            Some(work) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok(),
+            None => self.rx.recv().ok(),
+        }
+    }
+}
+
 impl Pool {
     /// A pool of `threads` workers (at least one).
     pub fn new(threads: usize) -> Pool {
@@ -111,6 +132,28 @@ impl Pool {
         Some(out)
     }
 
+    /// Starts `f(item)` on a worker while the caller goes on; the result is
+    /// asked for later ([`Later::get`]).
+    pub fn later<T, R, F>(&self, item: T, f: F) -> Later<R>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: FnOnce(T) -> R + Send + 'static,
+    {
+        let slot: LaterSlot<R> = Arc::new(Mutex::new(Some(Box::new(move || f(item)))));
+        let (rtx, rx) = channel();
+        let theirs = Arc::clone(&slot);
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = tx.send(Box::new(move || {
+            let work = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(work) = work {
+                // A panic drops `rtx`: the caller then gets `None`.
+                let _ = rtx.send(work());
+            }
+        }));
+        Later { slot, rx }
+    }
+
     /// `f` over `items` with the calling thread doing its share: workers and
     /// caller each take the next item not yet taken. When every worker is
     /// busy with someone else's jobs the caller simply does all of it, so
@@ -168,6 +211,31 @@ mod tests {
         });
         assert!(lost.is_none());
         assert_eq!(p.try_map(vec![1u8, 2, 3], 3, |x| x + 1), Some(vec![2, 3, 4]));
+    }
+
+    #[test]
+    fn later_gives_the_result_or_does_the_work_itself() {
+        let p = Pool::new(2);
+        let got: Vec<_> = (0..200u32).map(|x| p.later(x, |x| x * 3)).collect();
+        assert_eq!(got.into_iter().map(Later::get).collect::<Vec<_>>(), (0..200).map(|x| Some(x * 3)).collect::<Vec<_>>());
+        assert_eq!(p.later((), |()| -> u32 { panic!("test panic") }).get(), None);
+        // Every worker stuck: the work is done by whoever asks for it.
+        let (go, wait) = channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let stuck: Vec<_> = (0..2)
+            .map(|_| {
+                let wait = Arc::clone(&wait);
+                p.later((), move |()| {
+                    let _ = wait.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(p.later(7, |x| x + 1).get(), Some(8));
+        drop(go);
+        for s in stuck {
+            assert_eq!(s.get(), Some(()));
+        }
     }
 
     #[test]

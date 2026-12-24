@@ -265,6 +265,7 @@ where
             self.note_away(&ins);
             if let Some(m) = boot.machine() {
                 apply(m, &ins);
+                test_warp(m, f);
                 if let Some(cb) = self.before_frame.as_mut() {
                     cb(m, &ins, true);
                 }
@@ -475,6 +476,7 @@ where
                     self.note_away(&inputs);
                     if let Some(m) = boot.machine() {
                         apply(m, &inputs);
+                        test_warp(m, at);
                         if let Some(cb) = self.before_frame.as_mut() {
                             cb(m, &inputs, going_back && advances_left > 0);
                         }
@@ -506,6 +508,25 @@ where
         self.stats.resim += step.resim as u64;
         self.stats.max_resim = self.stats.max_resim.max(step.resim);
         Ok(step)
+    }
+}
+
+/// Tests: `SOR_NET_WARP=FRAME:AREA[:DOOR],..` (frame of the session, area in
+/// hex; the same on every PC) goes to those areas during an online game, as
+/// a door would.
+fn test_warp(m: &mut sor_machine::Machine, frame: i32) {
+    static LIST: std::sync::OnceLock<Vec<(i32, u16, u8)>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("SOR_NET_WARP").unwrap_or_default().split(',').filter_map(|v| {
+            let mut p = v.trim().split(':');
+            Some((p.next()?.parse().ok()?, u16::from_str_radix(p.next()?, 16).ok()?, p.next().and_then(|d| d.parse().ok()).unwrap_or(0)))
+        }).collect()
+    });
+    for &(at, area, door) in list {
+        if at == frame {
+            let ok = sor_machine::debug::warp(m, sor_machine::debug::Place { area, door, ..Default::default() });
+            println!("net test: frame {frame}: area {area:03x} {}", if ok { "asked" } else { "refused" });
+        }
     }
 }
 
@@ -639,6 +660,83 @@ mod tests {
                 ggrs::GgrsRequest::LoadGameState { .. } => panic!("nothing to go back for"),
             });
             assert_eq!((played, s.current_frame()), (1, f + 1));
+        }
+    }
+
+    /// Two ends of a line in memory.
+    #[derive(Clone)]
+    struct Line {
+        me: u8,
+        boxes: std::sync::Arc<[std::sync::Mutex<Vec<(u8, ggrs::Message)>>; 2]>,
+    }
+
+    impl ggrs::NonBlockingSocket<u8> for Line {
+        fn send_to(&mut self, msg: &ggrs::Message, to: &u8) {
+            self.boxes[*to as usize].lock().unwrap().push((self.me, msg.clone()));
+        }
+        fn receive_all_messages(&mut self) -> Vec<(u8, ggrs::Message)> {
+            std::mem::take(&mut *self.boxes[self.me as usize].lock().unwrap())
+        }
+    }
+
+    /// Plays one frame; how many were played, those again included.
+    fn one(s: &mut P2PSession<Cfg<u8>>, me: usize) -> usize {
+        s.poll_remote_clients();
+        s.events().for_each(drop);
+        s.add_local_input(me, NetInput::default()).unwrap();
+        let mut played = 0;
+        for r in s.advance_frame().unwrap() {
+            match r {
+                ggrs::GgrsRequest::AdvanceFrame { .. } => played += 1,
+                ggrs::GgrsRequest::SaveGameState { cell, frame } => cell.save(frame, None, None),
+                ggrs::GgrsRequest::LoadGameState { .. } => {}
+            }
+        }
+        played
+    }
+
+    /// A friend leaves some frames ahead, level, or behind. GGRS 0.13.0
+    /// panics where this PC has played just what the friend had sent.
+    #[test]
+    fn a_friend_may_leave_at_any_frame() {
+        for behind in -3i32..=5 {
+            let line = Line { me: 0, boxes: Default::default() };
+            let mut s: Vec<P2PSession<Cfg<u8>>> = (0..2u8)
+                .map(|me| {
+                    let mut b = ggrs::SessionBuilder::<Cfg<u8>>::new().with_num_players(2).unwrap();
+                    for k in 0..2u8 {
+                        let t = if k == me { ggrs::PlayerType::Local } else { ggrs::PlayerType::Remote(k) };
+                        b = b.add_player(t, k as usize).unwrap();
+                    }
+                    b.start_p2p_session(Line { me, ..line.clone() }).unwrap()
+                })
+                .collect();
+            for _ in 0..2000 {
+                s.iter_mut().for_each(|s| s.poll_remote_clients());
+                if s.iter().all(|s| s.current_state() == SessionState::Running) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let (at, theirs) = (20, 20 - behind);
+            while s[0].current_frame() < at || s[1].current_frame() < theirs {
+                for (me, end) in [(0, at), (1, theirs)] {
+                    if s[me].current_frame() < end {
+                        one(&mut s[me], me);
+                    }
+                }
+            }
+            s[1].poll_remote_clients();
+            s[0].poll_remote_clients();
+            let last = s[0].confirmed_frame().min(theirs - 1);
+            assert_eq!(last, (at - 1).min(theirs - 1));
+            s[0].disconnect_player(1).unwrap();
+            // The frames played without the friend's input again, and the next.
+            assert_eq!(one(&mut s[0], 0), behind.max(0) as usize + 1, "{behind} behind");
+            for _ in 0..20 {
+                assert_eq!(one(&mut s[0], 0), 1);
+            }
+            assert_eq!(s[0].current_frame(), at + 21);
         }
     }
 }

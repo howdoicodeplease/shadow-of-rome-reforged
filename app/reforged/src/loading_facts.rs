@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 
 use crate::ui::{rgb, Canvas, Face, Fonts, Rgba};
 
-/// The folder (under the game folder) the pictures come from.
-pub const FOLDER: &str = "mods/loading-pictures";
+/// The folder (under the mods folder) the pictures come from.
+pub const FOLDER: &str = "loading-pictures";
 
 /// A load must last this long before the card shows (an area change
 /// takes well under this: the last picture stays up instead).
@@ -167,8 +167,8 @@ pub struct LoadingCard {
 }
 
 impl LoadingCard {
-    pub fn new(game_dir: &Path) -> LoadingCard {
-        let pics = find_pictures(&game_dir.join(FOLDER));
+    pub fn new() -> LoadingCard {
+        let pics = find_pictures(&crate::char_import::mods_path(FOLDER));
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -602,7 +602,7 @@ mod tests {
     /// fades it out once the load ends; a short load shows nothing.
     #[test]
     fn card_shows_only_for_long_loads() {
-        let mut c = LoadingCard::new(Path::new("/nonexistent"));
+        let mut c = LoadingCard::new();
         let (w, h) = (64, 36);
         let step = |c: &mut LoadingCard, l: Option<&'static str>, ms: u64| {
             for _ in 0..ms / 10 {
@@ -623,7 +623,7 @@ mod tests {
         assert_eq!(c.alpha(), 0.0);
         assert_ne!(c.fact, first, "the next load gets another fact");
         // A stuck loading signal: hidden after MAX_SHOWN, until it drops.
-        let mut stuck = LoadingCard::new(Path::new("/nonexistent"));
+        let mut stuck = LoadingCard::new();
         step(&mut stuck, None, 300);
         step(&mut stuck, Some("Loading"), 2300);
         assert!(stuck.alpha() > 0.9);
@@ -633,7 +633,7 @@ mod tests {
         step(&mut stuck, None, 50);
         assert!(!stuck.expired);
         // Off: never shown.
-        let mut off = LoadingCard::new(Path::new("/nonexistent"));
+        let mut off = LoadingCard::new();
         for _ in 0..100 {
             std::thread::sleep(Duration::from_millis(10));
             off.update(false, Some("Loading"), true, w, h);
@@ -648,18 +648,18 @@ mod tests {
         let Some(out) = std::env::var_os("SOR_LOADING_SHOTS") else { return };
         let out = PathBuf::from(out);
         std::fs::create_dir_all(&out).unwrap();
-        let dir = std::env::var_os("SOR_LOADING_PICTURES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(FOLDER));
+        let dir = std::env::var_os("SOR_LOADING_PICTURES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("mods").join(FOLDER));
         let pics = find_pictures(&dir);
         let (w, h) = std::env::var("SOR_LOADING_SIZE")
             .ok()
             .and_then(|s| s.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))))
             .unwrap_or((1920u32, 1080u32));
-        let card = LoadingCard { pics, ..LoadingCard::new(Path::new("/nonexistent")) };
+        let card = LoadingCard { pics, ..LoadingCard::new() };
         let f = Fonts::new();
         for i in 0..FACTS.len() {
             let job = Job { fact: i, pic: card.picture_for(i), w, h };
             let c = paint_card(&f, &job);
-            let mut lc = LoadingCard { label: "Loading", dots: 2, ..LoadingCard::new(Path::new("/nonexistent")) };
+            let mut lc = LoadingCard { label: "Loading", dots: 2, ..LoadingCard::new() };
             let mut px = c.straight();
             if let Some((l, x, y)) = lc.paint_label(w, h) {
                 let lp = l.straight();

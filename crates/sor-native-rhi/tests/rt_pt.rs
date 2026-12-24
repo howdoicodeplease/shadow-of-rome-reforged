@@ -120,7 +120,7 @@ fn model_set(mesh: MeshKey, cam: Camera, lights: ModelLights, tex: u64) -> Model
             part: PartKey { instance: 2, part: 0 },
             mesh,
             program: ModelProgram::World,
-            joints: vec![IDENTITY; 2],
+            joints: vec![IDENTITY; 2].into(),
             camera: cam,
             lights,
             alpha: 0x80,
@@ -681,7 +681,7 @@ fn motion_vectors_follow_a_moving_model() {
         m[3][0] = dx * k as f32;
         // Base: skinned on joint 0 (World ignores the joints).
         models.draws[0].program = ModelProgram::Base;
-        models.draws[0].joints = vec![m; 2];
+        models.draws[0].joints = vec![m; 2].into();
         f.reset(&mut gpu);
         rt.add_stage(&a.stage);
         rt.add_models(&models);
@@ -736,7 +736,11 @@ fn ray_reconstruction_unavailable_falls_back() {
     let mut host = new_rt(&mut gpu, &a);
     host.set_path_tracing(true);
     let mut den = PtDenoiser::new();
+    let blue = plain.pt_settings.blue_noise;
     for frame in 0..6 {
+        // The first picture gets plain random samples, as for Ray
+        // Reconstruction: that it is missing is only known after it.
+        plain.pt_settings.blue_noise = blue && frame > 0;
         f.reset(&mut gpu);
         plain.add_stage(&a.stage);
         plain.add_models(&a.models);

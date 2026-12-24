@@ -903,7 +903,16 @@ impl CoopHooks {
         let mut have = vec![g.read_u16(PL_ENTRY) & 0xff];
         for slot in 1..want.min(4) as u32 {
             let row = PL_ENTRY + PL_ENTRY_SIZE * slot;
-            let Some(id) = chars[slot as usize] else { continue };
+            let Some(id) = chars[slot as usize] else {
+                // Nobody picked: what the game has in the row, unless this
+                // level has no such model (joining an Octavianus level, whose
+                // rows still say Agrippa, never came back from sizing it).
+                let (own, now) = (g.read_u16(PL_ENTRY), g.read_u16(row));
+                if now != own && !mdr_has(g, 0, now as u8) && mdr_has(g, 0, own as u8) {
+                    g.write_u16(row, own);
+                }
+                continue;
+            };
             if have.contains(&id) || mdr_has(g, 0, id as u8) {
                 g.write_u16(row, id);
                 continue;

@@ -39,6 +39,75 @@ pub(super) struct Sheet {
     groups: &'static [Group],
 }
 
+/// Most texels the end of a letter's outline has outside its area.
+const OUTLINE_END: usize = 16;
+
+impl Sheet {
+    /// Clears what enlarging spread from the old letters into the empty
+    /// texels around their areas. The sprites reach a texel or two past the
+    /// areas, so it showed as thin lines beside and under the new letters
+    /// ("Talk", "Open").
+    fn clear_fringe(&self, t: &Texture, out: &mut [u32]) {
+        let (w, h) = (t.width as usize, t.height as usize);
+        let mut letters = vec![false; w * h];
+        for (x0, y0, x1, y1) in self.groups.iter().map(|g| g.area) {
+            for y in y0 as usize..(y1 as usize).min(h) {
+                letters[y * w + x0 as usize..y * w + (x1 as usize).min(w)].fill(true);
+            }
+        }
+        let s = SCALE as usize;
+        let mut ends = Vec::new();
+        let around = |n: usize| {
+            let (x, y) = (n % w, n / w);
+            (y.saturating_sub(1)..(y + 2).min(h)).flat_map(move |ny| (x.saturating_sub(1)..(x + 2).min(w)).map(move |nx| ny * w + nx))
+        };
+        let drawn = |n: usize| t.texels[n] >> 24 != 0;
+        // A few dark texels hanging off an area with nothing light among
+        // them are the end of a letter's outline, not a picture of their own.
+        let mut seen = letters.clone();
+        for start in 0..w * h {
+            if seen[start] || !drawn(start) {
+                continue;
+            }
+            seen[start] = true;
+            let (mut piece, mut i) = (vec![start], 0);
+            while i < piece.len() {
+                for n in around(piece[i]).filter(|&n| drawn(n)) {
+                    if !std::mem::replace(&mut seen[n], true) {
+                        piece.push(n);
+                    }
+                }
+                i += 1;
+            }
+            let dark = |c: u32| [c, c >> 8, c >> 16].iter().all(|v| v & 0xff < 48);
+            if piece.len() <= OUTLINE_END && piece.iter().all(|&n| dark(t.texels[n])) && piece.iter().any(|&n| around(n).any(|m| letters[m] && drawn(m))) {
+                ends.extend(piece);
+            }
+        }
+        for n in ends {
+            letters[n] = true;
+            for row in (n / w) * s..(n / w + 1) * s {
+                out[(row * w + n % w) * s..(row * w + n % w + 1) * s].fill(0);
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                if letters[y * w + x] || drawn(y * w + x) {
+                    continue;
+                }
+                // Next to a letter, and to nothing else that is drawn.
+                let by_letter = around(y * w + x).any(|n| letters[n]);
+                let by_art = around(y * w + x).any(|n| !letters[n] && drawn(n));
+                if by_letter && !by_art {
+                    for row in y * s..(y + 1) * s {
+                        out[row * w * s + x * s..row * w * s + (x + 1) * s].fill(0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A digit: its 16x24 cell (cells run 1 to 5, then 6 to 0, from (48, 128))
 /// and its fill box.
 const fn digit(cell: u32, glyph: &'static [(u32, u32, u32, u32, char)]) -> Group {
@@ -337,6 +406,7 @@ impl HudSwap {
     pub(crate) fn paint_over(t: &Texture, out: &mut [u32]) {
         let Some(sheet) = Self::recognise(t) else { return };
         let swap = Self::new();
+        sheet.clear_fringe(t, out);
         for g in sheet.groups {
             swap.group(t, out, t.width * SCALE, t.height * SCALE, g);
         }
@@ -347,6 +417,7 @@ impl HudSwap {
         let s = SCALE;
         let (w, h) = (t.width * s, t.height * s);
         let mut out = upscale_bilinear(t, s);
+        sheet.clear_fringe(t, &mut out);
         for g in sheet.groups {
             self.group(t, &mut out, w, h, g);
         }
@@ -525,6 +596,23 @@ mod tests {
             })
         };
         assert!(HudSwap::recognise(&picture(|x, y| if boxes(x, y) { 0x80ff_ffff } else { 0 })).is_some());
+    }
+
+    #[test]
+    fn nothing_of_the_old_letters_is_left_around_the_new() {
+        // Each area solid to its edges, as the game's outlines are.
+        let areas = |x: u32, y: u32| SALVOS.groups.iter().any(|g| (g.area.0..g.area.2).contains(&x) && (g.area.1..g.area.3).contains(&y));
+        // Something else drawn three texels off "Salvos!".
+        let art = |x: u32, y: u32| x == 164 && (30..50).contains(&y);
+        let t = picture(|x, y| if areas(x, y) || art(x, y) { 0x80ff_ffff } else { 0 });
+        let mut out = upscale_bilinear(&t, SCALE);
+        let before = out.clone();
+        SALVOS.clear_fringe(&t, &mut out);
+        let at = |v: &[u32], x: u32, y: u32| v[((y * SCALE + 4) * 256 * SCALE + x * SCALE + SCALE - 1) as usize];
+        assert_ne!(at(&before, 167, 40), 0, "enlarging spreads the letter");
+        assert_eq!(at(&out, 167, 40), 0);
+        assert_eq!(at(&out, 163, 40), at(&before, 163, 40), "other pictures keep their edges");
+        assert_eq!(at(&out, 200, 40), at(&before, 200, 40));
     }
 
     /// Redraws a dumped sheet for checking by eye: SOR_HUD_SHEET = raw

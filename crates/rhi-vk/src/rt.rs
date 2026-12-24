@@ -141,6 +141,9 @@ pub struct Build {
     pub ty: vk::AccelerationStructureTypeKHR,
     pub flags: vk::BuildAccelerationStructureFlagsKHR,
     pub dst: vk::AccelerationStructureKHR,
+    /// Update `dst` in place (built before with `ALLOW_UPDATE` from the same
+    /// triangles) instead of building it from scratch.
+    pub update: bool,
     pub geometry: vk::AccelerationStructureGeometryKHR<'static>,
     pub primitives: u32,
     /// Scratch address (aligned to `scratch_align`, with the build's
@@ -178,20 +181,32 @@ impl Rt {
         geometry: &vk::AccelerationStructureGeometryKHR,
         max_primitives: u32,
     ) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
-        let geoms = std::slice::from_ref(geometry);
+        self.sizes_of(ty, flags, std::slice::from_ref(geometry), &[max_primitives])
+    }
+
+    /// [`Rt::sizes`] of several geometries in one structure, with each
+    /// one's most primitives.
+    pub fn sizes_of(
+        &self,
+        ty: vk::AccelerationStructureTypeKHR,
+        flags: vk::BuildAccelerationStructureFlagsKHR,
+        geoms: &[vk::AccelerationStructureGeometryKHR],
+        max_primitives: &[u32],
+    ) -> vk::AccelerationStructureBuildSizesInfoKHR<'static> {
+        assert_eq!(geoms.len(), max_primitives.len());
         let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(ty)
             .flags(flags)
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
             .geometries(geoms);
         let mut out = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        // SAFETY: the info and its geometry live through the call; one
-        // primitive count for the one geometry.
+        // SAFETY: the info and its geometries live through the call; one
+        // primitive count for each geometry (checked above).
         unsafe {
             self.loader.get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
                 &info,
-                &[max_primitives],
+                max_primitives,
                 &mut out,
             )
         };
@@ -241,7 +256,33 @@ impl Rt {
         })
     }
 
-    /// Records the builds (from scratch, all in one command; they must not
+    /// Records the build of one bottom-level structure over several
+    /// geometries, from scratch; `primitives` has each one's triangles.
+    pub fn cmd_build_geometries(
+        &self,
+        cb: vk::CommandBuffer,
+        flags: vk::BuildAccelerationStructureFlagsKHR,
+        dst: vk::AccelerationStructureKHR,
+        geometries: &[vk::AccelerationStructureGeometryKHR],
+        primitives: &[u32],
+        scratch: vk::DeviceAddress,
+    ) {
+        assert_eq!(geometries.len(), primitives.len());
+        let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+            .flags(flags)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .dst_acceleration_structure(dst)
+            .geometries(geometries)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch });
+        let ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR> =
+            primitives.iter().map(|&n| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(n)).collect();
+        // SAFETY: as for `cmd_build`; one range for each geometry (checked
+        // above).
+        unsafe { self.loader.cmd_build_acceleration_structures(cb, &[info], &[&ranges]) };
+    }
+
+    /// Records the builds (all in one command; they must not
     /// share scratch memory or depend on each other).
     pub fn cmd_build(&self, cb: vk::CommandBuffer, builds: &[Build]) {
         if builds.is_empty() {
@@ -253,7 +294,8 @@ impl Rt {
                 vk::AccelerationStructureBuildGeometryInfoKHR::default()
                     .ty(b.ty)
                     .flags(b.flags)
-                    .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                    .mode(if b.update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD })
+                    .src_acceleration_structure(if b.update { b.dst } else { vk::AccelerationStructureKHR::null() })
                     .dst_acceleration_structure(b.dst)
                     .geometries(std::slice::from_ref(&b.geometry))
                     .scratch_data(vk::DeviceOrHostAddressKHR { device_address: b.scratch })

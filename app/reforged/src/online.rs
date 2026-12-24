@@ -485,6 +485,13 @@ impl Online {
         !self.playing() && !self.regroup && self.config.is_none()
     }
 
+    /// The game in memory is (or is about to be) the one everyone shares:
+    /// nothing in it may depend on this PC alone. (A new game the host is
+    /// still making ready counts too.)
+    pub fn shared(&self) -> bool {
+        self.config.is_some() || !matches!(self.phase, Phase::Connecting(_) | Phase::Lobby)
+    }
+
     /// A seat's name (by player number).
     fn seat_name(&self, k: usize) -> String {
         self.lobby.seats.get(k).and_then(|s| s.as_ref()).map(|s| s.name.clone()).unwrap_or_else(|| format!("Player {}", k + 1))

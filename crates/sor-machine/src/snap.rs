@@ -277,9 +277,12 @@ impl Boot {
     /// memory page by page.
     pub fn snapshot_into(&mut self, mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
         let chains = self.parked_chains()?;
-        let m = self.m.as_deref().ok_or("machine not at the host")?;
+        let m = self.m.as_deref_mut().ok_or("machine not at the host")?;
         let t0 = std::time::Instant::now();
         buf.clear();
+        // With the messages' own words: the file may be loaded with another
+        // device in use.
+        let words = crate::pcterms::own_text(m);
         let mut w = Writer { buf };
         w.buf.extend_from_slice(MAGIC);
         w.u32(VERSION);
@@ -296,6 +299,7 @@ impl Boot {
         for t in m.timers {
             w.u32(t);
         }
+        crate::pcterms::put_back(m, words);
         let a0 = w.buf.len(); let t1 = t0.elapsed();
         m.plat.save_state(&mut w);
         let a1 = w.buf.len(); let t2 = t0.elapsed();
@@ -415,6 +419,7 @@ impl Boot {
         m.difficulty_unsettled = false;
         m.pc_save.clear_transient();
         crate::vram_tex::reset_to(textures);
+        crate::pcterms::rescan(m);
         self.frames = frames;
         let tr = t0.elapsed();
 

@@ -14,6 +14,7 @@
 
 pub mod float;
 pub mod int;
+pub mod matrix;
 pub mod vu0;
 
 pub use float::Ps2F32;

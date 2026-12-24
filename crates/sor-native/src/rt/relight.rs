@@ -110,6 +110,17 @@ pub struct AreaLight {
     pub gain: f32,
 }
 
+/// Ground slabs that float over the ground below with no side face: area,
+/// texture and how far (game units). Rays meet them that much lower, or the
+/// strip one sees under their edge gets no light at all: a black line along
+/// every path of the Senate's front garden.
+const FLOATING: &[(u16, u64, f32)] = &[(0xe1, 0xef86_5ddc_60e5_9a6a, 5.3)];
+
+/// How much lower rays meet the level's parts with `texture` in `area`.
+pub fn sunk(area: u16, texture: u64) -> f32 {
+    FLOATING.iter().find(|f| f.0 == area && f.1 == texture).map_or(0.0, |f| f.2)
+}
+
 const CORRIDOR_SKY: [f32; 3] = [10.0, 10.8, 12.0];
 
 /// The corridor's windows are alike: 60 x 80, 200 apart, in its far wall.
@@ -142,7 +153,7 @@ pub const AREAS: &[AreaLight] = &[
                 center: [225.0, 130.0, -420.0],
                 facing: [0.0, 0.0, 1.0],
                 half: [120.0, 120.0],
-                sky: [9.0, 8.8, 8.1],
+                sky: [2.4, 2.35, 2.2],
             },
             corridor_window(650.0),
             corridor_window(850.0),
@@ -154,7 +165,10 @@ pub const AREAS: &[AreaLight] = &[
             corridor_window(1450.0),
             corridor_window(-150.0),
         ],
-        lamps: &[],
+        // The stairs down behind the doorway in the cell's side wall: no window
+        // reaches them, and the doorway was a black hole. As dim as the game
+        // had them.
+        lamps: &[Lamp { pos: [-125.0, 120.0, 0.0], range: 500.0, radius: 20.0, color: [0.10, 0.10, 0.09], fire: false }],
         // The gate's bars, painted on the floor in front of it.
         painted: &[0xf0b8_9785_dd4f_8d24],
         glow: &[],
@@ -235,6 +249,18 @@ pub fn set_active(on: bool) {
     ACTIVE.store(on, Ordering::Relaxed);
 }
 
+static NIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The level drawn now is moonlit: a dark picture is meant dark, so auto
+/// exposure doesn't lift it.
+pub fn night() -> bool {
+    active() && NIGHT.load(Ordering::Relaxed)
+}
+
+pub fn set_night(on: bool) {
+    NIGHT.store(on, Ordering::Relaxed);
+}
+
 /// Whether texture `id` is a painted shadow that real light replaces now.
 pub fn painted_shadow(id: u64) -> bool {
     active() && AREAS.iter().any(|a| a.painted.contains(&id))
@@ -255,12 +281,32 @@ pub fn find(area: u16) -> Option<AreaLight> {
     AREAS.iter().chain(listed()).find(|a| a.area == area).copied()
 }
 
+static NEW: AtomicBool = AtomicBool::new(true);
+
+/// F1 "Light sources": New lights a place only from what can be seen there
+/// and everyone in it alike; Before is how it was until Dec 23 2026.
+/// `SOR_RT_LIGHTS=new|before` overrides.
+pub fn new_sources() -> bool {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    ENV.get_or_init(|| match std::env::var("SOR_RT_LIGHTS").ok()?.trim() {
+        "new" | "1" => Some(true),
+        "before" | "0" => Some(false),
+        _ => None,
+    })
+    .unwrap_or_else(|| NEW.load(Ordering::Relaxed))
+}
+
+pub fn set_new_sources(on: bool) {
+    NEW.store(on, Ordering::Relaxed);
+}
+
 /// The areas of `relight_areas.txt`.
 fn listed() -> &'static [AreaLight] {
-    static LIST: OnceLock<Vec<AreaLight>> = OnceLock::new();
-    LIST.get_or_init(|| {
+    static LISTS: [OnceLock<Vec<AreaLight>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let new = new_sources();
+    LISTS[usize::from(new)].get_or_init(|| {
         let other = std::env::var("SOR_RT_RELIGHT_FILE").ok().and_then(|f| std::fs::read_to_string(f).ok());
-        parse(other.as_deref().unwrap_or(include_str!("relight_areas.txt")))
+        parse(other.as_deref().unwrap_or(include_str!("relight_areas.txt")), new)
     })
 }
 
@@ -270,13 +316,17 @@ fn listed() -> &'static [AreaLight] {
 /// and `lamp` lines (place, range, radius, colour).
 /// `mirror`: height of a polished floor over an upside-down copy of the room,
 /// then its texture ids; lamps under it lit only the copy and are left out.
+/// `dim`: how much of the moon, the sky, the fires and the ambient the new
+/// light sources keep; `hidden`: a lamp where nothing glows, which they leave
+/// out (before: a `lamp`).
 /// `like NEW OLD`: area NEW is the same place as OLD, with the same light.
 /// The process keeps the list for good, so the lamps are leaked.
-fn parse(text: &str) -> Vec<AreaLight> {
+fn parse(text: &str, new_sources: bool) -> Vec<AreaLight> {
     let ids = |words: &str| -> &'static [u64] { Box::leak(words.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect()) };
     let mut out: Vec<(AreaLight, Vec<Lamp>)> = Vec::new();
     // Height of the area's `mirror` floor, once read.
     let mut under = f32::MIN;
+    let mut dim = [1.0f32; 4];
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
         let Some((key, rest)) = line.split_once(' ') else { continue };
@@ -285,7 +335,7 @@ fn parse(text: &str) -> Vec<AreaLight> {
             let Ok(area) = u16::from_str_radix(no, 16) else { continue };
             let name: &'static str = Box::leak(name.trim().to_string().into_boxed_str());
             out.push((AreaLight { area, name, ..NO_LIGHT }, Vec::new()));
-            under = f32::MIN;
+            (under, dim) = (f32::MIN, [1.0; 4]);
             continue;
         }
         if key == "like" {
@@ -303,10 +353,14 @@ fn parse(text: &str) -> Vec<AreaLight> {
         let at = |i: usize| [v[i], v[i + 1], v[i + 2]];
         match (key, v.len()) {
             ("box", 6) => (a.lo, a.hi) = (at(0), at(3)),
-            ("sky", 3) => a.sky = at(0),
+            ("dim", 4) if new_sources => {
+                dim = [v[0], v[1], v[2], v[3]];
+                a.ambient = a.ambient.map(|c| c * dim[3]);
+            }
+            ("sky", 3) => a.sky = at(0).map(|c| c * dim[1]),
             ("sun" | "moon", 6) => {
                 a.to_sun = crate::pbr::normalize(at(0));
-                a.sun = at(3);
+                a.sun = at(3).map(|c| c * dim[0]);
                 a.sun_size = if key == "moon" { MOON_SIZE } else { SUN_SIZE };
             }
             ("glow", _) => a.glow = ids(rest),
@@ -320,7 +374,10 @@ fn parse(text: &str) -> Vec<AreaLight> {
             ("paint", _) => a.paint = rest == "1",
             ("ambient", 3) => a.ambient = at(0),
             ("gain", 1) => a.gain = v[0],
-            ("fire" | "lamp", 8) if v[1] > under => lamps.push(Lamp { pos: at(0), range: v[3], radius: v[4], color: at(5), fire: key == "fire" }),
+            ("fire" | "lamp" | "hidden", 8) if v[1] > under && !(new_sources && key == "hidden") => {
+                let k = if key == "fire" { dim[2] } else { 1.0 };
+                lamps.push(Lamp { pos: at(0), range: v[3], radius: v[4], color: at(5).map(|c| c * k), fire: key == "fire" });
+            }
             _ => {}
         }
     }
@@ -484,6 +541,11 @@ impl AreaLight {
             }
         }
         v
+    }
+
+    /// Lit by the moon.
+    pub fn moonlit(&self) -> bool {
+        self.sun_size == MOON_SIZE
     }
 
     pub fn gain(&self) -> f32 {
@@ -721,7 +783,7 @@ mod tests {
 
     #[test]
     fn the_list_reads_back() {
-        let l = parse("area e9 Library # note\nbox -1 -2 -3 4 5 6\nsky 0 0 0\nfire 0 1 2 400 18 1 .8 .5\nlike ee e9\nlike 78 70\n");
+        let l = parse("area e9 Library # note\nbox -1 -2 -3 4 5 6\nsky 0 0 0\nfire 0 1 2 400 18 1 .8 .5\nlike ee e9\nlike 78 70\n", true);
         assert_eq!(l.len(), 3);
         assert_eq!((l[0].area, l[0].name, l[0].hi, l[0].lamps.len()), (0xe9, "Library", [4.0, 5.0, 6.0], 1));
         assert_eq!((l[1].area, l[1].lamps), (0xee, l[0].lamps));
@@ -730,7 +792,7 @@ mod tests {
 
     #[test]
     fn lamps_under_a_mirror_floor_are_left_out() {
-        let l = parse("area ef\nlamp 0 100 0 800 30 1 1 1\nmirror 189 4e5dc2aa65908b25 1f\nlamp 0 188 0 800 30 1 1 1\nfire 0 300 0 800 30 1 1 1\narea e9\nlamp 0 5 0 800 30 1 1 1\n");
+        let l = parse("area ef\nlamp 0 100 0 800 30 1 1 1\nmirror 189 4e5dc2aa65908b25 1f\nlamp 0 188 0 800 30 1 1 1\nfire 0 300 0 800 30 1 1 1\narea e9\nlamp 0 5 0 800 30 1 1 1\n", true);
         assert_eq!(l[0].floors, [0x4e5d_c2aa_6590_8b25, 0x1f]);
         assert_eq!(l[0].lamps.iter().map(|a| a.pos[1]).collect::<Vec<_>>(), [300.0]);
         assert_eq!((l[1].floors.len(), l[1].lamps.len()), (0, 1));

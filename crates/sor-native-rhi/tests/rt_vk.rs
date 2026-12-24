@@ -86,7 +86,7 @@ fn scene(g: &mut RtVk, z: f32) -> Scene {
     let idx = g.create_buffer("idx", 12, BufferUsage::GEOMETRY);
     g.write_buffer(verts, 0, &triangle(z));
     g.write_buffer(idx, 0, &bytes_u32(&[0, 1, 2]));
-    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true, micromap: None });
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: true, refit: false, micromap: None });
     let tlas = g.create_tlas(4);
     let out = g.create_image(&ImageDesc {
         label: "out",
@@ -101,7 +101,7 @@ fn scene(g: &mut RtVk, z: f32) -> Scene {
 }
 
 fn trace(g: &mut RtVk, s: &Scene, instances: &[TlasInstance]) -> Vec<f32> {
-    let build = BlasBuild { blas: s.blas, vertices: s.verts, first_vertex: 0, vertex_stride: 12, indices: s.idx, first_index: 0 };
+    let build = BlasBuild { blas: s.blas, vertices: s.verts, first_vertex: 0, vertex_stride: 12, indices: s.idx, first_index: 0, update: false };
     g.build_acceleration_structures(&[build], s.tlas, instances);
     g.dispatch(s.pipe, &[Bind::new(0, 0, Res::Tlas(s.tlas)), Bind::new(0, 1, Res::StorageImage(s.out))], [1, 1, 1]);
     floats(&g.read_image(s.out).expect("standalone read-back"))
@@ -154,7 +154,7 @@ fn blas_rebuilt_with_moved_vertices() {
     assert_eq!(second[last], -1.0);
     // Destroy and rebuild a new one in the same backend (deferred frees).
     g.destroy_blas(s.blas);
-    let blas2 = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, micromap: None });
+    let blas2 = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, refit: false, micromap: None });
     let s2 = Scene { blas: blas2, ..s };
     let third = trace(&mut g, &s2, &[TlasInstance { blas: blas2, transform: A, custom_index: 9, mask: 0xff, cutout: false }]);
     assert_eq!(third[0], 9.0);
@@ -407,11 +407,12 @@ fn real_shaders_compile() {
         wgsl: &game,
         vs: "vs_pre",
         fs: "fs_pre",
-        vertex_stride: 32,
+        vertex_stride: 36,
         attributes: &[
             VertexAttr { location: 0, format: VertexFormat::Float32x3, offset: 0 },
             VertexAttr { location: 1, format: VertexFormat::Float32x3, offset: 12 },
             VertexAttr { location: 2, format: VertexFormat::Float32x2, offset: 24 },
+            VertexAttr { location: 3, format: VertexFormat::Unorm8x4, offset: 32 },
         ],
         targets: &[
             ColorTarget { format: Format::Rgba16Float, write_alpha: true },
@@ -541,4 +542,73 @@ fn host_frames_with_imported_target() {
 fn backend_is_send() {
     fn send<T: Send>() {}
     send::<RtVk>();
+}
+
+/// Two meshes in one BLAS: the nearer one is cut-out (asked per hit), and a
+/// hit tells its mesh by the geometry index.
+const JOINED: &str = r#"
+enable wgpu_ray_query;
+@group(0) @binding(0) var tlas: acceleration_structure;
+@group(0) @binding(1) var out_img: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var rq: ray_query;
+    var asked = 0.0;
+    rayQueryInitialize(&rq, tlas, RayDesc(0u, 0xffu, 0.0, 100.0, vec3<f32>(vec2<f32>(id.xy) + 0.5, 10.0), vec3<f32>(0.0, 0.0, -1.0)));
+    while rayQueryProceed(&rq) {
+        let c = rayQueryGetCandidateIntersection(&rq);
+        asked += 1.0 + f32(c.geometry_index);
+        // Holes in every other column.
+        if (id.x & 1u) == 0u {
+            rayQueryConfirmIntersection(&rq);
+        }
+    }
+    let h = rayQueryGetCommittedIntersection(&rq);
+    var v = vec4<f32>(-1.0, 0.0, 0.0, asked);
+    if h.kind != RAY_QUERY_INTERSECTION_NONE {
+        v = vec4<f32>(f32(h.instance_custom_data + h.geometry_index), h.t, f32(h.primitive_index), asked);
+    }
+    textureStore(out_img, vec2<i32>(id.xy), v);
+}
+"#;
+
+#[test]
+fn joined_blas_tells_its_meshes_apart() {
+    let Some(mut g) = gpu() else { return };
+    let mut s = scene(&mut g, 0.0);
+    s.pipe = g.compute_pipeline("joined test", JOINED, "main");
+    // Both cover the grid: mesh 0 at z 0, mesh 1 (cut-out) at z 4.
+    let verts = g.create_buffer("two", 72, BufferUsage::GEOMETRY);
+    let tri = |z: f32| bytes_f32(&[-1.0, -1.0, z, 40.0, -1.0, z, -1.0, 40.0, z]);
+    g.write_buffer(verts, 0, &[tri(0.0), tri(4.0)].concat());
+    let part = |opaque| BlasDesc { vertex_count: 3, index_count: 3, opaque, fast_build: false, refit: false, micromap: None };
+    let blas = g.create_joined_blas(&[part(true), part(false)]);
+    let build = |first_vertex| BlasBuild { blas, vertices: verts, first_vertex, vertex_stride: 12, indices: s.idx, first_index: 0, update: false };
+    g.build_joined_blas(blas, &[build(0), build(3)]);
+    const HERE: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let px = trace(&mut g, &s, &[TlasInstance { blas, transform: HERE, custom_index: 20, mask: 0xff, cutout: false }]);
+    for (i, p) in px.chunks_exact(4).enumerate() {
+        // Through the holes to mesh 0; asked once at most, about mesh 1.
+        let want = if i as u32 % SIZE % 2 == 0 { [21.0, 6.0] } else { [20.0, 10.0] };
+        assert!(p[0] == want[0] && (p[1] - want[1]).abs() < 1e-4 && (p[3] == 2.0 || p[3] == 0.0), "pixel {i}: {p:?}, want {want:?}");
+    }
+    assert_eq!(g.validation_errors(), 0);
+}
+
+#[test]
+fn blas_updated_in_place() {
+    let Some(mut g) = gpu() else { return };
+    let s = scene(&mut g, 0.0);
+    let blas = g.create_blas(&BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, refit: true, micromap: None });
+    let inst = [TlasInstance { blas, transform: A, custom_index: 5, mask: 0xff, cutout: false }];
+    for (frame, z) in [0.0, -3.0, 2.5, -40.0].into_iter().enumerate() {
+        g.write_buffer(s.verts, 0, &triangle(z));
+        let build = BlasBuild { blas, vertices: s.verts, first_vertex: 0, vertex_stride: 12, indices: s.idx, first_index: 0, update: frame > 0 };
+        g.build_acceleration_structures(&[build], s.tlas, &inst);
+        g.dispatch(s.pipe, &[Bind::new(0, 0, Res::Tlas(s.tlas)), Bind::new(0, 1, Res::StorageImage(s.out))], [1, 1, 1]);
+        let px = floats(&g.read_image(s.out).expect("standalone read-back"));
+        assert!(px[0] == 5.0 && (px[1] - (8.0 - z)).abs() < 1e-3, "z {z}: {:?}", &px[..4]);
+    }
+    assert_eq!(g.validation_errors(), 0);
 }

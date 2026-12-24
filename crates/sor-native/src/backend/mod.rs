@@ -227,18 +227,18 @@ pub struct Backend {
     /// alpha (`crate::parallax`), by key.
     parallax: HashMap<u64, f32>,
     /// Joints and Ws of every part drawn last frame / this frame.
-    history: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
-    current: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
+    history: HashMap<PartKey, (crate::items::Joints, Mat4)>,
+    current: HashMap<PartKey, (crate::items::Joints, Mat4)>,
     /// The history the last real frame drew against (the frame before it).
-    before: HashMap<PartKey, (Vec<Mat4>, Mat4)>,
+    before: HashMap<PartKey, (crate::items::Joints, Mat4)>,
     /// While an in-between frame is drawn: the real frame's own matrices,
     /// put back as the history when it ends (see `replay_begin`).
-    replay_kept: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
+    replay_kept: Option<HashMap<PartKey, (crate::items::Joints, Mat4)>>,
     /// While an in-between frame is drawn (`begin_replay`): the pose each
     /// part had one game tick before the one drawn, which its motion
     /// vectors point back to in place of `history`. Real frames' history
     /// is left alone by in-between frames.
-    replay_prev: Option<HashMap<PartKey, (Vec<Mat4>, Mat4)>>,
+    replay_prev: Option<HashMap<PartKey, (crate::items::Joints, Mat4)>>,
     pub stats: Stats,
     /// Particles, blood decals and water (`fx.rs`).
     fx: fx::FxPipes,
@@ -605,7 +605,7 @@ impl Backend {
     /// drawn (see [`Self::replay_begin`]).
     pub fn set_motion_prev(&mut self, part: PartKey, joints: Vec<Mat4>, ws: Mat4) {
         if let Some(m) = self.replay_prev.as_mut() {
-            m.insert(part, (joints, ws));
+            m.insert(part, (joints.into(), ws));
         }
     }
 
@@ -1076,7 +1076,7 @@ impl Backend {
             let per = if d.clip || band_clip(t.gs_size) { CLIP_PER } else { 3 };
             out.push((pipe, b0, b1, first * per..(first + count) * per));
         }
-        self.current.insert(d.part, (Vec::new(), d.camera.ws));
+        self.current.insert(d.part, (crate::items::Joints::none(), d.camera.ws));
         Ok(out)
     }
 

@@ -5,17 +5,27 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-static PARTS: Mutex<Vec<(&'static str, Duration, u32)>> = Mutex::new(Vec::new());
+type Parts = Mutex<Vec<(&'static str, Duration, u32)>>;
+static PARTS: Parts = Mutex::new(Vec::new());
+/// The same, for the tick log.
+static TICK: Parts = Mutex::new(Vec::new());
 
-/// Whether parts are timed (`SOR_PERF_SLOW_MS` set).
+/// Whether parts are timed (`SOR_PERF_SLOW_MS` or `SOR_TICK_LOG` set).
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SOR_PERF_SLOW_MS").is_some())
+    *ON.get_or_init(|| std::env::var_os("SOR_PERF_SLOW_MS").is_some() || crate::tick_log::on())
 }
 
 /// Adds `d` to part `name`.
 pub fn add(name: &'static str, d: Duration) {
-    let mut v = PARTS.lock().unwrap_or_else(|e| e.into_inner());
+    add_to(&PARTS, name, d);
+    if crate::tick_log::on() {
+        add_to(&TICK, name, d);
+    }
+}
+
+fn add_to(to: &Parts, name: &'static str, d: Duration) {
+    let mut v = to.lock().unwrap_or_else(|e| e.into_inner());
     match v.iter_mut().find(|e| e.0 == name) {
         Some(e) => {
             e.1 += d;
@@ -46,6 +56,14 @@ pub fn take() -> String {
         out += &format!(" {name} {:.1} (x{n});", d.as_secs_f64() * 1000.0);
     }
     out
+}
+
+/// This tick's parts, all of them (name, ms, calls), slowest first
+/// (`SOR_TICK_LOG`; kept apart from [`take`]'s).
+pub fn take_tick() -> Vec<(&'static str, f64, u32)> {
+    let mut v = std::mem::take(&mut *TICK.lock().unwrap_or_else(|e| e.into_inner()));
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.into_iter().map(|(n, d, c)| (n, d.as_secs_f64() * 1000.0, c)).collect()
 }
 
 #[cfg(test)]

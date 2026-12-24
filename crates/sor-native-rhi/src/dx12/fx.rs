@@ -85,6 +85,11 @@ impl FxState {
                         kind: BindKind::Texture,
                         count: 1,
                     },
+                    Binding {
+                        binding: 2,
+                        kind: BindKind::Texture,
+                        count: 1,
+                    },
                 ],
             )?,
             decal: None,
@@ -349,7 +354,8 @@ impl Dx12Native {
             let set1 = self.alloc_set(2);
             let Some(depth_img) = depth_key.and_then(|k| self.depths.get(&k)).map(|w| &w.color) else { return };
             let slot = &mut self.slots[self.cur];
-            let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(&r.params));
+            let params = r.uniform();
+            let u = slot.arena.alloc(&ctx, &params);
             let pool = &slot.pools[slot.pool_at];
             pool.write_buffer(
                 &set0,
@@ -357,9 +363,14 @@ impl Dx12Native {
                 BindKind::Uniform,
                 &slot.arena.chunks[u.0],
                 u.1,
-                std::mem::size_of_val(&r.params) as u64,
+                params.len() as u64,
             );
             pool.write_image(&set0, 1, 0, BindKind::Texture, depth_img);
+            let img2 = match r.tex2 {
+                Tex::Native(k) => self.textures.get(&k).unwrap_or(&self.dummy),
+                Tex::Dummy => &self.dummy,
+            };
+            pool.write_image(&set0, 2, 0, BindKind::Texture, img2);
             let img = match r.tex {
                 Tex::Dummy => &self.dummy,
                 Tex::Native(k) => &self.textures[&k],

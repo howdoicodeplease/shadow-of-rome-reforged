@@ -140,6 +140,8 @@ pub struct Placed {
     pub indices: u32,
     /// The same number, the same traced vertices as when it was last seen.
     pub shape: u64,
+    /// The same number, the same triangles (corner for corner).
+    pub triangles: u64,
 }
 
 /// The meshes kept on the GPU and this frame's draws. See the module docs.
@@ -319,7 +321,7 @@ impl GpuSkin {
             lc: d.lights.lc,
         });
         self.chunks.extend((0..count.div_ceil(CHUNK)).map(|c| [slot, c * CHUNK]));
-        Placed { first_vertex: out_first, vertices: count, first_index, indices: mesh.indices().len() as u32, shape }
+        Placed { first_vertex: out_first, vertices: count, first_index, indices: mesh.indices().len() as u32, shape, triangles: stamp }
     }
 
     /// Uploads what the frame's draws need and records the dispatch. The

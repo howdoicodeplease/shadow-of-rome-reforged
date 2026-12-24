@@ -107,6 +107,9 @@ pub struct WideState {
     since_bars: u32,
     /// An in-game cutscene is showing (bars seen in the last few frames).
     pub cutscene: bool,
+    /// The bars were taken out of the commands being planned
+    /// ([`WideState::take_bars`]): still a cutscene. Set before each `plan`.
+    pub bars_hidden: bool,
     /// Native renderer marks (`Command::Native` frame, anchor) of models
     /// and levels in the commands being planned: 3D whose VU1 draws are
     /// off. Filled by the renderer before each `plan`.
@@ -158,6 +161,8 @@ pub struct Layout {
     pub width: f32,
     /// Vertical centre of the picture in frame-buffer lines.
     pub cy: f32,
+    /// Lines of the scene's buffer that are shown.
+    pub height: f32,
     /// Field of view over the game's (1 = unchanged): EE-drawn 3D is
     /// scaled by 1/fov about the centre, like VU1's.
     pub fov: f32,
@@ -187,6 +192,7 @@ impl Layout {
         Layout {
             width: width.max(1) as f32,
             cy: 224.0,
+            height: 448.0,
             fov: 1.0,
             world_cy: None,
             cutscenes_43: false,
@@ -421,6 +427,55 @@ pub(crate) fn is_world(d: &Draw) -> bool {
     (z_varies && d.state.test.zte()) || q_varies
 }
 
+/// One of the black bands the game slides over the top and bottom of the
+/// picture in its cutscenes, with the line where the picture begins or ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Bar {
+    Top(f32),
+    Bottom(f32),
+}
+
+/// Which cutscene bar the primitive `v` of `d` is, if any: a full-width,
+/// untextured, dark band at an edge of the scene's buffer `scene`, `width`
+/// wide and `height` lines high.
+fn bar_of(d: &Draw, v: &[sor_gs::draw::Vertex], scene: (u32, u32), width: f32, height: f32) -> Option<Bar> {
+    let f = d.state.frame;
+    if d.path == 1 || (f.fbp(), f.fbw()) != scene || d.state.tme {
+        return None;
+    }
+    if !v.iter().all(|p| p.rgba[0] < 16 && p.rgba[1] < 16 && p.rgba[2] < 16) {
+        return None;
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+    for p in v {
+        x0 = x0.min(p.x);
+        x1 = x1.max(p.x);
+        y0 = y0.min(p.y);
+        y1 = y1.max(p.y);
+    }
+    let h = y1 - y0;
+    if x1 - x0 < FULL * width || h > 0.3 * height || h < 0.5 {
+        return None;
+    }
+    if y0 <= 2.0 {
+        Some(Bar::Top(y1))
+    } else if y1 >= height - 2.0 {
+        Some(Bar::Bottom(y0))
+    } else {
+        None
+    }
+}
+
+/// How much closer the picture is shown so that what the game left between
+/// its cutscene bars fills a screen of shape `aspect` (1 = no bars): the
+/// picture's height over the height left. Never so close that more than a
+/// twentieth of the game's own 4:3 width is lost at the sides.
+pub fn bars_zoom(top: f32, bottom: f32, height: f32, aspect: f32) -> f32 {
+    let left = 1.0 - 2.0 * (top / height).max((height - bottom) / height);
+    let sides = aspect / (4.0 / 3.0) * 1.05;
+    (1.0 / left.max(0.4)).min(sides).max(1.0)
+}
+
 fn trace() -> bool {
     use std::sync::OnceLock;
     static T: OnceLock<bool> = OnceLock::new();
@@ -451,6 +506,43 @@ const MAX_PRIMS: usize = 3000;
 const PAD: f32 = 6.0;
 
 impl WideState {
+    /// The lines the game's cutscene bars leave of the picture in `cmds`
+    /// (its last frame with both), and the primitives that are bars, by
+    /// (command index, primitive). `None` without a bar at each edge.
+    fn find_bars(&self, cmds: &[Command], width: f32, height: f32) -> Option<([f32; 2], Vec<(usize, usize)>)> {
+        // A 2D screen (`flat`) has no picture between bars.
+        let scene = self.scene_fbp.filter(|_| !self.flat)?;
+        let (mut top, mut bottom) = (None, None);
+        let mut prims = Vec::new();
+        for (i, c) in cmds.iter().enumerate() {
+            let Command::Draw(d) = c else { continue };
+            for (n, v) in d.vertices.chunks(prim_len(d)).enumerate() {
+                match bar_of(d, v, scene, width, height) {
+                    Some(Bar::Top(y)) => top = Some(y),
+                    Some(Bar::Bottom(y)) => bottom = Some(y),
+                    None => continue,
+                }
+                prims.push((i, n));
+            }
+        }
+        Some(([top?, bottom?], prims))
+    }
+
+    /// Takes the game's cutscene bars out of `cmds` and says which lines of
+    /// the picture they left. The commands keep their indices.
+    pub fn take_bars(&self, cmds: &[Command], width: f32, height: f32) -> Option<([f32; 2], Vec<Command>)> {
+        let (lines, prims) = self.find_bars(cmds, width, height)?;
+        let mut out = cmds.to_vec();
+        for &(i, n) in prims.iter().rev() {
+            if let Command::Draw(d) = &mut out[i] {
+                let len = prim_len(d);
+                let end = ((n + 1) * len).min(d.vertices.len());
+                d.vertices.drain(n * len..end);
+            }
+        }
+        Some((lines, out))
+    }
+
     /// Plans the frames in `cmds` (one or more, each ended by a VSync) and
     /// moves the state on. `is_target` tells whether a draw samples one of
     /// the renderer's frame buffers (post-processing and screen copies: left
@@ -550,29 +642,12 @@ impl WideState {
         // Cutscene bars: full-width, untextured, dark bands at the top and
         // the bottom of the scene's buffer.
         if let Some(sc) = scene {
-            let (mut top, mut bottom) = (false, false);
+            let (mut top, mut bottom) = (self.bars_hidden, self.bars_hidden);
             for (_, d) in draws() {
-                let f = d.state.frame;
-                if d.path == 1 || (f.fbp(), f.fbw()) != sc || d.state.tme {
-                    continue;
-                }
                 for v in d.vertices.chunks(prim_len(d)) {
-                    let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-                    for p in v {
-                        x0 = x0.min(p.x);
-                        x1 = x1.max(p.x);
-                        y0 = y0.min(p.y);
-                        y1 = y1.max(p.y);
-                    }
-                    let dark = v
-                        .iter()
-                        .all(|p| p.rgba[0] < 16 && p.rgba[1] < 16 && p.rgba[2] < 16);
-                    let h = y1 - y0;
-                    if !dark || x1 - x0 < FULL * lay.width || h < 8.0 || h > 0.3 * 2.0 * lay.cy {
-                        continue;
-                    }
-                    top |= y0 <= 2.0;
-                    bottom |= y1 >= 2.0 * lay.cy - 2.0;
+                    let bar = bar_of(d, v, sc, lay.width, lay.height);
+                    top |= matches!(bar, Some(Bar::Top(y)) if y >= 8.0);
+                    bottom |= matches!(bar, Some(Bar::Bottom(y)) if lay.height - y >= 8.0);
                 }
             }
             if top && bottom {
@@ -1292,6 +1367,51 @@ mod tests {
         let (b, t) = (plan.get(&1).map(|v| v[0]).unwrap_or(IDENT), plan.get(&2).map(|v| v[0]).unwrap_or(IDENT));
         assert!(!t.is_ident(), "the 2D is fixed up at all");
         assert!((b.apply(60.0) - t.apply(60.0)).abs() < 1e-3, "text keeps its place in the box");
+    }
+
+    /// The game's cutscene bars come out with the lines they left, without
+    /// moving the other commands; one bar alone, or a fade, is not a pair.
+    #[test]
+    fn cutscene_bars_are_taken_out() {
+        let mut l = Layout::new(512, 16.0 / 9.0, f32::INFINITY);
+        l.height = 224.0;
+        l.cy = 224.0;
+        let vs = Command::VSync { field: 0 };
+        let mut w = WideState::default();
+        w.plan(&[quad(100.0, 100.0, 300.0, 200.0, 1), vs.clone()], l, &|_| false);
+        let fade = quad(0.0, 0.0, 512.0, 224.0, 2);
+        let (top, bottom) = (quad(0.0, 0.0, 512.0, 32.0, 2), quad(0.0, 192.0, 512.0, 224.0, 2));
+        let world = quad(100.0, 100.0, 300.0, 200.0, 1);
+        let cmds = [bottom.clone(), fade.clone(), top.clone(), world, vs.clone()];
+        let (lines, out) = w.take_bars(&cmds, 512.0, 224.0).unwrap();
+        assert_eq!(lines, [32.0, 192.0]);
+        assert_eq!(out.len(), cmds.len());
+        assert_eq!(out[1], fade);
+        for i in [0, 2] {
+            assert!(matches!(&out[i], Command::Draw(d) if d.vertices.is_empty()));
+        }
+        assert!(w.take_bars(&[top.clone(), fade, vs.clone()], 512.0, 224.0).is_none());
+        // Bars at the edges of a 224 line buffer are a cutscene; so is a
+        // frame they were taken out of.
+        w.plan(&cmds, l, &|_| false);
+        assert!(w.cutscene);
+        w.cutscene = false;
+        w.bars_hidden = true;
+        w.plan(&out, l, &|_| false);
+        assert!(w.cutscene);
+    }
+
+    /// The bars leave 160 of 224 lines: the camera comes closer until those
+    /// fill the screen, sliding with them, and never crops much of the
+    /// sides on a narrow screen.
+    #[test]
+    fn cutscene_zoom_follows_the_bars() {
+        let z = |t: f32, a: f32| bars_zoom(t, 224.0 - t, 224.0, a);
+        assert_eq!(z(0.0, 16.0 / 9.0), 1.0);
+        assert!((z(32.0, 16.0 / 9.0) - 1.4).abs() < 1e-4);
+        assert!((z(32.0, 21.0 / 9.0) - 1.4).abs() < 1e-4);
+        assert!((z(32.0, 1.6) - 1.26).abs() < 1e-4);
+        assert!(z(16.0, 16.0 / 9.0) > z(8.0, 16.0 / 9.0));
     }
 
     /// "You Failed!" (Octavianus caught): the scene freezes under a white

@@ -73,7 +73,7 @@ fn unpack_color(c: u32) -> vec4<f32> {
 
 // Texture alpha at a hit, for cut-out geometry (fences, grates, foliage).
 fn hit_alpha(hit: RayIntersection) -> f32 {
-    let inst = instances[hit.instance_custom_data];
+    let inst = instances[hit.instance_custom_data + hit.geometry_index];
     let mat = materials[inst.material];
     if mat.albedo < 0 {
         return mat.base_color.a;
@@ -93,7 +93,12 @@ fn trace(origin: vec3<f32>, dir: vec3<f32>, t_max: f32, mask: u32, any_hit: bool
     if rt_room() {
         reach = min(reach, rt_room_exit(origin, dir));
     }
-    rayQueryInitialize(&rq, tlas, RayDesc(flags, mask, 0.0, reach, origin, dir));
+    // A ray that is no ray (not a number, endless, or ending before it
+    // starts) hits nothing: no graphics card has to make sense of it.
+    let o2 = dot(origin, origin);
+    let d2 = dot(dir, dir);
+    let good = o2 < 1e30 && d2 > 0.0 && d2 < 1e30 && reach >= 0.0 && reach < 3e38;
+    rayQueryInitialize(&rq, tlas, RayDesc(flags, select(0u, mask, good), 0.0, select(0.0, reach, good), select(vec3<f32>(0.0), origin, good), select(vec3<f32>(0.0, 1.0, 0.0), dir, good)));
     // Opaque meshes never stop here; only cut-out meshes (built non-opaque)
     // come back as candidates to be accepted or skipped by their texel.
     while rayQueryProceed(&rq) {
@@ -110,7 +115,7 @@ fn occluded(origin: vec3<f32>, dir: vec3<f32>, t_max: f32) -> bool {
 }
 
 fn surface_at(hit: RayIntersection, origin: vec3<f32>, dir: vec3<f32>) -> Surface {
-    let inst = instances[hit.instance_custom_data];
+    let inst = instances[hit.instance_custom_data + hit.geometry_index];
     let mat = materials[inst.material];
     let v0 = fetch_vertex(inst, hit.primitive_index, 0u);
     let v1 = fetch_vertex(inst, hit.primitive_index, 1u);

@@ -60,6 +60,25 @@ pub trait Guest {
         }
     }
 
+    /// Four quadwords from `addr` up: the same as one [`Guest::read_u128`]
+    /// each, first to last (a matrix).
+    fn read_qw4(&mut self, addr: u32) -> [u128; 4] {
+        [0, 16, 32, 48].map(|o| self.read_u128(addr.wrapping_add(o)))
+    }
+    /// Stores four quadwords from `addr` up: the same as one
+    /// [`Guest::write_u128`] each, first to last.
+    fn write_qw4(&mut self, addr: u32, v: [u128; 4]) {
+        for (i, q) in v.into_iter().enumerate() {
+            self.write_u128(addr.wrapping_add(16 * i as u32), q);
+        }
+    }
+    /// The four quadwords at `src`, for a caller that stores each result at
+    /// `dst` before it loads the next one: `Some` when loading all four now
+    /// and storing with [`Guest::write_qw4`] afterwards is the same thing.
+    fn read_qw4_for(&mut self, _dst: u32, _src: u32) -> Option<[u128; 4]> {
+        None
+    }
+
     /// `lwc1`: a float load into the FPU. A denormal pattern reads as a
     /// signed zero (ADR 0003).
     fn read_f32(&mut self, addr: u32) -> Ps2F32 {

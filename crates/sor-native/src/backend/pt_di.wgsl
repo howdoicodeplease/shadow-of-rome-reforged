@@ -269,6 +269,7 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let bake = textureLoad(g_bake, p, 0);
     if rt_room() && bake.a > 0.05 && bake.a < 0.15 {
         diff += vec3<f32>(ROOM_FIGURE_FILL);
+        spec_illum += figure_metal_shine(s.n, s.v, s.metal);
     } else if rt_room() && bake.a > 0.05 && bake.a < 0.25 {
         // A bright window pane.
         diff = pt_lin(bake.rgb);

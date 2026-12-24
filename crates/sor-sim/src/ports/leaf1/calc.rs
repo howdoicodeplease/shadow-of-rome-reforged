@@ -54,6 +54,11 @@ fn transform(rows: &[V4; 4], v: V4) -> (V4, V4) {
     (out, acc)
 }
 
+/// [`transform`] where only the result counts.
+fn point(rows: &[V4; 4], v: V4) -> V4 {
+    sor_ps2::matrix::apply(rows, [v[0], v[1], v[2], Ps2F32::ONE])
+}
+
 fn rows(g: &mut dyn Guest, base: u32) -> [V4; 4] {
     std::array::from_fn(|r| lqc2(g, base.wrapping_add(16 * r as u32)))
 }
@@ -85,10 +90,10 @@ pub fn vu0_rot_trans_pers_nclip(g: &mut dyn Guest, v0: u32, v1: u32, divw: u32) 
     let vf9 = lqc2(g, v1);
     let pers = rows(g, PERS);
     let _vf31 = lqc2(g, 0x0049_8b10);
-    let (vf11, _) = transform(&pers, vf9);
+    let vf11 = point(&pers, vf9);
     let clipm = rows(g, WORLD_CLIP);
     let q = Ps2F32::ONE / vf11[3];
-    let (vf10, _) = transform(&clipm, vf9);
+    let vf10 = point(&clipm, vf9);
     let vf11: V4 = std::array::from_fn(|i| vf11[i] * q);
     let flags = clipw(vf10);
     if divw != 0 {
@@ -144,7 +149,7 @@ pub fn vu0_rot_trans_pers_nclip_zofs(
         q = Ps2F32::ONE / vf14[3];
         g.write_u32(divw, q_bits);
     }
-    let (vf10, _) = transform(&[m0, m1, m2, m3], vf9);
+    let vf10 = point(&[m0, m1, m2, m3], vf9);
     vf11[2] = vf14[2] * q;
     let flags = clipw(vf10);
     vf11[2] = vf11[2].min(vf31[2]);

@@ -9,3 +9,7 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+# Safe AVX2 for the matrix maths (picked when the CPU has it).
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+pulp = { version = "0.22.3", default-features = false, features = ["std", "x86-v3"] }

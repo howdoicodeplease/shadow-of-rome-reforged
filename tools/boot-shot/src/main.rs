@@ -259,6 +259,12 @@ fn main() {
         sor_machine::vr_physical::install(boot.machine().expect("machine"), h.clone());
         h
     });
+    // SOR_PC_TERMS=FILE ("R1=Left Shift key" lines): the messages' button
+    // words, as the game sets them for the device in use.
+    if let Some(t) = std::env::var_os("SOR_PC_TERMS").and_then(|p| std::fs::read_to_string(p).ok()) {
+        let t = t.lines().filter_map(|l| l.split_once('=')).map(|(a, b)| (a.to_string(), b.replace("\\t", "\t"))).collect();
+        boot.machine().expect("machine").set_pc_terms(Some(t));
+    }
     // SOR_SUBS_FORCE=CALL:MSG[:LIST] (sor_machine::subtitles): shows a
     // message at that point, for pictures of text a snapshot does not show.
     if std::env::var_os("SOR_SUBS_FORCE").is_some() {

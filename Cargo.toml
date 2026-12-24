@@ -67,6 +67,10 @@ sor-install = { path = "crates/sor-install" }
 sor-enhance = { path = "crates/sor-enhance" }
 sor-extract = { path = "crates/sor-extract" }
 
+# One fix for a friend leaving (see its Cargo.toml).
+[patch.crates-io]
+ggrs = { path = "crates/ggrs" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

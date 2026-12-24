@@ -714,6 +714,13 @@ fn main() {
         }
         let __t0 = std::time::Instant::now();
         let out = boot.frame();
+        if sor_machine::tick_log::on() {
+            let ms = __t0.elapsed().as_secs_f64() * 1000.0;
+            let at = __t0.saturating_duration_since(t0).as_secs_f64() * 1000.0;
+            if let Some(m) = boot.machine() {
+                sor_machine::tick_log::note(m, out.native.as_ref().map(|n| &n.0), f, at, ms);
+            }
+        }
         // Per tick: host time, disc sectors read, whether a fast
         // transition could run ahead (see sor_machine::transition).
         if std::env::var_os("SOR_LOAD_LOG").is_some() {
@@ -944,7 +951,7 @@ fn main() {
             // to a standing gladiator, so mashed attacks clear the waves.
             if let Some(n) = std::env::var("SOR_COOP_HUNT").ok().and_then(|v| v.parse::<u64>().ok()) {
                 if n > 0 && f % n == 0 {
-                    boot.machine().map(|m| hunt(m, None, 0));
+                    boot.machine().map(|m| sor_machine::debug::hunt(m, None, 0));
                 }
             }
         }
@@ -959,7 +966,7 @@ fn main() {
             let n = rush_env("SOR_WEEK_HUNT").unwrap_or(0) as u64;
             if n > 0 && f % n == 0 && s.phase == Phase::Fight {
                 let foes = maker.as_ref().map(|h| sor_machine::arena_maker::lock(h).foe_works());
-                boot.machine().map(|m| hunt(m, foes.as_deref(), f / n));
+                boot.machine().map(|m| sor_machine::debug::hunt(m, foes.as_deref(), f / n));
                 if f % 600 < n {
                     let life = boot.machine().map_or(0, |m| {
                         let p = (0..4).fold(0u32, |v, i| v | (m.ram.rd(sor_machine::coop::PLAYER_SLOTS + i) as u32) << (8 * i));
@@ -1336,6 +1343,7 @@ fn main() {
     if let Some(p) = &hash_log {
         let _ = std::fs::write(p, hashes_out);
     }
+    sor_machine::tick_log::flush();
     let secs = t0.elapsed().as_secs_f64();
     println!("--- {} frames in {secs:.2}s; state {:?}", boot.frames, boot.state);
     if let Some((_, n)) = &arena_tips {
@@ -1609,31 +1617,3 @@ impl VrTest {
     }
 }
 
-/// Puts player 1 next to a standing gladiator (one of `foes`, if given),
-/// facing them, on another side of them each `turn` (one may be a wall).
-fn hunt(m: &mut sor_machine::Machine, foes: Option<&[u32]>, turn: u64) {
-    let (dx, dz, dir) = [(50.0, 0.0, -1024i16), (0.0, 50.0, 2048), (-50.0, 0.0, 1024), (0.0, -50.0, 0)][(turn % 4) as usize];
-    let rd = |m: &mut sor_machine::Machine, a: u32| (0..4).fold(0u32, |v, i| v | (m.ram.rd(a + i) as u32) << (8 * i));
-    let p1 = rd(m, sor_machine::coop::PLAYER_SLOTS);
-    let target = sor_machine::enemies::works_in(m, sor_machine::enemies::NPC_LIST)
-        .into_iter()
-        .chain(sor_machine::enemies::works_in(m, sor_machine::enemies::EM_LIST))
-        .find(|w| w.4 > 0 && w.2 & 8 == 0 && foes.is_none_or(|l| l.contains(&w.0)));
-    if let (true, Some(t)) = (p1 != 0, target) {
-        for base in [0x90u32, 0xa0, 0x390] {
-            for i in 0..12u32 {
-                let b = m.ram.rd(t.0 + 0x90 + i);
-                m.ram.wr(p1 + base + i, b);
-            }
-            for (o, d) in [(0u32, dx), (8, dz)] {
-                let v: f32 = f32::from_bits(rd(m, p1 + base + o)) + d;
-                for (i, b) in v.to_bits().to_le_bytes().into_iter().enumerate() {
-                    m.ram.wr(p1 + base + o + i as u32, b);
-                }
-            }
-        }
-        for (i, b) in dir.to_le_bytes().into_iter().enumerate() {
-            m.ram.wr(p1 + 0xb2 + i as u32, b);
-        }
-    }
-}

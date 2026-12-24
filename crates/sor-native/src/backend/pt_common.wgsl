@@ -184,7 +184,7 @@ fn pt_surf(pixel: vec2<i32>, depth: f32, nr: vec4<f32>, base: vec3<f32>) -> PtSu
     // Below 0: a matte figure (`fs_pt`).
     s.f0 = select(pbr_f0(base, s.metal), PBR_MATTE, nr.w < -0.5);
     if s.f0.x >= 0.0 {
-        s.f0 = pbr_dull(s.f0, base, s.rough, s.metal);
+        s.f0 = pbr_fuzz_f0(pbr_dull(s.f0, base, s.rough, s.metal), nr.w);
     }
     return s;
 }

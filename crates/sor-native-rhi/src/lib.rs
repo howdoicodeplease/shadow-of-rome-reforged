@@ -708,6 +708,44 @@ pub fn supports_model(d: &ModelDraw) -> bool {
     !matches!(d.program, ModelProgram::Effect(_))
 }
 
+fn new_part_motion() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("SOR_NEW_PART_MOTION").as_deref(), Ok("0") | Ok("off")))
+}
+
+/// `inverse(ws) * prev` of a part that stands still: any other such part's
+/// matrix times it is that part's last matrix, whatever space each is in.
+/// In 64 bits: the matrices hold the depth scale, and the product must stay
+/// exact to a fraction of a pixel.
+fn back_step(ws: &Mat4, prev: &Mat4) -> Option<[[f64; 4]; 4]> {
+    let mut a: [[f64; 8]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| f64::from(if c < 4 { ws[r][c] } else { prev[r][c - 4] })));
+    for c in 0..4 {
+        let k = (c..4).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))?;
+        a.swap(c, k);
+        let p = a[c][c];
+        if !p.is_finite() || p.abs() < 1e-12 {
+            return None;
+        }
+        for v in &mut a[c] {
+            *v /= p;
+        }
+        for r in 0..4 {
+            if r != c {
+                let f = a[r][c];
+                let row = a[c];
+                for (v, w) in a[r].iter_mut().zip(row) {
+                    *v -= f * w;
+                }
+            }
+        }
+    }
+    Some(std::array::from_fn(|r| std::array::from_fn(|c| a[r][c + 4])))
+}
+
+fn mul_wide(m: &Mat4, b: &[[f64; 4]; 4]) -> Mat4 {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|k| f64::from(m[r][k]) * b[k][c]).sum::<f64>() as f32))
+}
+
 /// What the API modules share: options, motion history, which meshes and
 /// textures exist (the modules hold the GPU objects).
 #[derive(Default)]
@@ -727,12 +765,19 @@ pub struct Prep {
     /// Parts of the in-between frame being drawn whose joints the GPU
     /// blends, and how far ([`Self::set_motion_from`]).
     replay_lerp: HashMap<PartKey, f32>,
+    /// The camera's step back to last frame, for parts with no last frame of
+    /// their own ([`Self::prev_or_camera`]): `ws * back` is last frame's
+    /// matrix of a part that stands still. Outer `None`: not looked for yet.
+    camera_back: Option<Option<[[f64; 4]; 4]>>,
     /// The API module's shader can blend joints (the persistent Vulkan
     /// path; see [`Self::gpu_joint_lerp`]).
     pub joint_lerp: bool,
     /// The encode being prepared writes motion vectors (its target has a
     /// motion attachment).
     pub motion: bool,
+    /// Whether the level is lit by the ray tracer's real lights, as it was
+    /// when this encode was handed to another thread (`None`: ask now).
+    pub relit: Option<bool>,
     /// Stage meshes' group ranges (for checking draws against them).
     pub stage_ranges: HashMap<MeshKey, Vec<(u32, u32)>>,
     /// Model meshes' triangle counts: separate batches, continuous strip.
@@ -751,6 +796,10 @@ pub struct Prep {
     pub grounds: HashMap<u64, u8>,
     /// Material shading (off: every draw exactly as before).
     pub materials: Materials,
+    /// The draws the path tracer will draw its own light over: they take the
+    /// plain texture (their depth and motion still count), no material
+    /// shading or parallax search. Empty without path tracing.
+    pub covered: sor_native::rt::game::Covered,
     /// Textures (native keys) whose material maps the backend holds.
     pub material_maps: std::collections::HashSet<u64>,
     /// How hurt each character is, by model instance (`NativeFrame::blood`),
@@ -766,7 +815,24 @@ pub struct Prep {
     pub stats: Stats,
 }
 
+/// `SOR_RHI_COVERED=2`, for timing only: covered draws are not drawn at all,
+/// to see what their depth and motion cost (both are then missing where the
+/// path tracer paints: fog, particles and the upscaler go wrong).
+fn covered_left_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RHI_COVERED").is_ok_and(|v| v.trim() == "2"))
+}
+
 impl Prep {
+    /// Whether nothing of this draw's colour is seen (`covered`).
+    fn covers(&self, part: PartKey, mesh: MeshKey, group: u32, m: &Material) -> bool {
+        m.blend == Blend::Opaque && !m.alpha_fail && self.covered.contains(&(part, mesh, group))
+    }
+
+    fn relit_now(&self) -> bool {
+        self.relit.unwrap_or_else(sor_native::rt::relight::active)
+    }
+
     /// The renderer's rendered pixels per GS pixel (see
     /// `sor_native::backend::Backend::set_pixel_shift`).
     pub fn set_pixel_shift(&mut self, scale: [f32; 2]) {
@@ -799,6 +865,7 @@ impl Prep {
     /// cut, which drops motion history (as the wgpu backend's).
     pub fn begin_frame(&mut self, jitter: [f32; 2], camera_cut: bool) {
         self.jitter = jitter;
+        self.camera_back = None;
         if camera_cut {
             self.history.clear();
         }
@@ -826,6 +893,7 @@ impl Prep {
     pub fn replay_begin(&mut self) {
         self.replay_prev = Some(HashMap::new());
         self.replay_lerp.clear();
+        self.camera_back = None;
         if self.replay_kept.is_none() {
             self.replay_kept = Some(std::mem::replace(&mut self.history, self.before.clone()));
         }
@@ -836,6 +904,7 @@ impl Prep {
     pub fn replay_end(&mut self) {
         self.replay_prev = None;
         self.replay_lerp.clear();
+        self.camera_back = None;
         if let Some(h) = self.replay_kept.take() {
             self.history = h;
             self.current.clear();
@@ -866,6 +935,42 @@ impl Prep {
         self.replay_prev.as_ref().unwrap_or(&self.history).get(part)
     }
 
+    /// Last frame's joints and matrix of a part, for its motion vectors. A
+    /// part that was not drawn last frame (it just came into view) is taken
+    /// to have stood still while the camera moved: with no motion at all it
+    /// smeared for a frame, and a ray traced picture looked its light up in
+    /// the wrong place. SOR_NEW_PART_MOTION=0 = that.
+    fn prev_or_camera(&self, part: &PartKey, joints: &[Mat4], ws: &Mat4) -> Option<(std::sync::Arc<[Mat4]>, Mat4)> {
+        if let Some((j, w)) = self.prev_of(part) {
+            return Some((std::sync::Arc::clone(j), *w));
+        }
+        let back = self.camera_back.flatten()?;
+        Some((std::sync::Arc::from(joints), mul_wide(ws, &back)))
+    }
+
+    /// Finds [`Self::camera_back`] from the first part of `items` that was
+    /// drawn last frame too, once a frame.
+    fn find_camera_back(&mut self, items: &[&Item]) {
+        // In-between frames are given every part's last place (`replay`).
+        if !self.motion || self.replay_prev.is_some() || self.camera_back.is_some() || !new_part_motion() {
+            return;
+        }
+        let known = |part: &PartKey, ws: &Mat4| self.prev_of(part).map(|p| (*ws, p.1));
+        // Levels first: they never move. People's matrices are the camera's
+        // alone too, their own move is in their joints.
+        let stage = items.iter().filter_map(|i| if let Item::Stage(s) = i { Some(&s.draws) } else { None }).flatten().find_map(|d| known(&d.part, &d.camera.ws));
+        let found = stage.or_else(|| {
+            items.iter().find_map(|i| match i {
+                Item::Model(d) => known(&d.part, &d.camera.ws),
+                Item::Models(s) => s.draws.iter().find_map(|d| known(&d.part, &d.camera.ws)),
+                _ => None,
+            })
+        });
+        if let Some((ws, prev)) = found {
+            self.camera_back = Some(back_step(&ws, &prev));
+        }
+    }
+
     fn sampler(&self, m: &Material, scene: bool) -> usize {
         if scene && self.smooth_textures && matches!(m.texture, Some(TexRef::Native(_))) {
             4 + m.repeat as usize
@@ -892,6 +997,7 @@ impl Prep {
     /// counted in `stats.skipped`.
     pub fn prepare(&mut self, t: &Target, items: &[&Item]) -> Vec<Rec> {
         let mut out = Vec::new();
+        self.find_camera_back(items);
         for item in items {
             self.stats.items += 1;
             match item {
@@ -958,7 +1064,7 @@ impl Prep {
             Ok(x) => x,
             Err(why) => return skip(&mut self.stats, why),
         };
-        let prev = self.prev_of(&d.part);
+        let prev = self.prev_or_camera(&d.part, &d.joints, &d.camera.ws);
         let mut params = ModelParams {
             wc: d.camera.wc,
             ws: d.camera.ws,
@@ -976,7 +1082,7 @@ impl Prep {
                 },
             ],
             flags: [program, textured as u32, m.tfx as u32, m.tcc as u32],
-            prev_ws: prev.map_or(d.camera.ws, |p| p.1),
+            prev_ws: prev.as_ref().map_or(d.camera.ws, |p| p.1),
             jitter: [
                 self.jitter[0] + self.pixel_shift[0],
                 self.jitter[1] + self.pixel_shift[1],
@@ -985,12 +1091,13 @@ impl Prep {
             ],
             fx: d.program.fx(),
         };
-        let prev_joints = prev.map(|p| std::sync::Arc::clone(&p.0));
+        let prev_joints = prev.map(|p| p.0);
         // Material shading: lit programs, MODULATE with a texture that has
         // maps, a perspective camera.
         let material = match tex {
             Tex::Native(k)
                 if self.materials.on
+                    && !self.covers(d.part, d.mesh, 0, m)
                     && matches!(program, 0 | 1 | 2 | 5 | 6)
                     && m.tfx == TexFunc::Modulate
                     && self.material_maps.contains(&k) =>
@@ -1024,6 +1131,9 @@ impl Prep {
         let jlerp = self.replay_lerp.get(&d.part).copied().filter(|_| prev_joints.as_ref().is_some_and(|p| p.len() == d.joints.len()));
         let joints: std::sync::Arc<[Mat4]> = std::sync::Arc::from(&d.joints[..]);
         self.current.insert(d.part, (std::sync::Arc::clone(&joints), d.camera.ws));
+        if covered_left_out() && self.covers(d.part, d.mesh, 0, m) {
+            return;
+        }
         out.push(Rec::Model {
             pipe: PipeKey {
                 kind: Kind::Model,
@@ -1067,11 +1177,15 @@ impl Prep {
         if ranges.len() != d.groups.len() {
             return skip(&mut self.stats, "stage mesh groups differ from the draw's");
         }
-        let prev = self.prev_of(&d.part).map(|p| p.1);
+        let prev = self.prev_or_camera(&d.part, &[], &d.camera.ws).map(|p| p.1);
         // All groups or none, as the wgpu backend does.
         let mut recs = Vec::new();
-        for (m, &(first, count)) in d.groups.iter().zip(ranges) {
+        for (g, (m, &(first, count))) in d.groups.iter().zip(ranges).enumerate() {
             if count == 0 {
+                continue;
+            }
+            let covers = self.covers(d.part, d.mesh, g as u32, m);
+            if covers && covered_left_out() {
                 continue;
             }
             // A GS texture the renderer could not resolve: the GS drew
@@ -1092,7 +1206,7 @@ impl Prep {
                 offset_size: [d.camera.offset[0], d.camera.offset[1], t.gs_size[0], t.gs_size[1]],
                 misc: [d.alpha as f32, depth_scale(t.zpsm), m.alpha_param(), d.camera.fog_scale],
                 flags: [
-                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (sor_native::rt::relight::active() as u32) << 6 | self.ground_flags(m, overlay),
+                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (self.relit_now() as u32) << 6 | self.ground_flags(m, overlay),
                     textured as u32,
                     m.tfx as u32,
                     m.tcc as u32,
@@ -1104,7 +1218,8 @@ impl Prep {
                     self.jitter[1] + self.pixel_shift[1],
                     prev.is_some() as u32 as f32,
                     match m.texture {
-                        Some(TexRef::Native(k)) => self.parallax.get(&k).copied().unwrap_or(0.0),
+                        // Below 0: opaque all the same, no relief searched.
+                        Some(TexRef::Native(k)) => self.parallax.get(&k).map_or(0.0, |&d| if covers { -d } else { d }),
                         _ => 0.0,
                     },
                 ],
@@ -1112,11 +1227,11 @@ impl Prep {
             // Material shading: textured MODULATE groups whose texture has
             // maps (the eye comes from the clip matrix in the shader).
             let material = match tex {
-                Tex::Native(k) if self.materials.on && textured && m.tfx == TexFunc::Modulate && self.material_maps.contains(&k) => {
+                Tex::Native(k) if self.materials.on && !covers && textured && m.tfx == TexFunc::Modulate && self.material_maps.contains(&k) => {
                     let mt = &self.materials;
                     // Lit by real lights: the maps are shaded by those (the
                     // guessed key light follows the camera).
-                    let tune = if sor_native::rt::relight::active() { [0.0; 4] } else { [mt.specular, mt.subsurface, mt.normal, mt.ao] };
+                    let tune = if self.relit_now() { [0.0; 4] } else { [mt.specular, mt.subsurface, mt.normal, mt.ao] };
                     Some((k, MaterialParams { eye: [0.0; 4], tune, extra: mt.extra() }))
                 }
                 _ => None,
@@ -1157,6 +1272,26 @@ impl Prep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_part_looks_back_with_the_camera() {
+        use sor_native::interp::{apply, look_at, mul};
+        let view = |x: f32| look_at(&sor_native::interp::View { pos: [x, 150.0, -400.0], target: [40.0, 100.0, 0.0], up: [0.0, 1.0, 0.0] }).unwrap();
+        // The game's screen matrix: 512x448 about 2048, a large depth scale.
+        let p: Mat4 = [[600.0, 0.0, 0.0, 0.0], [0.0, 500.0, 0.0, 0.0], [2048.0, 2048.0, -1.6e7, 1.0], [0.0, 0.0, 3.3e8, 0.0]];
+        let (cur, prev) = (mul(&view(0.0), &p), mul(&view(25.0), &p));
+        let back = back_step(&cur, &prev).unwrap();
+        // Another part, with a place and turn of its own.
+        let own: Mat4 = [[0.0, 0.0, 2.0, 0.0], [0.0, 2.0, 0.0, 0.0], [-2.0, 0.0, 0.0, 0.0], [90.0, 10.0, 300.0, 1.0]];
+        let (got, want) = (mul_wide(&mul(&own, &cur), &back), mul(&own, &prev));
+        for q in [[0.0, 0.0, 0.0], [30.0, 80.0, -20.0]] {
+            let (a, b) = (apply(q, &got), apply(q, &want));
+            for k in 0..2 {
+                assert!((a[k] / a[3] - b[k] / b[3]).abs() < 0.02, "{a:?} {b:?}");
+            }
+        }
+        assert!(back_step(&[[0.0; 4]; 4], &prev).is_none());
+    }
 
     #[test]
     fn layouts_match_the_wgsl() {

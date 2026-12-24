@@ -1048,7 +1048,7 @@ impl CrowdPass {
                 part: PartKey { instance: cm.key.addr, part: 0 },
                 mesh: cm.key,
                 program: ModelProgram::Base,
-                joints: posed.joints,
+                joints: posed.joints.into(),
                 camera: rd.camera,
                 lights,
                 alpha: alpha.unwrap_or(rd.alpha),

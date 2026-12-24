@@ -94,6 +94,10 @@ fn encode(neg: bool, exp: i32, mant: u32) -> Ps2F32 {
     }
 }
 
+/// A product with a power of two stays exact where the bit at bits 10..15
+/// of the multiplier is set (and bits 1, 3, 5, 7 and 9 are clear).
+pub(crate) const KEEPS: u64 = 0x33cc_cccc_3333_3333;
+
 /// 24 x 24-bit mantissa product as the EE's multiplier forms it.
 ///
 /// The multiplier recodes `b` into radix-4 Booth digits and sums the partial
@@ -103,7 +107,7 @@ fn encode(neg: bool, exp: i32, mant: u32) -> Ps2F32 {
 /// minus 2^15, which after truncation is sometimes one ulp low. Only the low
 /// eight Booth digits reach those columns, so only they are formed here.
 #[inline]
-fn booth_product(a: u32, b: u32) -> u64 {
+pub(crate) fn booth_product(a: u32, b: u32) -> u64 {
     let exact = a as u64 * b as u64;
     // The tree's result is `exact` or `exact - 2^15`. Callers keep bits 23
     // and up (24 and up for a product of 2^47 or more), and the comparison
@@ -125,7 +129,7 @@ fn booth_product(a: u32, b: u32) -> u64 {
     // `b` then depends on its low 16 bits alone (checked against the tree
     // for every `b` in the tests). The game's matrices are full of ones.
     if a == HIDDEN {
-        let keeps = b & 0x2aa == 0 && (0x33cc_cccc_3333_3333u64 >> ((b >> 10) & 63)) & 1 != 0;
+        let keeps = b & 0x2aa == 0 && (KEEPS >> ((b >> 10) & 63)) & 1 != 0;
         return if keeps { exact } else { exact - 0x8000 };
     }
     booth_tree(a, b, exact)
