@@ -54,7 +54,7 @@ pub enum FxPreset {
 }
 
 /// Effects that have a modern version in the native post chain.
-const HAS_MODERN: [Effect; 4] = [Effect::EdgeSmoothing, Effect::Bloom, Effect::FilmGrain, Effect::ColourGrading];
+pub const HAS_MODERN: [Effect; 4] = [Effect::EdgeSmoothing, Effect::Bloom, Effect::FilmGrain, Effect::ColourGrading];
 
 impl FxPreset {
     pub const CHOICES: [FxPreset; 4] = [FxPreset::Clean, FxPreset::Original, FxPreset::Modern, FxPreset::Remake];

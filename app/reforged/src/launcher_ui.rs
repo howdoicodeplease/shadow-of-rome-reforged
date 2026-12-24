@@ -417,7 +417,7 @@ impl Model {
 
         // Header.
         text(&mut c, Face::Cinzel, 38.0, 40.0, 62.0, "SHADOW OF ROME", GOLD);
-        text(&mut c, Face::Belleza, 18.0, 42.0, 88.0, &format!("Reforged  ·  PC recompilation  ·  v{VERSION}"), MUTED);
+        text(&mut c, Face::Belleza, 18.0, 42.0, 88.0, &format!("Reforged  ·  Native PC port  ·  v{VERSION}"), MUTED);
         if cfg!(feature = "dlss") {
             // NVIDIA's DLSS licence asks for attribution on the splash/about screen.
             c.text_right(fonts, Face::Belleza, 14.0 * s, (W - 40.0) * s, 88.0 * s, "Uses NVIDIA DLSS technology", MUTED);

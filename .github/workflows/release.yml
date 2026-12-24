@@ -35,6 +35,9 @@ jobs:
             Write-Warning 'DLSS SDK not usable: building without DLSS'
             Remove-Item -Recurse -Force dlss-sdk -ErrorAction SilentlyContinue
           }
+      - name: Fetch the DirectX shader compiler, FSR and XeSS libraries
+        shell: pwsh
+        run: ./tools/release/fetch-sdks.ps1
       - name: Build the release zip
         shell: pwsh
         run: ./tools/release/make-release.ps1

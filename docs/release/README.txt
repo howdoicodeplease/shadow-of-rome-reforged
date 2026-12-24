@@ -1,9 +1,9 @@
 Shadow of Rome: Reforged
 ========================
 
-A PC recompilation of Shadow of Rome (PS2, 2005): the original game logic,
-ported to Rust, with a new PC renderer, widescreen, high frame rates,
-controller support, mods and more.
+A native PC port of Shadow of Rome (PS2, 2005), rebuilt in Rust from a
+decompilation: the original game logic with a new PC renderer, widescreen,
+high frame rates, controller support, more modes, co-op, mods and more.
 
 NO GAME CONTENT IS INCLUDED. You need your own copy of the game: a disc
 image (.iso) of the PAL release, SLES-52950. Reforged checks it and copies
@@ -32,6 +32,13 @@ Install
 
 Windows SmartScreen may warn about an unknown publisher the first time:
 click "More info", then "Run anyway".
+
+If Windows says VCRUNTIME140.dll or MSVCP140.dll is missing, install
+Microsoft's Visual C++ Redistributable (x64) and start the game again:
+https://aka.ms/vs/17/release/vc_redist.x64.exe
+
+Updating from an older version: copy the new files over the old folder. Your
+installed game, settings and saves stay where they are.
 
 
 The launcher
@@ -63,6 +70,18 @@ To skip the launcher, untick "Show this launcher at start". Start the exe
 with --launcher (e.g. from a shortcut) to see it again.
 
 
+More modes
+----------
+Title menu > More Modes: Endless Arena, Gladiator's Trial, Boss Rush, Weekly
+Challenge, Arena Maker, Team Fights, Survive Together, versus and Chapter
+Select. Several can be played with friends on one PC or online. Online, every
+PC needs the same version of Reforged; the host's router must let port 7777
+(TCP and UDP) in, which the game asks it to do by itself.
+
+Arenas you make are files in arenas\. To play one from a friend, put the file
+there.
+
+
 Keys
 ----
 F1 settings menu, F5/F6 save/load anywhere, F7 performance overlay,
@@ -72,7 +91,12 @@ F9 widescreen on/off, F11 fullscreen/windowed, ` (backquote) bug report.
 Files in this folder
 --------------------
 Shadow of Rome.exe   the game and launcher
-nvngx_dlss.dll       NVIDIA DLSS (Anti-aliasing = DLSS, RTX GPUs, Vulkan)
+nvngx_dlss*.dll      NVIDIA DLSS and Ray Reconstruction (RTX GPUs)
+amd_fidelityfx_*.dll AMD FSR 4 / 3.1
+libxess.dll          Intel XeSS
+dxcompiler.dll, dxil.dll
+                     Microsoft's shader compiler (ray tracing on DirectX 12)
+openxr_loader.dll    VR (OpenXR)
 game\                the game data, copied from your disc (never share it)
 saves\, *.ini        your saves and settings
 mods\                mods; mods\load-order.txt switches them on and off

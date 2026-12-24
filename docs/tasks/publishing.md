@@ -87,5 +87,4 @@ later game versions.
 
 ## 7. Later releases
 
-Bump the version, commit, `git push`, run `Make release.bat`, new tag
-(`v0.1.1`), new GitHub release.
+Follow `docs/release/RELEASING.md`.

@@ -28,9 +28,11 @@ disc, SLES-52950) as an `.iso` disc image.
 
 You need Windows 10 or 11 (64-bit), a graphics card with Vulkan 1.3 or
 DirectX 12, and about 5 GB of free space. DLSS needs an NVIDIA RTX card;
-everything else works on any vendor. If Windows says `VCRUNTIME140.dll` is
+everything else works on any vendor. If Windows says `VCRUNTIME140.dll` or `MSVCP140.dll` is
 missing, install Microsoft's
 [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+If Windows shows "Windows protected your PC", click **More info**, then
+**Run anyway**: the exe is not signed.
 
 ## Contents
 
@@ -62,6 +64,7 @@ Everything not in the launcher is in the game: press **F1**.
 | Key | Does |
 | --- | --- |
 | F1 | Settings menu (every PC feature has an on/off switch here) |
+| Ctrl, Shift, Tab, E, G | Crouch, walk, lock on, grab, drop (all keys: F1 > Controls) |
 | F5 / F6 | Save / load anywhere |
 | F7 | Performance overlay |
 | F9 | Widescreen on/off |
@@ -70,13 +73,15 @@ Everything not in the launcher is in the game: press **F1**.
 
 If the game crashes, `crash-log.txt` in the game folder says why.
 
-**Online co-op** works by IP address: the host's game asks the router to
+**Online co-op** needs the same version of Reforged on every PC. It works by IP address: the host's game asks the router to
 open port **7777 (TCP and UDP)** by UPnP. If the router has UPnP off, forward
 that port to the host's PC by hand. Joining through Steam's relay (for
 routers that let nothing in) also needs `steam_api64.dll` next to the exe,
 which the zip does not include (Valve's terms).
 
 ## What's new
+
+Changes in each version: [CHANGELOG.md](CHANGELOG.md).
 
 Every addition can be switched off in F1, so the game can still be played
 exactly as the original.
@@ -86,24 +91,44 @@ exactly as the original.
 - Widescreen and ultrawide (16:9 to 32:9) with HUD placement, FOV and 16:9
   title and menu screens.
 - High frame rates (cap up to 1000 fps) with in-between frames; the game
-  logic still runs at its original 60 Hz.
+  logic still runs at its original 60 Hz. Experimental: movement, animation
+  and camera at your frame rate (F1: Game step).
 - Anti-aliasing and upscaling: TAA, NVIDIA DLSS, AMD
-  FSR, Intel XeSS.
+  FSR, Intel XeSS. (DLSS frame generation is not in the zip: build it
+  yourself with NVIDIA's Streamline SDK.)
 - Optional ray tracing and path tracing, PBR materials, reflections, ambient
-  occlusion, dynamic fire and torch lights, tone mapping and HDR.
-- Native shadows, water, blood, particles and every screen effect, each with
+  occlusion, dynamic fire and torch lights, tone mapping and HDR. With ray
+  tracing on, real lights replace the light painted into the PS2 levels.
+- Optional depth of field, focus blur, drifting mist, a modern sky, and 3D
+  walls and ground.
+- Native shadows, water, blood, smoke, particles and every screen effect, each with
   its own switch.
 - Extras: cloth physics, 3D crowd, footprints, dust, wet surfaces, parallax
   floors, draw-distance option, persistent bodies, crisp HD text.
 - Optional AI-enhanced textures, HD movies and 16:9 menu art, generated on
   your own PC from your own copy.
 
+**More modes** (title menu > More Modes; each can be hidden in F1 > Extras)
+
+| Mode | Players | What it is |
+| --- | --- | --- |
+| Endless Arena | 1 | Waves of gladiators that never end |
+| Gladiator's Trial | 1-4, here or online | Endless waves; pick an ability after each one |
+| Boss Rush | 1 | Every boss of the story in a row, against the clock |
+| Weekly Challenge | 1 | One set fight a week, the same for everyone |
+| Arena Maker | 1-4, here or online | Build, play and share your own arena fights |
+| Team Fights | 1-4, here or online | Red against Blue; computer fighters fill the empty places |
+| Survive Together and versus | 2-4, here or online | Co-op waves, or fight each other |
+| Chapter Select | 1 | Play a chapter you have reached again |
+
 **Gameplay and comfort**
 - Save anywhere, save backups, PCSX2 save import.
 - Difficulty levels (Story, Nightmare, Insane, Shadow of Rome, Custom).
 - Optional parry, mini map with guard vision cones, travel map, skip
   Octavianus missions, co-op mode.
-- Fast loading and fast transitions.
+- Stealth guards who take a moment to notice you and have to tell each other
+  (or the original's, in F1).
+- Fast loading; changing area keeps the picture up instead of a black screen.
 
 **Controls, audio, accessibility**
 - Controller presets, dead zones, DualSense and Xbox haptics, gyro, pressure
@@ -152,6 +177,7 @@ Every row can be found with the search box at the top of the menu.
 - **  Skipped: cutscenes** (default: Skip; choices: Skip / Watch): Watch: a skipped mission's opening, middle and closing cutscenes still play, only the sneaking is skipped. Skip: straight to the end of the mission.
 - **  Skipped: recap card** (default: On; choices: On / Off): After a skipped mission, a 16:9 card sums up what Octavianus saw and learned. Press Enter, Space or Cross to go on.
 - **  Skipped: Fortune Coins** (default: Add; choices: Add / Lose): Add: the Fortune Coins a skipped mission holds (on the ground, in breakable objects and on guards) go into Octavianus's purse, as if he had picked them all up. Lose: no coins, like an unplayed mission.
+- **Guard sight** (default: Original; choices: Original / Reduced / Short): How far and how wide the guards in Octavianus's stealth missions see you. Original: as the game has it. Reduced: three quarters as far and a little narrower. Short: half as far and narrower. A guard still notices you right beside it, and walls block its view as before. Takes effect at once; the mini map's cones follow. Other enemies are not changed.
 - **Guards notice you** (default: Gradually; choices: Gradually / Instantly): Gradually: a guard in Octavianus's stealth missions who sees you takes about a second to be sure, less when you are close or running, more when you crouch. A mark over him fills while he looks and empties when you get out of sight; red means he raises the alarm. Instantly: the original game, alarm at first sight.
 - **Guards alert others** (default: By shouting; choices: By shouting / All at once): By shouting: only the guard who saw you knows. He shouts, and guards who can hear him join in (12 metres in the open, 6 through walls); after that he tells whoever he comes near. The others keep their rounds. All at once: the original game, every guard in the area knows where you are the moment one of them sees you.
 - **Drop prompt** (default: On; choices: On / Off): Shows the key or controller button that drops what Octavianus holds, under his item box while he holds something. Off: the original game, which never says.
@@ -221,7 +247,7 @@ Every row can be found with the search box at the top of the menu.
 - **Aspect ratio** (default: Match screen; choices: Match screen / 16:9 / 16:10 / 21:9 / 32:9 / Original 4:3): Wide shapes show more to the sides, for 16:9, 16:10 and ultrawide screens. Match screen follows the window. F9 switches to 4:3 and back.
 - **HUD position** (default: Screen edges; choices: Screen edges / 16:9 area / Original 4:3): Where the HUD sits on a wide picture: at the screen's edges, within a 16:9 area in the middle, or where the PS2 put it.
 - **Field of view** (default: Original; choices: Original / 105% / 110% / 115% / 120% / 125% / 130%): How much of the scene the camera shows. Only the picture changes; the game's own camera is not touched.
-- **Cutscenes** (default: Wide; choices: Wide / Original 4:3): Wide shows in-game cutscenes as wide as the screen. Original 4:3 keeps the game's framing, with bars at the sides.
+- **Cutscenes** (default: Black bars; choices: Black bars / Fill screen / Original 4:3): Black bars keeps the game's bars above and below in-game cutscenes. Fill screen shows them on the whole screen, as the movies are: the camera is a little closer, so a strip at each side is cut off. Original 4:3 has bars all round.
 
 **Frame rate**
 
@@ -232,6 +258,8 @@ Every row can be found with the search box at the top of the menu.
 - **In-between frames** (default: On; choices: On / Off): Adds frames between the game's 60 a second, on top of the game's own: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The frame rate goes above 60 as far as your GPU allows (Frame rate cap limits it). The game itself always runs at 60, exactly as before.
 - **Frame timing** (default: Free; choices: Free / Fit): Free: like other PC games, every frame shown is drawn for its own moment, one after another as fast as your PC allows, and none waits for room between the game's frames. The picture is about one game frame (17 ms) behind the game. Fit: the game's frame is shown at once and in-between frames are only added where they fit before the next one (the old way).
 - **Keep game speed** (default: On; choices: On / Off): On: when your GPU can't draw 60 frames a second, the game itself still runs at full speed and the frames it can't keep up with are skipped, like other PC games. Off: the game slows down with the GPU, as the PS2 did.
+- **Even frame pacing** (default: Off; choices: Off / On): On: pictures come evenly spaced, each a fixed time after its moment in the game, so motion feels steady even when the graphics card takes a few ms more or less for some of them; the picture is about 4 ms later. Off: each picture is shown as soon as it is ready (a little sooner, less even). Only with VSync off.
+- **Game step (experimental)** (default: 60 a second; choices: 60 a second / Every frame): Every frame: each picture shows movement, turning, animation and the camera where the game has them at that very moment, with your newest input, however many frames a second your PC draws. Enemy choices, hits, combos and timers still happen 60 times a second, so the game keeps its speed. Takes more processor time. Needs the PC 3D renderer. If your graphics card has no time to spare, the game shows its own 60 pictures a second until it has. 60 a second: as before.
 - **Frame generation** (default: Off; choices: Off / 2x / 3x / 4x): NVIDIA DLSS frame generation: the GPU adds 1 to 3 made-up frames after each real one, for a much higher frame rate on RTX 40 and 50 cards. Turns TAA on (it needs motion vectors) and VSync off, and replaces In-between frames while on. Needs NVIDIA's Streamline files next to the exe (sl.*.dll, nvngx_dlssg.dll) and takes effect at the next start.
 
 **Anti-aliasing**
@@ -253,6 +281,7 @@ Every row can be found with the search box at the top of the menu.
 - **Fire flicker** (default: Off): Campfires, torches and braziers flicker: their light pulses and sways with the flames, in Dynamic lights and in Path tracing (needs one of them on to be seen). Off keeps fires steady; the Original effects preset turns it off.
 - **Fire embers** (default: On; choices: On / Off): Glowing embers rise from campfires, torches and braziers, drift and cool from orange to red. Works with or without ray tracing. Off shows the game's fires as they were; the Original effects preset turns it off.
 - **Lamp and fire brightness** (default: 100%): With dynamic lights: how brightly candles, wall lamps, torches and fires light the room around them. 100% is tuned so a candle lights the wall it hangs on and a camp fire lights the camp; lower it for darker, moodier rooms, raise it for stronger firelight.
+- **Light sources** (default: Off): Where the light comes from with ray tracing or path tracing on. Visible: from the sun, sky, moon, flames, lamps, candles and windows of the place (a few soft lamps stay in corners none of them reaches), with darker nights, the arena crowd standing in the same sun and shade as the stands, and (path tracing) every light of a place on at once, wherever you walk. Before: extra lamps nobody can see fill in some rooms and nights, and only the 32 lights that matter most around you are on.
 - **Fire area lights** (default: Off): With path tracing, fires (campfires, torches, braziers) light the scene as glowing balls the size of their flames, so the shadows they cast are soft and widen away from the object, like real firelight. Off: each fire is a single point with hard-edged shadows, as before.
 
 **Path tracing**
@@ -260,7 +289,7 @@ Every row can be found with the search box at the top of the menu.
 - **Path tracing** (default: Off; choices: Off / On): Lights the 3D with path tracing: the sun, torches and other lights cast real shadows from everything, light bounces between surfaces and shiny parts get traced reflections. It replaces the game's own lighting, so it looks less like the original. Needs a GPU with ray tracing; heavy. Turning it on sets anti-aliasing to DLSS and upscaling to Performance: with anti-aliasing Off or TAA it traces every pixel of the full screen, about 4x slower. Off keeps the original lighting.
 - **Ray Reconstruction** (default: Off): Uses NVIDIA DLSS Ray Reconstruction to clean up the path tracer's noise: sharper, steadier light than the built-in denoiser. Needs an RTX GPU, a recent driver and a build with DLSS; otherwise the built-in denoiser is used. Only matters with Path tracing on.
 - **Radiance cache** (default: Off): Path tracing keeps a cache of the light bouncing around the world (a SHaRC-style hash grid). On: bounce light also carries light from every further bounce, so rooms and shaded corners fill with light more like the real thing, and most bounce rays take the cached light instead of tracing on, which is faster. Off: one or two bounces as before. Only matters with Path tracing on.
-- **Blue-noise sampling** (default: Off): Path tracing spreads its first random choices per pixel (bounce and reflection directions, which light to sample, soft-shadow jitter) as blue noise across the screen and over frames, instead of plain random. The light is the same on average; the leftover noise is finer and evenly spread, so the denoiser (or Ray Reconstruction) gets a cleaner, steadier picture. Off: plain random, as before. Only matters with Path tracing on.
+- **Blue-noise sampling** (default: Off): Path tracing spreads its first random choices per pixel (bounce and reflection directions, which light to sample, soft-shadow jitter) as blue noise across the screen and over frames, instead of plain random. The light is the same on average; the leftover noise is finer and evenly spread, so the denoiser gets a cleaner, steadier picture. Off: plain random. Only matters with Path tracing on and Ray Reconstruction off: Ray Reconstruction always gets plain random (it kept the blue noise as slanted ripples on walls).
 - **Reflection path reuse** (default: Off): Path tracing lets each glossy reflection (polished metal, wet stone, armour) reuse the reflected paths it found last frame, re-weighted for this frame's view (ReSTIR path reuse). Same reflections on average with less flicker and noise, for a small cost (a few more textures read and written). Mirror-like surfaces are left as they are. Off: each frame's reflection rays alone. Only matters with Path tracing on.
 - **Bounce light rays** (default: Half per frame): Path tracing: how many pixels trace new bounce-light rays each frame. Half per frame: alternate pixels each frame, the others keep the bounce light they found last frame (re-weighted for this frame, ReSTIR), which costs about half of the bounce-light rays and looks the same when still; moving lights catch up one frame later. Every pixel: new rays everywhere every frame. Only matters with Path tracing on.
 - **Skin subsurface scattering** (default: Off): Path tracing lets light soak into skin and come out a little further on: for each skin pixel it traces short rays to nearby points on the surface, with red travelling furthest, as in real skin. Shadow edges on faces and arms turn soft and warm (light shining through thin parts like ears is not done yet). On: real skin's distances. Strong: three times further, which shows more at the game's camera distances. Needs the skin maps of the material pack (mods\pbr-materials). With regular ray tracing (path tracing off) skin gets the same soft, warm shadow edges from the traced shadows, and is shaded as rough skin, never as metal. Off: skin lit like any other surface.
@@ -268,6 +297,7 @@ Every row can be found with the search box at the top of the menu.
 **Materials**
 
 - **Parallax surfaces** (default: Off; choices: Off / Low / Medium / High): Gives floors and walls real depth: sand, stone and brick show relief that shifts with the camera (parallax occlusion mapping). Uses a texture pack's height maps, or reads them from the textures. Native renderer only; the Original effects preset turns it off.
+- **3D walls and ground** (default: Off; choices: Off / On): Joints between stones, planks and cobbles become real shapes instead of a trick of the texture: they stand out at edges and corners and catch light and shadow, with ray tracing too. Replaces Parallax surfaces where it draws. Only the picture changes: walking and hits stay the same. Rough stone, brick and rock go deep; plaster, wood and marble only a little. Works in the areas of the story. Costs memory and some speed.
 - **Material shading** (default: Off; choices: Off / On): Shades characters, weapons, floors and walls with full materials: bumps from normal maps, soft light through skin (subsurface scattering), shine on metal, leather and stone, and darker cracks. Needs the material pack (for now made with the developer tool Make materials.bat) and the Vulkan or DX12 renderer. Off draws them exactly as the game does; the Original effects preset turns it off.
 - **Eye and teeth gloss** (default: Off): Wet, sharp highlights on eyes and a soft sheen on teeth, where the material pack marks them (eye and teeth boxes in mods\pbr-materials\materials.txt). Part of Material shading: needs it on.
 - **Skin sweat** (default: Off): A damp sheen on skin that catches the light, stronger on Heavy. Part of Material shading: needs it on.
@@ -281,6 +311,7 @@ Every row can be found with the search box at the top of the menu.
 - **Octavianus** (default: Male; choices: Male / Female): Female draws Octavianus as a woman in every outfit: a remade figure and face on the same skeleton and animations, with a Roman hairstyle (mods\octavianus-female). Male is the game's Octavianus. Models you imported (Game > Modding > Import character model) follow. Only the picture changes; the story, voice and gameplay stay as they are. Native renderer only.
 - **Cloth physics** (default: On; choices: On / Off): Kilts, tunic hems, skirts and robes swing and sway with the character's movement and a light breeze instead of moving stiffly with the hips. Only the picture changes: the game's animation, hits and saves are exactly as before. Native renderer only. Off draws them exactly as the game does; the Original effects preset turns it off.
 - **Detailed crowd** (default: On; choices: On / Off): The arena stands fill with animated 3D spectators (the game's own townsfolk) in place of the flat crowd pictures on screen: they sway, look around and cheer, pump their fists or clap as the crowd meter fills. Only the picture changes: the game plays exactly as before. Native renderer only; heavier on the graphics card (about a million extra triangles in a full arena). Off draws the crowd exactly as the game does; the Original effects preset turns it off.
+- **Street crowds** (default: 3D; choices: 3D / Flat): The crowds in streets and squares, such as the Forum at night. 3D: real people stand where the game has flat cut-outs and crude folded figures. They are the game's own townspeople and legionaries, in the same clothes as the people in front of them; they shift their weight and look around, and are lit like everyone else, with ray tracing too. Only the picture changes: the game plays exactly as before. Costs some graphics card time in a full square. Flat: the crowd as the game draws it; the Original effects preset picks this.
 - **Crowd in ray tracing** (default: Off): How the detailed crowd's spectators take part in ray tracing and path tracing (their shadows, bounce light and reflections). Full traces every spectator in their exact pose, rebuilt every frame: the most exact, and very heavy on the processor with a full arena. Instanced traces each spectator as the nearest of a few shared canned poses, placed like a copy: far faster, and only their shadows can be a beat behind their movement. Off leaves the crowd out of the rays. The crowd you see on screen is the same in all three.
 - **Persistent bodies** (default: Off; choices: Off / Keep 8 / Keep 16 / Keep 32 / Keep 64 / Keep 128): Defeated enemies stay on the ground instead of fading away, up to this many (oldest go first; cleared when you leave the area). Only the picture changes: the game still removes them, so spawns, AI and saves are exactly as before. Native renderer only; held weapons stay with the body, blood and dropped weapons are not kept yet.
 
@@ -294,13 +325,16 @@ Every row can be found with the search box at the top of the menu.
 **Atmosphere**
 
 - **Fog and light shafts** (default: Off; choices: Off / Light / Medium / Heavy): Atmosphere on the 3D: haze that thickens with distance and hangs low near the ground, lit by the sky's colour and glowing around the sun, plus light shafts from bright sky around the sun. Light is a faint haze, Heavy a misty day. The game's own fog is kept. Needs the Vulkan or Direct3D 12 renderer.
-- **Sky** (default: Original; choices: Original / Physical / Blend): Physical redraws the sky as real air would light it: blue overhead, pale at the horizon, warm near a low sun, with a sun disk and slowly drifting clouds. Blend keeps the game's painted clouds over the new sky. Both are matched to each stage's own sky brightness, so dusk and night stay dark. Original is the game's sky; the Original effects preset sets it back. Needs the Vulkan or Direct3D 12 renderer.
+- **Drifting mist** (default: Off; choices: Off / On): In the few places where the game has mist, it hangs in the world as slow drifting banks: thin around you, thicker with distance, lying low, with things standing in it. Elsewhere it does nothing. Separate from the game's own Mist under Game effects, which slides a flat pattern over the screen. Needs the Vulkan or Direct3D 12 renderer.
+- **Sky** (default: Original; choices: Original / Modern): Modern replaces the painted skies: clouds with real depth that drift slowly by, a sun or moon where the light comes from, and stars at night. Every place keeps its own mood and time of day, and the hills and towns in front of the sky stay. The first time you see a sky its clouds are made in the background for a few seconds, then kept. Original is the game's painted sky. Needs the Vulkan or Direct3D 12 renderer.
 - **Volumetric light** (default: Off; choices: Off / Light / Medium / Heavy): Sunlit fog that shadows fall through: light shafts from behind pillars, walls and people, haze that hangs near the ground. With ray tracing on the shadows in the fog are ray traced; otherwise they come from the screen. Light is subtle, Heavy a misty morning. Needs the Vulkan or Direct3D 12 renderer.
 - **Cloud shadows** (default: Off; choices: Off / On): Slow-moving shadows of clouds drifting over the ground and walls outdoors, and the same clouds dimming the light in the fog. Needs the Vulkan or Direct3D 12 renderer.
 
 **Camera**
 
 - **Motion blur** (default: Off; choices: Off / Low / High): Modern motion blur on the 3D, like a film camera's shutter: every pixel blurs along its own motion, so turning the camera smears the world and a swinging sword, arm or running fighter blurs along its own path, while still things stay sharp. The blur is the same length at any frame rate (in-between frames at high fps included). Low is a short shutter, High a longer one. Camera cuts are never blurred. The HUD stays sharp. Off in the Original style. Separate from the game's own blur effect. Needs the Vulkan or Direct3D 12 renderer.
+- **Depth of field** (default: Off; choices: Off / Low / High): A real lens's blur on the far distance: bright spots open into soft discs, and nearer things keep clean edges. It starts and ends where the game's designers set it for each area. Low is gentle; High is wider and also softens what is right in front of the camera. Your character, enemies near you and the HUD stay sharp. Separate from the game's own Depth of field under Effects. Needs the Vulkan or Direct3D 12 renderer.
+- **Focus blur** (default: Off; choices: Off / On): In the places where the game focuses on one spot (parts of the villas and some scenes), what lies behind it goes softly out of focus, with the same lens blur as Depth of field. Elsewhere it does nothing. Separate from the game's own Focus blur under Game effects. Needs the Vulkan or Direct3D 12 renderer.
 - **Lens glare** (default: Off; choices: Off / Low / High): Glare from a real lens: faint coloured ghosts mirrored across the screen and a soft halo from the brightest spots (sun, fire, bright sky). Separate from the game's own lens flare effect. Needs the Vulkan or Direct3D 12 renderer.
 - **Chromatic aberration** (default: Off; choices: Off / Low / High): Colour fringes that grow towards the edges of the screen, as a real lens splits red and blue slightly. The middle of the screen stays sharp. Needs the Vulkan or Direct3D 12 renderer.
 - **Vignette** (default: Off; choices: Off / Low / High): Corners slightly darker than the middle, as a real lens shades them, drawing the eye to the centre. Needs the Vulkan or Direct3D 12 renderer.
@@ -308,9 +342,8 @@ Every row can be found with the search box at the top of the menu.
 **World**
 
 - **Textures** (default: Remastered; choices: Remastered / Original / Enhanced): Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (for now made with the developer tool Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN), made by the launcher's Generate enhanced textures extra. Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.
-- **Texture edges** (default: Smooth; choices: Smooth / Original): Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, Enhanced/Remastered textures that repeat (sand floors, walls) are joined back up where each copy meets the next, and the rest blend their outermost texels back to the game's own colour so neighbouring textures line up again. Only a texture's border changes. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs exactly as they are; the Original effects preset sets it back.
 - **Draw distance** (default: 2x; choices: 2x / 3x / 4x / Original / 1.5x): Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.
-- **Shadow overlap** (default: Merge; choices: Merge / Original): Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.
+- **People in the distance** (default: Full detail; choices: Full detail / Original): Full detail keeps everyone in their detailed model however far away they stand. The PS2 swapped people for a simple version with about a third of the detail from 7 metres on, which shows on a sharp screen. Only the picture changes. Online, everyone uses the host's choice. Original is the PS2's swap (further away with Draw distance above Original); the Original effects preset sets it back.
 - **Foliage wind and grass** (default: On; choices: On / Off): Trees, bushes and vines sway in a gusting breeze, and grass tufts grow out of the grass patches on the ground and sway with it. Only the picture changes: the game plays exactly as before. Native renderer only. Off draws the plants exactly as the game does; the Original effects preset turns it off.
 - **Blood on the ground** (default: Keep 256; choices: Keep 256 / Keep 512 / Original (64) / Keep 128): How many pools of blood stay on floors and walls before the oldest fades. The PS2 game keeps 64. Only the picture changes, but fades come later, so later random rolls differ from the original. Original keeps the game exactly as it was.
 - **Blood look** (default: Realistic; choices: Realistic / Original): Realistic: blood on the ground lies on the real surface (over bumps in the sand, down steps, on slopes) instead of flat squares floating over it, with rounded liquid edges. Fresh blood is wet and glossy dark red and catches the light; it dries to a matte brown over a few minutes. Original: the game's own flat splats. Only the picture changes. Needs the Vulkan or Direct3D 12 renderer.
@@ -324,17 +357,17 @@ Every row can be found with the search box at the top of the menu.
 - **Preset** (default: Clean; choices: Clean / Original / Modern / Remake): Sets every effect at once. Clean: all off. Original: as the game drew them. Modern: sharp new versions where there are some. Remake: the Full Remake's look, none of the game's old full-screen filters (the remake's own tone mapping, glare, fog and motion blur replace them), only heat shimmer kept.
 - **Afterimage trail** (default: Off; choices: Off / Modern (coming) / Original): The faint ghost that trails behind moving characters. Off gives a sharp picture in motion.
 - **Strength**: How strong afterimage trail is: 100% is the game's own, 0% none, 200% double.
-- **Glow** (default: Off; choices: Off / Modern (coming) / Original): The soft glow streaked around bright lights and skies (the game's directional glow).
+- **Glow** (default: Off; choices: Off / Modern / Original): The soft glow streaked around bright lights and skies (the game's directional glow).
 - **Strength**: How strong glow is: 100% is the game's own, 0% none, 200% double.
 - **Depth fog** (default: Off; choices: Off / Modern (coming) / Original): The coloured fog that fades distant parts of a place.
 - **Strength**: How strong depth fog is: 100% is the game's own, 0% none, 200% double.
 - **Depth of field** (default: Off; choices: Off / Modern (coming) / Original): The blur on things far from (or very near) the camera.
 - **Strength**: How strong depth of field is: 100% is the game's own, 0% none, 200% double.
-- **Edge smoothing** (default: Off; choices: Off / Modern (coming) / Original): The PS2's edge anti-aliasing. Softens the whole picture and leaves faint lines at high resolution.
+- **Edge smoothing** (default: Off; choices: Off / Modern / Original): The PS2's edge anti-aliasing. Softens the whole picture and leaves faint lines at high resolution.
 - **Strength**: How strong edge smoothing is: 100% is the game's own, 0% none, 200% double.
-- **Film grain** (default: Off; choices: Off / Modern (coming) / Original): The fine moving noise laid over the picture.
+- **Film grain** (default: Off; choices: Off / Modern / Original): The fine moving noise laid over the picture. Modern is a film-like grain of the same size on every screen; Original is the PS2's repeating tile.
 - **Strength**: How strong film grain is: 100% is the game's own, 0% none, 200% double.
-- **Colour grading** (default: Off; choices: Off / Modern (coming) / Original): The game's colour tint. Off shows the colours untouched.
+- **Colour grading** (default: Off; choices: Off / Modern / Original): The game's colour tint. Off shows the colours untouched.
 - **Strength**: How strong colour grading is: 100% is the game's own, 0% none, 200% double.
 - **Haze** (default: Off; choices: Off / Modern (coming) / Original): The sand haze, dust and fog over the arenas and other outdoor places.
 - **Strength**: How strong haze is: 100% is the game's own, 0% none, 200% double.
@@ -616,8 +649,8 @@ Every row can be found with the search box at the top of the menu.
 - **Chapter select on the title** (default: On; choices: On / Off): Adds Chapter Select to the title menu's More Modes screen, the same list and difficulty choice as the rows above. Off: only here in F1.
 - **Boss Rush on the title** (default: On; choices: On / Off): Adds Boss Rush to the title menu's More Modes screen: you alone against every boss of the story in a row, from Barca to Antonius, against the clock. You start each fight with full life; fall and you face the same boss again while your total keeps counting. Loads and the pause menu do not count. Your best times are kept for each difficulty. Off: the entry is gone and the game is untouched.
 - **Gladiator's Trial on the title** (default: On; choices: On / Off): Adds Gladiator's Trial to the title menu's More Modes screen: endless arena waves, alone or with up to 3 friends (here or online), and after each cleared wave every player picks one of three abilities (Flaming Blade, Triple Shot, Iron Skin and more), with a rare pick every 5th. Your best wave is kept. Off: the entry is gone and the game is untouched.
-- **Team Fights on the title** (default: On; choices: On / Off): Adds Team Fights to the title menu's More Modes screen: Red against Blue in one of the game's arenas. 1 to 4 players each pick a side, computer gladiators fill the empty places (1 to 6 fighters a side), and the first team to win 3 rounds takes the match. Off: the entry is gone and the game is untouched.
 - **Arena Maker on the title** (default: On; choices: On / Off): Adds Arena Maker to the title menu's More Modes screen: pick one of the game's arenas, put in fighters, weapons, crates and catapults, set the waves, the weather and how it is won, try it at once, and play it alone or with up to 3 friends. Arenas are small files in the arenas folder that you can share. Off: the entry is gone and the game is untouched.
+- **Team Fights on the title** (default: On; choices: On / Off): Adds Team Fights to the title menu's More Modes screen: Red against Blue in one of the game's arenas. 1 to 4 players each pick a side, computer gladiators fill the empty places (1 to 6 fighters a side), and the first team to win 3 rounds takes the match. Off: the entry is gone and the game is untouched.
 - **Wave runs move between arenas** (default: On; choices: On / Off): Endless Arena, Survive Together and Gladiator's Trial: every 3 cleared waves the fight moves on to another of the game's arenas, in a new shuffled order each run, and that arena's own opening fight is the next wave. Off: the whole run stays in the first arena.
 - **Wave runs have weather** (default: On; choices: On / Off): Wave runs roll the weather for each arena: clear, rain or snow. Rain makes the sand slippery (your steps slide on a little), snow slows every step. Drawn falling over the arena by the PC renderer. Off: always clear.
 - **Wave modifiers** (default: On; choices: On / Off): From wave 3 each wave can bring a twist, more of them the longer you last: twice the gladiators, glass bones (every hit hurts more), gifts from the stands (weapons thrown in), brittle steel, burning blades (every blow sets fire) or starting at half life. Shown under the wave number. Off: plain waves.
@@ -663,8 +696,12 @@ Every row can be found with the search box at the top of the menu.
 - **Menus and HUD** (default: True shape; choices: True shape / Stretched): True shape keeps the HUD, menus and movies as the game drew them, with bars beside 4:3 screens. Stretched fills the screen.
 - **Menu screens** (default: 16:9 pictures; choices: 16:9 pictures / Fill screen / Original 4:3): 16:9 pictures draws the title, menus, briefings and other 2D screens from 16:9 versions of their pictures (wide-art folder, or a mod's), so they fill the screen like the game; screens without one use Fill screen. Fill screen keeps them their shape in the middle with the sides carrying on their edges softly. Original 4:3 shows black bars at the sides.
 - **Title screen** (default: Modern 16:9; choices: Modern 16:9 / Original): Modern 16:9 draws the title screen at your screen's resolution: the picture fills a wide screen from the first frame, "Shadow of Rome" is drawn as sharp metal letters, and the menu lines are spaced so they never overlap. Original shows the game's own title (its 4:3 picture and sprite menu).
-- **Movies** (default: HD; choices: HD / Original / PS2 way): HD plays the upscaled movies the launcher's Upscale movies extra made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution. PS2 way decodes them into game memory as the PS2's video chip did and copies them to the screen pixel for pixel. The two captions painted into the forest movie before the first camp are drawn as sharp text instead, except with PS2 way.
-- **Text** (default: Crisp; choices: Crisp / Original): Crisp redraws the game's text with a sharp font at any size. F8 also switches.
+- **Pause menu** (default: Modern; choices: Modern / Original): Modern draws the pause menu at your screen's resolution, in the same style as these settings. Every line does what it always did. Original shows the game's own menu.
+- **Movies** (default: HD; choices: HD / Original): HD plays the upscaled movies the launcher's Upscale movies extra made (the original where a movie has none yet). Original plays the game's own movies, decoded straight to the graphics card and drawn smoothly at your resolution.
+- **Text** (default: Crisp; choices: Crisp / Original): Crisp redraws the game's text with a sharp font at any size, in messages, on the HUD and in the game's pictures. F8 also switches.
+- **Button icons** (default: Your device; choices: Your device / Original PS2): Your device shows sharp icons for what you are playing with: PlayStation, Xbox or Nintendo buttons, or your keys and mouse. Original PS2 shows the game's own button pictures whatever you play with.
+- **Item pictures** (default: Sharp; choices: Sharp / Original PS2): Sharp gives the small pictures on the HUD clean edges: the weapons, shields, food and other things you hold, and with the Modern HUD style the coin (drawn anew) and Octavianus's item box. The pictures stay the same. Original PS2 shows the game's own, or your texture set's.
+- **Message wording** (default: Your device; choices: Your device / Original PS2): Your device makes tutorials and hints name the keys or controller buttons you are playing with (the RB button, the G key), and puts a few spelling slips in the English text right. Original PS2 keeps the game's own words. English only.
 - **HUD style** (default: Modern; choices: Modern / Exact): Modern draws the arena's crowd meter in code, sharp at any size: it shows the crowd's true excitement (the game's own bar jitters a few pixels every frame), moves smoothly, glows as the crowd nears its peak, pulses when it is full and rolls the salvo total up with a +N for each new salvo. Exact keeps the game's own HUD pictures.
 
 **Game speed**
@@ -677,9 +714,6 @@ Every row can be found with the search box at the top of the menu.
 - **Renderer** (default: Native; choices: Native / PS2 path): Native: the new PC renderer draws characters, levels, effects, HUD and movies. PS2 path: everything through the PS2 graphics translation. From the next start.
 - **Graphics API** (default: Automatic; choices: Automatic / Vulkan / DirectX 12): DirectX 12 and Vulkan give the same pictures; VR and frame generation use Vulkan. Automatic lets the system choose. From the next start.
 - **Debug tools** (default: Off; choices: Off / On): F2 debug panel (level select, draw inspector, views, cheats), F3 pause, F4 step a frame, F10 views, F12 draw list. From the next start.
-- **HUD and menus** (default: PC; choices: PC / Native / Original): PC draws the HUD, menus and text with their own renderer, and the gameplay HUD straight from the game's HUD parts (life gauge, item box, crowd meter, icons), each kept at its own edge of the screen or over what it points at. Native uses the same renderer but places the HUD by looking at the picture. Both stay apart from the 3D picture so anti-aliasing and upscalers never blur them. Original draws them like the PS2 did, into the picture (the motion blur then smears them faintly, as on the console).
-- **Texture source** (default: Loaded once; choices: Loaded once / PC store / PS2 memory): Loaded once reads each texture from the game's own texture files once, when the area loads, the way a PC game does. PC store reads them from the uploads the game repeats every frame, kept as PC images. PS2 memory decodes them from the emulated PS2 graphics memory, as the PS2 did. The picture is the same in all three.
-- **3D renderer** (default: PC; choices: PC / Original): PC draws each game frame's 3D into a picture of its own, the size of your screen, so in-between frames only redraw the 3D (much cheaper, so more of them fit). Original draws into the PS2's frame buffers as before. Both look the same; scenes the PC way cannot draw yet fall back to Original by themselves.
 - **Meshlets** (default: On; choices: On / Off): On splits big level pieces into small clusters of 64 triangles and lets the GPU skip the ones that are off screen, so less is drawn. Off draws every piece whole. The picture is the same either way. Vulkan only; Direct3D 12 always draws whole pieces.
 - **Texture compression** (default: On; choices: On / Off): On keeps texture packs (Enhanced/Remastered colours and material maps) BC7-compressed in video memory: a quarter of the size, the way PC games ship their textures, very hard to tell apart. A texture's first use draws it uncompressed for a moment while it is compressed in the background; the copy is kept in the texture-cache folder (up to 3 GB), so later visits load it straight away. Off keeps the packs exact, using four times the video memory. Vulkan and Direct3D 12.
 
@@ -690,7 +724,6 @@ Every row can be found with the search box at the top of the menu.
 
 **Look and sound**
 
-- **Screen effects** (default: Modern; choices: Modern / PS2): Glow, bloom, focus blur and film grain. Modern: the same effects, as strong and in the same places, but worked out for every screen pixel, so they are smooth at 4K instead of blocky. PS2: made in the console's small buffers and stretched up, as the original looked; the Original effects preset picks it.
 - **Letters for PC wording** (default: Whole font; choices: Whole font / List only): Where the game's messages are reworded for the PC (save folder instead of memory card, keyboard keys instead of PS2 buttons), the new words may use every letter of the game's font. List only uses just the letters that message list already contains, so some messages keep their PS2 wording (how the port worked before). Applies to messages loaded after the change.
 - **Reverb** (default: PS2; choices: PS2 / Off / Modern): Room echo in the places the PS2 game had it (stone halls, caves). Modern: a smooth stereo reverb, sound effects included, music kept dry. PS2: the console's own reverb, on what it was used for (music, voices, ambience). Off: dry, as this port sounded before.
 - **Music timing** (default: Game frames; choices: Game frames / Real time): Real time plays the game's music tracks on the sound card's own clock, straight from the game files: the same notes, loops and volume, but never stretched when frames run slow and not cut off while an area loads. Speech stays timed by the game, so lip-sync is unchanged. Game frames makes the music once per game frame, as the PS2 did.

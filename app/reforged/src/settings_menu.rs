@@ -5176,6 +5176,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::StatRow(i) => stat_row(i).1,
         Item::Effect(i) => match d.effect(Effect::ALL[i]) {
             EffectMode::Off => "Off",
+            EffectMode::Modern if crate::display::HAS_MODERN.contains(&Effect::ALL[i]) => "Modern",
             EffectMode::Modern => "Modern (coming)",
             EffectMode::Original => "Original",
         }

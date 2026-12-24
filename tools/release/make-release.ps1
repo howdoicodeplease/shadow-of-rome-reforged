@@ -98,10 +98,20 @@ if (Test-Path 'fsr-sdk\amd_fidelityfx_loader_vk.dll') {
     }
     Put 'fsr-sdk\LICENSE.md' 'licenses\AMD-FidelityFX-LICENSE.md'
 }
+# Microsoft DirectX Shader Compiler: DirectX 12 ray tracing compiles its
+# shaders with it on the player's PC, and Windows does not come with it.
+if ((Test-Path 'dxc-sdk\dxcompiler.dll') -and (Test-Path 'dxc-sdk\dxil.dll')) {
+    Put 'dxc-sdk\dxcompiler.dll' 'dxcompiler.dll'
+    Put 'dxc-sdk\dxil.dll' 'dxil.dll'
+    Put 'dxc-sdk\LICENSE-MS.txt' 'licenses\Microsoft-DXC-LICENSE-MS.txt'
+    Put 'dxc-sdk\LICENSE-LLVM.txt' 'licenses\Microsoft-DXC-LICENSE-LLVM.txt'
+    Put 'dxc-sdk\LICENSE-MIT.txt' 'licenses\Microsoft-DXC-LICENSE-MIT.txt'
+} else { Write-Warning 'dxc-sdk not found: DirectX 12 ray tracing will not work for players without the Windows SDK (run tools\release\fetch-sdks.ps1)' }
 # Intel XeSS (Intel Simplified Software License).
 if (Test-Path 'xess-sdk\libxess.dll') {
     Put 'xess-sdk\libxess.dll' 'libxess.dll'
     Put 'xess-sdk\LICENSE.txt' 'licenses\Intel-XeSS-LICENSE.txt'
+    if (Test-Path 'xess-sdk\third-party-programs.txt') { Put 'xess-sdk\third-party-programs.txt' 'licenses\Intel-XeSS-third-party-programs.txt' }
 }
 # OpenXR loader for VR (Apache-2.0).
 if (Test-Path 'vr\openxr_loader.dll') {
@@ -128,7 +138,8 @@ $out = New-Object System.Text.StringBuilder
 [void]$out.AppendLine('Rust crates compiled into Shadow of Rome.exe, with their licence texts.')
 [void]$out.AppendLine('Crates from this repository (sor-*, rhi-*, reforged) are under MIT OR Apache-2.0: see LICENSE-MIT.txt and LICENSE-APACHE.txt.')
 [void]$out.AppendLine('')
-$pkgs = $seen.Keys | ForEach-Object { $byId[$_] } | Where-Object { $_.source } | Sort-Object name, version
+# (ggrs is a third-party crate with one fix, kept in crates\ggrs.)
+$pkgs = $seen.Keys | ForEach-Object { $byId[$_] } | Where-Object { $_.source -or $_.name -eq 'ggrs' } | Sort-Object name, version
 foreach ($p in $pkgs) {
     [void]$out.AppendLine(('=' * 78))
     [void]$out.AppendLine("$($p.name) $($p.version)  ($($p.license))")
@@ -145,7 +156,7 @@ foreach ($p in $pkgs) {
 Write-Host "  $($pkgs.Count) crates"
 
 # 4. Safety check: only the files above, nothing that looks like game data.
-$allowed = '^(Shadow of Rome\.exe|nvngx_dlss\.dll|nvngx_dlssd\.dll|nvngx_dlssg\.dll|NvLowLatencyVk\.dll|sl\.(interposer|common|dlss_g|reflex|pcl)\.dll|amd_fidelityfx_(loader|upscaler)_(vk|dx12)\.dll|libxess\.dll|openxr_loader\.dll|README\.txt|RELEASE-NOTES\.md|licenses\\[^\\]+\.(txt|md)|tools\\wide-art\\(generate\.bat|generate_wide_art\.py|keep\.csv|requirements\.txt))$'
+$allowed = '^(Shadow of Rome\.exe|nvngx_dlss\.dll|nvngx_dlssd\.dll|nvngx_dlssg\.dll|NvLowLatencyVk\.dll|sl\.(interposer|common|dlss_g|reflex|pcl)\.dll|amd_fidelityfx_(loader|upscaler)_(vk|dx12)\.dll|libxess\.dll|dxcompiler\.dll|dxil\.dll|openxr_loader\.dll|README\.txt|RELEASE-NOTES\.md|licenses\\[^\\]+\.(txt|md)|tools\\wide-art\\(generate\.bat|generate_wide_art\.py|keep\.csv|requirements\.txt))$'
 $bad = '(?i)(SLES_|\.iso$|\.img$|\.bin$|\.pss$|\.elf$|\.png$|\.jpg$|\.wav$|\.m2v$|game\\|mods\\|saves\\|extracted\\|wide-art\\[0-9a-f]{16})'
 foreach ($f in Get-ChildItem -LiteralPath $stage -Recurse -File) {
     $rel = $f.FullName.Substring($stage.Length + 1)
