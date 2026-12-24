@@ -27,7 +27,8 @@ struct U {
     // fog colour rgb, FIX
     fog: vec4<f32>,
     // x: hardware sampler (1 repeat, 2 clamp), y: sharp-bilinear scale,
-    // z: texture is a larger copy (scale sc.xy), w: 2 bicubic
+    // z: texture is a larger copy (scale sc.xy; 2 = softened, for the dark
+    // copies around outlined letters), w: 2 bicubic
     opt: vec4<u32>,
     // x, y: texels of the bound image per logical texel; z, w: half-pixel
     // offset of the layer in game pixels
@@ -132,11 +133,34 @@ fn bicubic(uv: vec2<f32>) -> vec4<f32> {
     return clamp(acc, vec4<f32>(0.0), vec4<f32>(255.0));
 }
 
-fn sample_tex(uv: vec2<f32>) -> vec4<f32> {
+// How far the dark copies of a letter are softened, in texels.
+const SOFT: f32 = 1.0;
+
+// `cell`: for softened reads, the character's place on the sheet (first
+// texel * 64 + size, x and y).
+fn sample_tex(uv: vec2<f32>, cell: vec2<f32>) -> vec4<f32> {
     let s = u.sc.xy;
     // A larger copy (crisp text, prompts, texture packs, wide art): always
     // filtered, between its own pixels.
-    if (max(s.x, s.y) > 1.001 && u.opt.z == 1u) {
+    if (max(s.x, s.y) > 1.001 && u.opt.z >= 1u) {
+        if (u.opt.z == 2u) {
+            // The outline is eight copies of the letter a pixel or two apart:
+            // drawn sharp they show as steps around every corner on a bright
+            // picture. Averaged over a disc they join into one smooth edge.
+            let c = round(cell);
+            let lo = floor(c / 64.0);
+            let hi = lo + (c - lo * 64.0);
+            var acc = vec4<f32>(0.0);
+            for (var n = 0; n < 12; n++) {
+                let t = f32(n) * 2.399963;
+                let r = SOFT * sqrt((f32(n) + 0.5) / 12.0);
+                let at = uv + vec2<f32>(cos(t), sin(t)) * r;
+                if (all(at >= lo) && all(at < hi)) {
+                    acc += texel_hr(vec2<i32>(floor(at * s)), s);
+                }
+            }
+            return acc / 12.0;
+        }
         let q = uv * s - 0.5;
         let f = fract(q);
         let i = vec2<i32>(floor(q));
@@ -192,6 +216,16 @@ struct FOut {
 
 @fragment
 fn fs(i: VOut) -> FOut {
+    return shade(i);
+}
+
+// The layer alone: no draw in it needs the floor and ceiling.
+@fragment
+fn fs_layer(i: VOut) -> @location(0) vec4<f32> {
+    return shade(i).layer;
+}
+
+fn shade(i: VOut) -> FOut {
     var c = i.color;
     var uv = i.stq.xy;
     if (u.f0.y != 1u) {
@@ -208,7 +242,7 @@ fn fs(i: VOut) -> FOut {
         } else if (u.opt.x == 2u) {
             t = textureSampleGrad(tex, smp_clamp, nuv, gx, gy) * 255.0;
         } else {
-            t = sample_tex(uv);
+            t = sample_tex(uv, vec2<f32>(i.stq.z, i.fog));
         }
         let tfx = u.f0.z;
         let tcc = u.f0.w == 1u;

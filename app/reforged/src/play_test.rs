@@ -522,7 +522,14 @@ pub fn run(a: Args) -> Result<bool, String> {
             let log_path = dir.join(format!("run-{run_n:02}.log"));
             let log = std::fs::File::create(&log_path).map_err(|e| format!("{}: {e}", log_path.display()))?;
             let mut cmd = std::process::Command::new(&exe);
-            cmd.arg("--play").arg(&game).arg("--no-saves").current_dir(&config);
+            cmd.arg("--play").arg(&game).current_dir(&config);
+            // SOR_PLAY_TEST_SAVES=1: with a save folder of its own, for the
+            // save screens between missions (without a card CROSS never leaves them).
+            if std::env::var_os("SOR_PLAY_TEST_SAVES").is_some() {
+                cmd.arg("--save-dir").arg(dir.join("saves"));
+            } else {
+                cmd.arg("--no-saves");
+            }
             cmd.arg("--api").arg(api);
             if api == "dx12" {
                 cmd.env("SOR_DX12", "1").env("SOR_DX12_FORCE", "1");

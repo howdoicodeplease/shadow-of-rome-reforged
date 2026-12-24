@@ -65,12 +65,113 @@ impl DeviceExt for Device {
     }
 }
 
+/// One upload chunk made ahead on a thread of its own. Making 16 MB of
+/// upload memory and touching it for the first time took the thread that
+/// ran out of it 4-8 ms, in the middle of a fight. `SOR_UPLOAD_SPARE=0`:
+/// made when needed, the way before.
+pub(crate) struct Spare<B> {
+    made: std::sync::Arc<std::sync::Mutex<Option<B>>>,
+    asked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<B> Default for Spare<B> {
+    fn default() -> Self {
+        Spare { made: Default::default(), asked: Default::default() }
+    }
+}
+
+impl<B: Send + 'static> Spare<B> {
+    /// Has `make` run on a thread, unless a chunk is waiting or being made.
+    pub(crate) fn want(&self, make: impl FnOnce() -> Option<B> + Send + 'static) {
+        use std::sync::atomic::Ordering;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("SOR_UPLOAD_SPARE").as_deref() != Ok("0")) {
+            return;
+        }
+        // Stays set until the chunk is taken.
+        if self.asked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (made, asked) = (self.made.clone(), self.asked.clone());
+        let run = move || match make() {
+            Some(b) => *made.lock().unwrap_or_else(|e| e.into_inner()) = Some(b),
+            None => asked.store(false, Ordering::Release),
+        };
+        if std::thread::Builder::new().name("upload spare".into()).spawn(run).is_err() {
+            self.asked.store(false, Ordering::Release);
+        }
+    }
+
+    /// The chunk made ahead, if it is ready.
+    pub(crate) fn take(&self) -> Option<B> {
+        let b = self.made.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        self.asked.store(false, std::sync::atomic::Ordering::Release);
+        Some(b)
+    }
+}
+
 /// An upload chunk to go on with after `cur`: one only the ring holds, so
 /// the GPU has read its uploads. `cur` itself is passed over, not taken as
 /// the answer: on DX12 a finished `cur` in front of the other free chunks
 /// once hid them, so the ring grew by a chunk every other turn, for good.
 pub(crate) fn free_chunk<B>(chunks: &[std::sync::Arc<B>], cur: Option<usize>) -> Option<usize> {
     (0..chunks.len()).find(|&i| Some(i) != cur && std::sync::Arc::strong_count(&chunks[i]) == 1)
+}
+
+/// `SOR_DX12_STATS=1`: names a new upload chunk's cost where it was needed.
+pub(crate) fn note_chunk(ahead: bool, t0: std::time::Instant) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("SOR_DX12_STATS").as_deref() == Ok("1")) {
+        let how = if ahead { "ready ahead" } else { "made on the spot" };
+        eprintln!("upload chunk: {how}, {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+/// Offsets of one byte in each page of `size` bytes: writing them gets a
+/// new chunk's memory in place before anyone waits for it.
+pub(crate) fn pages(size: u64) -> impl Iterator<Item = u64> {
+    (0..size).step_by(4096)
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::Spare;
+
+    #[test]
+    fn one_at_a_time_and_again_after_it_is_taken() {
+        let s: Spare<u32> = Spare::default();
+        assert_eq!(s.take(), None);
+        for n in [1, 2] {
+            s.want(move || Some(n));
+            // Already asked for: this one is not made.
+            s.want(|| Some(99));
+            let got = loop {
+                if let Some(b) = s.take() {
+                    break b;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(got, n);
+            assert_eq!(s.take(), None);
+        }
+    }
+
+    #[test]
+    fn a_failed_one_can_be_asked_for_again() {
+        let s: Spare<u32> = Spare::default();
+        s.want(|| None);
+        while s.asked.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        s.want(|| Some(5));
+        let got = loop {
+            if let Some(b) = s.take() {
+                break b;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(got, 5);
+    }
 }
 
 #[cfg(test)]

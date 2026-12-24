@@ -37,6 +37,14 @@
 @group(0) @binding(25) var out_diff_illum: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(26) var out_gi_irr: texture_storage_2d<rgba16float, write>;
 
+// How much brighter a bounce sample may get on another surface point than it
+// was where it was found: kept from last frame, and taken from a neighbour. A
+// ray found just above the surface carries a large weight; on a bump or a
+// moving person that then faces it, that weight made a white speck, which
+// stayed for as long as the sample was kept.
+const GI_GAIN: f32 = 1.25;
+const GI_GAIN_NEAR: f32 = 2.0;
+
 struct GiRes {
     pos: vec3<f32>,
     n: vec3<f32>,
@@ -114,7 +122,8 @@ fn gi_initial(@builtin(global_invocation_id) id: vec3<u32>) {
                 if qb.w > 0.0 && qa.w > 0.0 {
                     let m = min(qb.w, pt.reuse.y);
                     let t = gi_target(s.pos, s.n, qa.xyz, qb.rgb);
-                    gi_add(&r, qa.xyz, qc.xyz, qb.rgb, t * qa.w * m, m, t);
+                    let held = select(t, min(t, qc.w * GI_GAIN), pt_flag2(PT2_GI_GAIN));
+                    gi_add(&r, qa.xyz, qc.xyz, qb.rgb, held * qa.w * m, m, t);
                     reused = true;
                 } else if qb.w > 0.0 {
                     r.m += min(qb.w, pt.reuse.y);
@@ -263,7 +272,8 @@ fn gi_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
             let t = gi_target(s.pos, s.n, y, nb.rgb);
-            gi_add(&r, y, nc.xyz, nb.rgb, t * na.w * nb.w * jac, nb.w, t);
+            let held = select(t * jac, min(t * jac, nc.w * GI_GAIN_NEAR), pt_flag2(PT2_GI_GAIN));
+            gi_add(&r, y, nc.xyz, nb.rgb, held * na.w * nb.w, nb.w, t);
             // The current pick is this neighbour's (the pixel's own sample
             // can't be picked again once a neighbour won).
             if all(r.pos == y) && r.p == t {

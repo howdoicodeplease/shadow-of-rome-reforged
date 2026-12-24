@@ -139,6 +139,7 @@ impl WordSwap {
             width: w,
             height: h,
             texels: out,
+            levels: Default::default(),
         })
     }
 

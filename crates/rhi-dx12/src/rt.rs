@@ -215,6 +215,11 @@ pub fn entry_hlsl(module: &naga::Module, stage: Stage, entry: &str, model: Model
         .next()
         .ok_or_else(|| format!("no {stage:?} entry point {entry}"))?
         .map_err(|e| e.to_string())?;
+    if !guards {
+        // Everything traced is triangles: the driver may leave its box
+        // shapes' code out of the shader.
+        source = source.replace("RayQuery<RAY_FLAG_NONE>", "RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES>");
+    }
     Ok(Hlsl { source, entry })
 }
 
@@ -891,7 +896,7 @@ mod tests {
         let b = |f: &str| -> String { std::fs::read_to_string(format!("{}/../sor-native/src/backend/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap() };
         let traced = |pass: &str| format!("enable wgpu_ray_query;\n{PBR}\n{COMMON}\n{}\n{}\n{}\n{}", b("rt_trace.wgsl"), b("pt_common.wgsl"), b("pt_light.wgsl"), b(pass));
         let sets: Vec<(String, Vec<(Stage, &str)>, bool)> = vec![
-            (traced("pt_di.wgsl"), vec![(Stage::Compute, "di_initial"), (Stage::Compute, "di_spatial")], true),
+            (traced("pt_di.wgsl"), vec![(Stage::Compute, "di_main"), (Stage::Compute, "di_initial"), (Stage::Compute, "di_spatial")], true),
             (traced("pt_gi.wgsl"), vec![(Stage::Compute, "gi_initial"), (Stage::Compute, "gi_spatial")], true),
             (traced("pt_spec.wgsl"), vec![(Stage::Compute, "spec_main")], true),
             (
@@ -917,7 +922,7 @@ mod tests {
             ),
             (
                 format!("{PBR}\n{}\n{}", b("pt_match.wgsl"), b("pt_game.wgsl")),
-                vec![(Stage::Vertex, "vs_pt"), (Stage::Fragment, "fs_pt"), (Stage::Fragment, "fs_pt_solid"), (Stage::Fragment, "fs_pt_blend"), (Stage::Vertex, "vs_pt_full"), (Stage::Fragment, "fs_pt_comp")],
+                vec![(Stage::Vertex, "vs_pt"), (Stage::Fragment, "fs_pt"), (Stage::Fragment, "fs_pt_depth"), (Stage::Fragment, "fs_pt_solid"), (Stage::Fragment, "fs_pt_blend"), (Stage::Vertex, "vs_pt_full"), (Stage::Fragment, "fs_pt_comp")],
                 false,
             ),
         ];

@@ -9,7 +9,7 @@
 //! end (`sor-gfx`, possibly on another thread) reads them when the claims
 //! arrive and at the mark. Keyed by capture frame and anchor.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::items::{Item, ModelProgram, TexRef};

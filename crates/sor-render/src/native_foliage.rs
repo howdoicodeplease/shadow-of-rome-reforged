@@ -8,7 +8,7 @@
 //! is re-sent every frame under a key of its own; ray tracing keeps the
 //! game's mesh (it is collected before the swap).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ pub fn set_enabled(on: bool) {
 
 /// `SOR_FOLIAGE` (0/1) wins over [`set_enabled`]; off until set.
 pub fn enabled() -> bool {
-    match std::env::var("SOR_FOLIAGE").ok().as_deref().map(str::trim) {
+    match sor_fast::env::var("SOR_FOLIAGE").ok().as_deref().map(str::trim) {
         Some("1") | Some("on") => return true,
         Some("0") | Some("off") => return false,
         _ => {}
@@ -76,6 +76,11 @@ impl Foliage {
 
     /// The kind of the texture a group draws with (content id `id`),
     /// worked out once from its texels.
+    /// Whether `id` was classified already.
+    pub(crate) fn known(&self, id: u64) -> bool {
+        self.kinds.contains_key(&id)
+    }
+
     pub(crate) fn kind(&mut self, id: u64, texels: impl FnOnce() -> Option<(u32, u32, Vec<u32>)>) -> Kind {
         if let Some(k) = self.kinds.get(&id) {
             return k.0;
@@ -83,7 +88,7 @@ impl Foliage {
         let Some((w, h, t)) = texels() else { return Kind::Other };
         let k = fo::classify(&t);
         let tex = (k != Kind::Other).then(|| Arc::new(Texture { id, width: w, height: h, texels: t }));
-        if std::env::var_os("SOR_FOLIAGE_TRACE").is_some() && k != Kind::Other {
+        if sor_fast::env::var_os("SOR_FOLIAGE_TRACE").is_some() && k != Kind::Other {
             eprintln!("foliage: texture {id:016x} {w}x{h} is {k:?}");
         }
         self.kinds.insert(id, (k, tex));
@@ -212,7 +217,7 @@ impl NativeScene {
         self.foliage.next += 1;
         let n = self.foliage.next;
         let key = MeshKey { addr: FOLIAGE_ADDR | (n & 0xffff), generation: FOLIAGE_GEN ^ (n >> 16) };
-        if std::env::var_os("SOR_FOLIAGE_TRACE").is_some() {
+        if sor_fast::env::var_os("SOR_FOLIAGE_TRACE").is_some() {
             let tv: usize = tufts.iter().map(|(_, r)| r.len()).sum();
             eprintln!("foliage: mesh {:08x}: {} plant groups, {} tuft groups ({} tufts)", key.addr, plants.len(), tufts.len(), tv / 8);
         }

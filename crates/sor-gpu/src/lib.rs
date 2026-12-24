@@ -28,9 +28,11 @@
 
 #[cfg(windows)]
 mod dxb;
+mod pace;
 mod shader;
 mod types;
 pub mod util;
+pub use pace::settle_done;
 
 pub use types::*;
 
@@ -112,7 +114,7 @@ struct Pending {
     /// While the commands end in a barrier then `write_buffer` copies: the
     /// buffers those wrote. A copy into another buffer joins them without
     /// a barrier of its own (as on Direct3D 12).
-    copies: Option<std::collections::HashSet<vk::Buffer>>,
+    copies: Option<sor_fast::HashSet<vk::Buffer>>,
 }
 
 /// Upload memory: chunks that stay mapped and are written front to back.
@@ -126,7 +128,7 @@ struct Ring {
 /// Device buffers whose last user let go, by size and usage.
 #[derive(Default)]
 struct BufferPool {
-    free: std::collections::HashMap<(u64, vk::BufferUsageFlags), Vec<vkg::Buffer>>,
+    free: sor_fast::HashMap<(u64, vk::BufferUsageFlags), Vec<vkg::Buffer>>,
     bytes: u64,
 }
 
@@ -175,6 +177,8 @@ struct Shared {
     /// Held while a submission is put together and queued.
     submitting: Mutex<()>,
     ring: Mutex<Ring>,
+    /// The ring's next chunk, made ahead.
+    spare: util::Spare<vkg::Buffer>,
     pool: Mutex<BufferPool>,
     inflight: Mutex<VecDeque<InFlight>>,
     maps: Mutex<Vec<(u64, MapCallback)>>,
@@ -212,7 +216,7 @@ impl Shared {
     /// multiple of 256). Hold the buffer until the GPU has read it.
     fn stage(&self, data: &[u8], name: &str) -> (Arc<vkg::Buffer>, u64) {
         let n = data.len() as u64;
-        let make = |size| Arc::new(must(vkg::Buffer::new(&self.ctx, size, vk::BufferUsageFlags::TRANSFER_SRC, vkg::MemoryLocation::CpuToGpu, name), "staging buffer"));
+        let make = |size| Arc::new(must(vkg::Buffer::new(&self.ctx, size, vk::BufferUsageFlags::TRANSFER_SRC, rhi_vk::resource::upload_memory(), name), "staging buffer"));
         if n > RING_CHUNK / 2 || !vk_ring() {
             let b = make(n);
             b.write(0, data);
@@ -225,12 +229,27 @@ impl Shared {
                 let free = util::free_chunk(&ring.chunks, ring.cur.map(|c| c.0));
                 std::sync::atomic::fence(Ordering::Acquire);
                 let i = free.unwrap_or_else(|| {
-                    ring.chunks.push(make(RING_CHUNK));
+                    let t0 = std::time::Instant::now();
+                    let ahead = self.spare.take();
+                    let was = ahead.is_some();
+                    ring.chunks.push(ahead.map_or_else(|| make(RING_CHUNK), Arc::new));
+                    util::note_chunk(was, t0);
                     ring.chunks.len() - 1
                 });
                 (i, 0)
             });
             ring.cur = Some((i, at + n));
+            // Half full and nothing to go on with: the next one is made now.
+            if at + n > RING_CHUNK / 2 && !ring.chunks.iter().enumerate().any(|(k, c)| k != i && Arc::strong_count(c) == 1) {
+                let ctx = self.ctx.clone();
+                self.spare.want(move || {
+                    let b = vkg::Buffer::new(&ctx, RING_CHUNK, vk::BufferUsageFlags::TRANSFER_SRC, vkg::MemoryLocation::CpuToGpu, "staging ring (ahead)").ok()?;
+                    util::pages(RING_CHUNK).for_each(|at| {
+                        b.write(at, &[0]);
+                    });
+                    Some(b)
+                });
+            }
             (ring.chunks[i].clone(), at)
         };
         // Outside the lock: the range is this call's alone, and the chunk
@@ -449,6 +468,7 @@ pub fn from_context(ctx: Arc<rhi_vk::Context>) -> Result<(Device, Queue), Error>
         pending: Mutex::new(Pending { cb: None, keep: Vec::new(), waits: Vec::new(), copies: None }),
         submitting: Mutex::new(()),
         ring: Mutex::default(),
+        spare: Default::default(),
         pool: Mutex::default(),
         inflight: Mutex::new(VecDeque::new()),
         maps: Mutex::new(Vec::new()),
@@ -1068,6 +1088,12 @@ impl Queue {
         }
     }
 
+    /// Runs `then` (on a thread of its own) with the moment the GPU has
+    /// finished submission `at`. See [`settle_done`].
+    pub fn when_done(&self, at: SubmissionIndex, then: impl FnOnce(std::time::Instant) + Send + 'static) {
+        pace::when_done(self.be.clone(), at.0, Box::new(then));
+    }
+
     /// Nanoseconds per timestamp tick.
     pub fn get_timestamp_period(&self) -> f32 {
         match &self.be {
@@ -1094,7 +1120,7 @@ impl Queue {
         // One barrier for a run of copies, until a buffer comes up again.
         if !p.copies.as_mut().is_some_and(|c| c.insert(buf.raw)) {
             r.barrier();
-            p.copies = vk_ring().then(|| std::collections::HashSet::from([buf.raw]));
+            p.copies = vk_ring().then(|| sor_fast::HashSet::from([buf.raw]));
         }
         r.copy_buffer(staging.raw, at, buf.raw, offset, data.len() as u64);
         p.keep.push(staging);
@@ -2729,6 +2755,8 @@ struct SurfaceInner {
     frame: AtomicU64,
     /// The queue value of the last present's submission (`ready`).
     presented: AtomicU64,
+    /// Presents the pacing thread still has to make (`present_at`).
+    later: pace::Open,
 }
 
 /// What `Surface::get_current_texture` returns.
@@ -2753,6 +2781,15 @@ enum SurfTexImp {
     Dx { surface: Arc<dxb::Surface>, acquired: rhi_dx12::swapchain::Acquired },
 }
 
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // The pacing thread lets go of the swapchain first.
+        if let SurfImp::Vk(s) = &self.imp {
+            s.later.settle();
+        }
+    }
+}
+
 impl Surface {
     /// A surface for a window. The swapchain is made by `configure`.
     pub fn new(device: &Device, window: WindowHandle) -> Result<Surface, Error> {
@@ -2762,7 +2799,7 @@ impl Surface {
             Be::Dx(s) => return Ok(Surface { imp: SurfImp::Dx(Arc::new(dxb::Surface::new(s.clone(), window)?)) }),
         };
         Ok(Surface {
-            imp: SurfImp::Vk(Arc::new(SurfaceInner { shared, swapchain: Mutex::new(None), window, frame: AtomicU64::new(0), presented: AtomicU64::new(0) })),
+            imp: SurfImp::Vk(Arc::new(SurfaceInner { shared, swapchain: Mutex::new(None), window, frame: AtomicU64::new(0), presented: AtomicU64::new(0), later: Default::default() })),
         })
     }
 
@@ -2777,6 +2814,7 @@ impl Surface {
             PresentMode::Mailbox => rhi_vk::swapchain::PresentMode::Mailbox,
             PresentMode::AutoVsync | PresentMode::Fifo | PresentMode::FifoRelaxed => rhi_vk::swapchain::PresentMode::Fifo,
         };
+        s.later.settle();
         let mut sc = s.swapchain.lock().unwrap();
         s.shared.queue.wait(s.shared.queue.last_submitted(), u64::MAX);
         match sc.as_mut() {
@@ -2813,6 +2851,9 @@ impl Surface {
     /// Off by default (`vk_present_ready`): `SOR_VK_PRESENT_READY=1` opts in.
     pub fn ready(&self) -> bool {
         match &self.imp {
+            // With two pictures waiting for their moment (`present_at`), a
+            // third would wait here for a free image.
+            SurfImp::Vk(s) if s.later.count() >= 2 => false,
             SurfImp::Vk(s) => !vk_present_ready() || s.shared.queue.completed() >= s.presented.load(Ordering::Relaxed),
             #[cfg(windows)]
             SurfImp::Dx(s) => s.ready(),
@@ -2865,12 +2906,20 @@ impl Surface {
 }
 
 impl SurfaceTexture {
-    /// Moves the image to present layout and shows it.
-    pub fn present(self) {
+    /// Moves the image to present layout and shows it. Returns the
+    /// submission the picture is finished with.
+    pub fn present(self) -> SubmissionIndex {
+        self.present_at(None)
+    }
+
+    /// `present`, but not on screen before `due` (see `pace`). Never waits
+    /// for it.
+    pub fn present_at(self, due: Option<std::time::Instant>) -> SubmissionIndex {
+        let due = due.filter(|d| *d > std::time::Instant::now());
         let (s, acquired) = match &self.imp {
             SurfTexImp::Vk { surface, acquired } => (surface, acquired),
             #[cfg(windows)]
-            SurfTexImp::Dx { surface, acquired } => return surface.present(&self.texture, *acquired),
+            SurfTexImp::Dx { surface, acquired } => return SubmissionIndex(surface.present(&self.texture, *acquired, due)),
         };
         let raw = self.texture.inner.raw();
         let signals = vec![(acquired.render_done, 0)];
@@ -2896,10 +2945,26 @@ impl SurfaceTexture {
         };
         let at = s.shared.submit_inner(vec![last]);
         s.presented.store(at, Ordering::Relaxed);
-        let mut guard = s.swapchain.lock().unwrap();
-        if let Some(sc) = guard.as_mut() {
-            let _ = s.shared.queue.present(sc, acquired);
+        let show = |s: &SurfaceInner, a: &rhi_vk::swapchain::Acquired| {
+            if let Some(sc) = s.swapchain.lock().unwrap().as_mut() {
+                let _ = s.shared.queue.present(sc, a);
+            }
+        };
+        // Behind one that still waits, in order.
+        if due.is_some() || s.later.count() > 0 {
+            let (s, a, job) = (s.clone(), *acquired, s.later.add());
+            pace::at(
+                due.unwrap_or_else(std::time::Instant::now),
+                Box::new(move || {
+                    show(&s, &a);
+                    drop(s);
+                    drop(job);
+                }),
+            );
+        } else {
+            show(s, acquired);
         }
+        SubmissionIndex(at)
     }
 }
 

@@ -11,14 +11,14 @@
 //!
 //! `SOR_RT_GPU_SKIN=0`: skinned on the CPU, as before.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
 use super::gpu::{Bind, Buffer, BufferUsage, Pipeline, Res, RtGpu};
 use super::scene::RtVertex;
-use crate::items::{Mat4, MeshKey, ModelDraw, ModelProgram, ModelVertex};
+use crate::items::{Joints, Mat4, MeshKey, ModelDraw, ModelProgram, ModelVertex};
 
 pub(crate) const SHADER: &str = include_str!("../backend/rt_skin.wgsl");
 const SRC_STRIDE: u64 = std::mem::size_of::<ModelVertex>() as u64;
@@ -34,11 +34,18 @@ const GROUPS_X: u32 = 1024;
 /// Frames an unused mesh keeps its place.
 const KEEP: u64 = 600;
 
+/// The kept meshes' buffer shrinks when at most this much is in it: 8 MB
+/// are sent in under a millisecond.
+const SHRINK_SEND: u64 = 8 << 20;
+
 const WORLD: u32 = 1;
 const UNLIT: u32 = 2;
 const FILL: u32 = 4;
 const PT: u32 = 8;
 const PREV: u32 = 16;
+/// Not in the rays: of the traced vertices only the positions, which next
+/// frame's motion reads.
+const PLACE_ONLY: u32 = 32;
 
 /// `SOR_RT_GPU_SKIN`, on by default.
 pub fn on() -> bool {
@@ -50,6 +57,21 @@ pub fn on() -> bool {
 pub trait SkinMesh: Send + Sync {
     fn vertices(&self) -> &[ModelVertex];
     fn indices(&self) -> &[u32];
+}
+
+/// `SOR_RT_SHARE_CORNERS`, on by default ([`shared_corners`]).
+pub fn share_corners_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_RT_SHARE_CORNERS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The same triangles over each different corner once, in the order they
+/// come up. The game's meshes are triangle strips, which repeat a corner in
+/// every strip that touches it; each copy was skinned.
+pub fn shared_corners(vertices: &[ModelVertex], indices: &[u32]) -> (Vec<ModelVertex>, Vec<u32>) {
+    // The bits of `h` above the weights only say how strips turn.
+    const WEIGHTS: u32 = 0x3ff;
+    crate::weld::weld(vertices, indices, WEIGHTS)
 }
 
 /// `SkinDraw` in `rt_skin.wgsl`.
@@ -144,6 +166,16 @@ pub struct Placed {
     pub triangles: u64,
 }
 
+/// A pose of this frame, shared by the parts of a model ([`Joints`]).
+struct Pose {
+    /// Held: its id is only its own while it is alive.
+    _joints: Joints,
+    /// Its place in [`GpuSkin::joints`].
+    first: u32,
+    /// A hash of it, once a draw in the rays asked.
+    hash: Option<u64>,
+}
+
 /// The meshes kept on the GPU and this frame's draws. See the module docs.
 #[derive(Default)]
 pub struct GpuSkin {
@@ -158,6 +190,8 @@ pub struct GpuSkin {
 
     draws: Vec<GpuDraw>,
     joints: Vec<Mat4>,
+    /// Which poses are in `joints`, by [`Joints::id`].
+    poses: HashMap<usize, Pose>,
     /// The header, then (draw, first vertex).
     chunks: Vec<[u32; 2]>,
     out_end: u32,
@@ -175,6 +209,10 @@ pub struct GpuSkin {
     /// this frame, by (draw key, occurrence).
     prev: HashMap<(u64, u32), (u32, u32)>,
     now: HashMap<(u64, u32), (u32, u32)>,
+    /// The most this frame and the ones before it needed of the buffers that
+    /// change size with the scene, for shrinking them ([`Need`]).
+    src_need: Need,
+    out_need: Need,
     frame: u64,
     /// The last [`Kept::stamp`] given out.
     stamps: u64,
@@ -188,6 +226,61 @@ fn mix(h: u64, w: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The most a buffer had to hold in a while. The arena's crowd leaves 320 MB
+/// of buffers behind that the next area uses a tenth of; but the need also
+/// swings as the camera turns, so only a whole quiet while counts.
+#[derive(Default)]
+struct Need {
+    seen: u32,
+    most: u64,
+    /// The most in the last whole while.
+    last: Option<u64>,
+}
+
+impl Need {
+    /// Frames in a while (about 30 s).
+    const WHILE: u32 = 1800;
+
+    fn note(&mut self, bytes: u64) {
+        self.most = self.most.max(bytes);
+        self.seen += 1;
+        if self.seen >= Self::WHILE {
+            (self.seen, self.last) = (0, Some(std::mem::take(&mut self.most)));
+        }
+    }
+
+    /// Whether a buffer of `size` is over twice what it needs to be.
+    fn too_big(&self, size: u64) -> bool {
+        self.last.is_some_and(|l| size > 1 << 20 && size > 2 * stepped(l.max(self.most)))
+    }
+}
+
+/// The size a buffer is made with to hold `need`: the next quarter of a
+/// power of two (a power of two alone left up to half of it empty).
+fn stepped(need: u64) -> u64 {
+    let p = need.next_power_of_two().max(4096);
+    need.next_multiple_of(p / 8).max(4096)
+}
+
+/// Drops `buf` when the scene no longer needs its size; [`room_stepped`]
+/// makes it anew.
+fn shrink(gpu: &mut dyn RtGpu, buf: &mut Option<Buffer>, need: &Need, scale: u64) {
+    if buf.is_some_and(|b| need.too_big(gpu.buffer_size(b) / scale)) {
+        gpu.destroy_buffer(buf.take().expect("checked"));
+    }
+}
+
+/// [`room`] in finer steps, for buffers written anew every frame.
+fn room_stepped(gpu: &mut dyn RtGpu, buf: &mut Option<Buffer>, label: &str, need: u64, usage: BufferUsage) {
+    if buf.is_some_and(|b| gpu.buffer_size(b) >= need) {
+        return;
+    }
+    if let Some(old) = buf.take() {
+        gpu.destroy_buffer(old);
+    }
+    *buf = Some(gpu.create_buffer(label, stepped(need), usage));
+}
+
 /// Makes `buf` hold at least `need` bytes (contents are lost if it grows).
 fn room(gpu: &mut dyn RtGpu, buf: &mut Option<Buffer>, label: &str, need: u64, usage: BufferUsage) -> bool {
     if buf.is_some_and(|b| gpu.buffer_size(b) >= need) {
@@ -198,6 +291,31 @@ fn room(gpu: &mut dyn RtGpu, buf: &mut Option<Buffer>, label: &str, need: u64, u
     }
     *buf = Some(gpu.create_buffer(label, need.next_power_of_two().max(4096), usage));
     true
+}
+
+/// `SOR_SKIN_COPY=0`: when a buffer of kept meshes grows, every mesh is sent
+/// again (the old way) and that picture came 6 to 11 ms late.
+fn copy_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_SKIN_COPY").map_or(true, |v| v != "0"))
+}
+
+/// Like [`room`], keeping the contents: the graphics card copies them to the
+/// bigger buffer. True: they are lost and must be sent again.
+fn room_kept(gpu: &mut dyn RtGpu, buf: &mut Option<Buffer>, label: &str, need: u64, usage: BufferUsage) -> bool {
+    let Some(old) = buf.filter(|_| copy_on()) else {
+        return room(gpu, buf, label, need, usage);
+    };
+    let size = gpu.buffer_size(old);
+    if size >= need {
+        return false;
+    }
+    // In finer steps than doubling: growing again only costs a copy.
+    let new = gpu.create_buffer(label, stepped(need), usage);
+    let kept = gpu.copy_buffer(old, new, size);
+    gpu.destroy_buffer(old);
+    *buf = Some(new);
+    !kept
 }
 
 impl GpuSkin {
@@ -232,6 +350,7 @@ impl GpuSkin {
         self.frame += 1;
         self.draws.clear();
         self.joints.clear();
+        self.poses.clear();
         self.chunks.clear();
         self.chunks.push([0, 0]);
         self.out_end = 0;
@@ -276,15 +395,17 @@ impl GpuSkin {
 
     /// Adds a draw. `fill`: with the game's light on each vertex. `motion`:
     /// the draw's key and occurrence for the path tracer's vertices (all of
-    /// a frame's draws, or none).
-    pub fn draw(&mut self, d: &ModelDraw, mesh: &Arc<dyn SkinMesh>, fill: bool, motion: Option<(u64, u32)>) -> Placed {
+    /// a frame's draws, or none). `rays`: the draw goes into the rays too;
+    /// without it only the prepass vertices are whole and
+    /// [`Placed::shape`] says nothing.
+    pub fn draw(&mut self, d: &ModelDraw, mesh: &Arc<dyn SkinMesh>, fill: bool, motion: Option<(u64, u32)>, rays: bool) -> Placed {
         let (src_first, first_index, stamp) = self.mesh(d.mesh, mesh);
         let count = mesh.vertices().len() as u32;
         let out_first = self.out_end;
         self.out_end += count;
         let mut flags = 0;
         let world = d.program == ModelProgram::World;
-        for (on, bit) in [(world, WORLD), (matches!(d.program, ModelProgram::Unlit), UNLIT), (fill, FILL), (motion.is_some(), PT)] {
+        for (on, bit) in [(world, WORLD), (matches!(d.program, ModelProgram::Unlit), UNLIT), (fill, FILL), (motion.is_some(), PT), (!rays, PLACE_ONLY)] {
             if on {
                 flags |= bit;
             }
@@ -298,13 +419,23 @@ impl GpuSkin {
             }
             self.now.insert(k, (out_first, count));
         }
-        let joint_first = self.joints.len() as u32;
+        let (mut joint_first, mut joint_count) = (0, 0);
         let mut shape = mix(stamp, world as u64);
         if !world {
-            self.joints.extend_from_slice(&d.joints);
-            for c in d.joints.iter().flatten() {
-                shape = mix(shape, c[0].to_bits() as u64 | (c[1].to_bits() as u64) << 32);
-                shape = mix(shape, c[2].to_bits() as u64 | (c[3].to_bits() as u64) << 32);
+            let all = &mut self.joints;
+            let pose = self.poses.entry(d.joints.id()).or_insert_with(|| {
+                let first = all.len() as u32;
+                all.extend_from_slice(&d.joints);
+                Pose { _joints: d.joints.clone(), first, hash: None }
+            });
+            (joint_first, joint_count) = (pose.first, d.joints.len() as u32);
+            if rays {
+                shape = mix(shape, *pose.hash.get_or_insert_with(|| {
+                    d.joints.iter().flatten().fold(0, |h, c| {
+                        let h = mix(h, c[0].to_bits() as u64 | (c[1].to_bits() as u64) << 32);
+                        mix(h, c[2].to_bits() as u64 | (c[3].to_bits() as u64) << 32)
+                    })
+                }));
             }
         }
         let slot = self.draws.len() as u32;
@@ -314,7 +445,7 @@ impl GpuSkin {
             out_first,
             flags,
             joint_first,
-            joint_count: self.joints.len() as u32 - joint_first,
+            joint_count,
             prev_first,
             _pad: 0,
             lv: d.lights.lv,
@@ -329,10 +460,17 @@ impl GpuSkin {
     /// `pt`: the draws were added with `motion`.
     pub fn run(&mut self, gpu: &mut dyn RtGpu, pt: bool) {
         let index = BufferUsage { index: true, ..BufferUsage::GEOMETRY };
-        if room(gpu, &mut self.src, "rt skin meshes", self.v.end as u64 * SRC_STRIDE, BufferUsage::STORAGE) {
+        // Kept meshes: every one is sent again to a new buffer, so it only
+        // shrinks once there is little to send.
+        let src_need = self.v.end as u64 * SRC_STRIDE;
+        self.src_need.note(src_need);
+        if src_need <= SHRINK_SEND {
+            shrink(gpu, &mut self.src, &self.src_need, 1);
+        }
+        if room_kept(gpu, &mut self.src, "rt skin meshes", self.v.end as u64 * SRC_STRIDE, BufferUsage::STORAGE) {
             self.meshes.values_mut().for_each(|k| k.dirty = true);
         }
-        if room(gpu, &mut self.idx, "rt skin indices", self.i.end as u64 * 4, index) {
+        if room_kept(gpu, &mut self.idx, "rt skin indices", self.i.end as u64 * 4, index) {
             self.meshes.values_mut().for_each(|k| k.dirty = true);
         }
         let (src, idx) = (self.src.expect("made"), self.idx.expect("made"));
@@ -345,9 +483,14 @@ impl GpuSkin {
         if pt {
             self.cur ^= 1;
         }
-        room(gpu, &mut self.traced[self.cur], "rt skinned", self.out_end as u64 * RT_STRIDE, BufferUsage::GEOMETRY);
+        // In vertices. Only this frame's traced buffer may be remade: the
+        // other one still holds last frame's.
+        self.out_need.note(self.out_end as u64);
+        shrink(gpu, &mut self.traced[self.cur], &self.out_need, RT_STRIDE);
+        room_stepped(gpu, &mut self.traced[self.cur], "rt skinned", self.out_end as u64 * RT_STRIDE, BufferUsage::GEOMETRY);
         let stride = if pt { PT_STRIDE } else { PRE_STRIDE };
-        room(gpu, &mut self.prepass, "rt skinned prepass", self.out_end as u64 * stride, BufferUsage { vertex: true, ..BufferUsage::STORAGE });
+        shrink(gpu, &mut self.prepass, &self.out_need, stride);
+        room_stepped(gpu, &mut self.prepass, "rt skinned prepass", self.out_end as u64 * stride, BufferUsage { vertex: true, ..BufferUsage::STORAGE });
         if !pt {
             // The hybrid tracer keeps no last frame.
             self.prev.clear();
@@ -422,6 +565,40 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuDraw>(), 160);
         assert_eq!(SRC_STRIDE, 40);
         assert_eq!(RT_STRIDE, 48);
+    }
+
+    #[test]
+    fn shared_corners_keep_every_triangle() {
+        let v = |x: f32, h: u32| ModelVertex { pos: [x, 0.0, 0.0], h, ..Default::default() };
+        // 0 and 3 are one corner (another strip bit); 1 and 4 differ in
+        // their weights; 5 is in no triangle.
+        let vs = [v(0.0, 31), v(1.0, 31), v(2.0, 31), v(0.0, 31 | 0x800), v(1.0, 30), v(9.0, 0)];
+        let idx = [0, 1, 2, 3, 2, 4];
+        let (out, to) = shared_corners(&vs, &idx);
+        assert_eq!((out.len(), &to[..]), (4, &[0u32, 1, 2, 0, 2, 3][..]));
+        for (a, b) in idx.iter().zip(&to) {
+            let (a, b) = (vs[*a as usize], out[*b as usize]);
+            assert_eq!((a.pos, a.h & 0x3ff), (b.pos, b.h));
+        }
+    }
+
+    #[test]
+    fn buffers_shrink_after_a_long_quiet_while_only() {
+        assert_eq!([0, 4097, 65 << 20, 128 << 20].map(stepped), [4096, 5120, 80 << 20, 128 << 20]);
+        let (big, small) = (100u64 << 20, 10u64 << 20);
+        let mut n = Need::default();
+        // The need swings every few seconds: never.
+        for k in 0..Need::WHILE * 4 {
+            n.note(if k % 600 < 300 { big } else { small });
+            assert!(!n.too_big(stepped(big)));
+        }
+        // It stays low: after the while that still saw it high and one more.
+        let at = (0..Need::WHILE * 3).position(|_| {
+            n.note(small);
+            n.too_big(stepped(big))
+        });
+        assert_eq!(at, Some(Need::WHILE as usize - 1));
+        assert!(!n.too_big(stepped(small)));
     }
 
     #[test]

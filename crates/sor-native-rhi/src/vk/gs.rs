@@ -3,7 +3,7 @@
 //! target in its attachment layout and every sampled texture in its
 //! shader-read layout.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_vk::ash::vk;

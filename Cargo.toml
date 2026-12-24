@@ -15,6 +15,7 @@ members = [
     "crates/sor-gfx",
     "crates/sor-mod",
     "crates/sor-native",
+    "crates/sor-fast",
     "crates/rhi-vk",
     "crates/rhi-dx12",
     "crates/sor-gpu",
@@ -62,6 +63,9 @@ sor-sim = { path = "crates/sor-sim" }
 sor-platform = { path = "crates/sor-platform" }
 sor-runtime = { path = "crates/sor-runtime" }
 sor-audio = { path = "crates/sor-audio" }
+sor-fast = { path = "crates/sor-fast" }
+# The program's memory allocator (the game and scene-test).
+mimalloc = "0.1"
 sor-native = { path = "crates/sor-native", default-features = false }
 sor-install = { path = "crates/sor-install" }
 sor-enhance = { path = "crates/sor-enhance" }

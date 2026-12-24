@@ -12,7 +12,7 @@
 //! uses it only for sprites that read an icon box, so everything else in
 //! those textures is drawn exactly as before.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use ab_glyph::{Font, FontRef, PxScale};
@@ -205,6 +205,12 @@ pub struct Swapped {
     keep_out: Vec<(f32, f32, f32, f32)>,
 }
 
+impl crate::sheets::Made2d for Swapped {
+    fn finish(&self) {
+        self.hires.finish();
+    }
+}
+
 impl Swapped {
     /// Whether a draw whose primitives read these texel boxes (s0, t0,
     /// s1, t1) should use the copy: one of them shows an icon and none
@@ -304,6 +310,7 @@ impl PromptSwap {
                 width: w,
                 height: h,
                 texels: out,
+                levels: Default::default(),
             }),
             boxes: atlas.cells.iter().map(|c| c.0).collect(),
             // A sprite that shows most of the disc (its edge may be cut).
@@ -659,7 +666,7 @@ mod tests {
     fn draws_with_an_icon_take_the_copy() {
         let a = &ATLASES[1];
         let sw = Swapped {
-            hires: Arc::new(HiRes { id: 0, width: 1, height: 1, texels: vec![0] }),
+            hires: Arc::new(HiRes { id: 0, width: 1, height: 1, texels: vec![0], levels: Default::default() }),
             boxes: a.cells.iter().map(|c| c.0).collect(),
             inner: Vec::new(),
             keep_out: a.keep_out.to_vec(),

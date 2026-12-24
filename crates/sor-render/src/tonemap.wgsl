@@ -30,6 +30,8 @@ struct U {
     // on `src` (0..1; the exposure passes read it too); w: 1 = the curve is
     // on (`fs_show`).
     at: vec4<f32>,
+    // x: 1 = `src` is Ray Reconstruction's linear light, not display values.
+    source: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -40,6 +42,9 @@ struct U {
 @group(0) @binding(3) var expo: texture_2d<f32>;
 // The HUD layer at the render size: colour, share of the scene kept.
 @group(0) @binding(4) var hud: texture_2d<f32>;
+// Its floor and ceiling (`fs_show_bounds`).
+@group(0) @binding(5) var hud_floor: texture_2d<f32>;
+@group(0) @binding(6) var hud_ceiling: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -72,17 +77,35 @@ fn to_scene(c: vec3<f32>) -> vec3<f32> {
     return l * (ye / y);
 }
 
+// ---- The picture's texels ----
+
+// `src`'s texel `c` as display values: Ray Reconstruction's result goes
+// through the path tracer's own highlight roll-off (`rr_up.wgsl` fs_show).
+fn display(c: vec3<f32>) -> vec3<f32> {
+    if (u.source.x < 0.5) {
+        return c;
+    }
+    let k = 0.8;
+    let x = max(c, vec3<f32>(0.0));
+    let t = max(x - vec3<f32>(k), vec3<f32>(0.0)) / (1.0 - k);
+    let y = min(x, vec3<f32>(k)) + (1.0 - k) * t / (vec3<f32>(1.0) + t);
+    return pow(y, vec3<f32>(1.0 / 2.2));
+}
+
 // ---- Sharpening ----
 
 fn load01(p: vec2<i32>) -> vec3<f32> {
     let d = vec2<i32>(textureDimensions(src)) - 1;
-    return clamp(textureLoad(src, clamp(p, vec2<i32>(0), d), 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(display(textureLoad(src, clamp(p, vec2<i32>(0), d), 0).rgb), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // `taa.rs` SHARPEN_SHADER at texel `p`: the same sum, without a pass and a
 // full-size picture of its own.
 fn sharpened(p: vec2<i32>) -> vec3<f32> {
     let e = load01(p);
+    if (u.at.z <= 0.0) {
+        return e;
+    }
     let b = load01(p + vec2<i32>(0, -1));
     let d = load01(p + vec2<i32>(-1, 0));
     let f = load01(p + vec2<i32>(1, 0));
@@ -96,7 +119,7 @@ fn sharpened(p: vec2<i32>) -> vec3<f32> {
 
 // `src` at `px` (texels), filtered, sharpened first when it still has to be.
 fn measured(px: vec2<f32>) -> vec3<f32> {
-    if (u.at.z <= 0.0) {
+    if (u.at.z <= 0.0 && u.source.x < 0.5) {
         return textureSampleLevel(src, lin, px / vec2<f32>(textureDimensions(src)), 0.0).rgb;
     }
     let c = floor(px - 0.5);
@@ -296,12 +319,18 @@ fn fs_tone(i: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(tone(s.rgb), s.a);
 }
 
+// Ray Reconstruction's result as display values, for passes that read them.
+@fragment
+fn fs_display(i: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(display(textureLoad(src, vec2<i32>(i.pos.xy), 0).rgb), 1.0);
+}
+
 // ---- Everything after the upscaler in one pass ----
 
 // The HUD layer brought up to the shown size: Catmull-Rom, as `upscale.rs`
 // BLIT.
-fn hud_at(pos: vec2<f32>) -> vec4<f32> {
-    let inv = 1.0 / vec2<f32>(textureDimensions(hud));
+fn hud_layer(t: texture_2d<f32>, pos: vec2<f32>, low: bool, top: f32) -> vec4<f32> {
+    let inv = 1.0 / vec2<f32>(textureDimensions(t));
     let p = pos * u.hud.xy + u.hud.zw;
     let c = floor(p - 0.5) + 0.5;
     let f = p - c;
@@ -313,14 +342,28 @@ fn hud_at(pos: vec2<f32>) -> vec4<f32> {
     let o12 = c + w2 / w12;
     let o0 = c - 1.0;
     let o3 = c + 2.0;
-    let r = textureSampleLevel(hud, lin, vec2<f32>(o12.x, o0.y) * inv, 0.0) * w12.x * w0.y
-        + textureSampleLevel(hud, lin, vec2<f32>(o0.x, o12.y) * inv, 0.0) * w0.x * w12.y
-        + textureSampleLevel(hud, lin, o12 * inv, 0.0) * w12.x * w12.y
-        + textureSampleLevel(hud, lin, vec2<f32>(o3.x, o12.y) * inv, 0.0) * w3.x * w12.y
-        + textureSampleLevel(hud, lin, vec2<f32>(o12.x, o3.y) * inv, 0.0) * w12.x * w3.y;
+    let r = textureSampleLevel(t, lin, vec2<f32>(o12.x, o0.y) * inv, 0.0) * w12.x * w0.y
+        + textureSampleLevel(t, lin, vec2<f32>(o0.x, o12.y) * inv, 0.0) * w0.x * w12.y
+        + textureSampleLevel(t, lin, o12 * inv, 0.0) * w12.x * w12.y
+        + textureSampleLevel(t, lin, vec2<f32>(o3.x, o12.y) * inv, 0.0) * w3.x * w12.y
+        + textureSampleLevel(t, lin, vec2<f32>(o12.x, o3.y) * inv, 0.0) * w12.x * w3.y;
     let wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    // No overshoot past what the layer holds.
-    return clamp(r / wsum, vec4<f32>(0.0), vec4<f32>(8.0));
+    // No overshoot past what the layer holds; its negative part, where it
+    // has one (`low`), goes no lower than the texels around it.
+    var lo = vec4<f32>(0.0);
+    if (low) {
+        let q = vec2<i32>(c);
+        let d = vec2<i32>(textureDimensions(t)) - 1;
+        lo = min(lo, min(
+            min(textureLoad(t, clamp(q, vec2<i32>(0), d), 0), textureLoad(t, clamp(q + vec2<i32>(1, 0), vec2<i32>(0), d), 0)),
+            min(textureLoad(t, clamp(q + vec2<i32>(0, 1), vec2<i32>(0), d), 0), textureLoad(t, clamp(q + 1, vec2<i32>(0), d), 0)),
+        ));
+    }
+    return clamp(r / wsum, lo, vec4<f32>(top));
+}
+
+fn hud_at(pos: vec2<f32>) -> vec4<f32> {
+    return hud_layer(hud, pos, false, 8.0);
 }
 
 // Linear BT.709 light (paper white = 1) to the HDR signal, as
@@ -343,28 +386,56 @@ fn hdr_signal(c: vec3<f32>) -> vec3<f32> {
 // The upscaled picture sharpened, tone mapped, the HUD laid over it and
 // turned into the display's signal: `taa.rs` SHARPEN_SHADER, `fs_tone`,
 // `upscale.rs` BLIT and `present.wgsl` for a picture shown texel for texel.
-@fragment
-fn fs_show(i: VOut) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(floor(i.pos.xy + u.at.xy));
+fn shown(p: vec2<i32>) -> vec3<f32> {
     var c: vec3<f32>;
     if (u.at.z > 0.0) {
         c = sharpened(p);
     } else {
-        c = textureLoad(src, p, 0).rgb;
+        c = display(textureLoad(src, p, 0).rgb);
     }
     let curve = u.at.w > 0.5;
     if (curve) {
         c = tone(c);
     }
+    if (u.sig.x > 0.5 && !curve) {
+        c = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+    }
+    return c;
+}
+
+fn light(c: vec3<f32>) -> vec3<f32> {
+    return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+}
+
+@fragment
+fn fs_show(i: VOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(i.pos.xy + u.at.xy));
+    let c = shown(p);
     let l = hud_at(vec2<f32>(p) + 0.5);
     if (u.sig.x > 0.5) {
         // Linear light, the HUD at paper white.
-        if (!curve) {
-            c = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
-        }
-        let o = max(c, vec3<f32>(0.0)) * l.a + pow(clamp(l.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
-        return vec4<f32>(hdr_signal(o), 1.0);
+        return vec4<f32>(hdr_signal(max(c, vec3<f32>(0.0)) * l.a + light(l.rgb)), 1.0);
     }
     let o = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * l.a + l.rgb;
     return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+// The same with a HUD layer that has a floor and a ceiling (`present.wgsl`):
+// headings, and the choices the game asks in play.
+@fragment
+fn fs_show_bounds(i: VOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(i.pos.xy + u.at.xy));
+    let c = shown(p);
+    let at = vec2<f32>(p) + 0.5;
+    let l = hud_layer(hud, at, true, 8.0);
+    let fl = hud_layer(hud_floor, at, false, 1.0).rgb;
+    let ce = hud_layer(hud_ceiling, at, false, 1.0).rgb;
+    if (u.sig.x > 0.5) {
+        let o = max(c, vec3<f32>(0.0)) * l.a + light(l.rgb);
+        // The ceiling only where a draw lowered it: an HDR scene goes past 1.
+        let hc = select(vec3<f32>(1e9), light(ce), ce < vec3<f32>(1.0));
+        return vec4<f32>(hdr_signal(min(max(light(fl), o), hc)), 1.0);
+    }
+    let o = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)) * l.a + l.rgb;
+    return vec4<f32>(clamp(min(ce, max(fl, o)), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

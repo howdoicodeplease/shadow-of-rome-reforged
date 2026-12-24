@@ -101,6 +101,31 @@ pub trait CallHook: Send {
     }
     /// Puts back a copy [`CallHook::rewind_save`] made.
     fn rewind_load(&mut self, _state: &(dyn std::any::Any + Send)) {}
+    /// Whether this hook also runs in a trial ([`crate::live`]): the game
+    /// worked out for a picture between two steps, then undone. Only what
+    /// moves something on screen needs to. The default stays out.
+    fn trial(&self) -> bool {
+        false
+    }
+    /// A trial begins (only when [`CallHook::trial`] says yes): keep what
+    /// it may change of this hook's own state.
+    fn trial_begin(&mut self) {}
+    /// It is over, or was given up half way (a `before` may have had no
+    /// `after`): puts that state back.
+    fn trial_end(&mut self) {}
+    /// For a hook that runs in trials: another one doing the same in a
+    /// machine beside the game ([`crate::live_cost`]), on another thread at
+    /// the same time. `None` (the default): it cannot, and trials stay in
+    /// the game's own machine while it is installed.
+    fn beside(&self) -> Option<Box<dyn CallHook>> {
+        None
+    }
+    /// Asked between steps, of a hook that runs in trials: whether it would
+    /// do nothing at all in one started now (co-op with nobody there, VR
+    /// without hands). Then a machine beside the game goes without it.
+    fn resting(&self) -> bool {
+        false
+    }
 }
 
 /// Code addresses below this are tested in a bitmap (the game's code ends
@@ -115,6 +140,8 @@ pub struct Hooks {
     by_addr: HashMap<u32, Vec<usize>>,
     /// Calls seen per hooked address (for the mod report).
     pub counts: HashMap<u32, u64>,
+    /// While a trial runs: which hooks of `list` take part.
+    trial: Option<Vec<bool>>,
 }
 
 impl Hooks {
@@ -186,12 +213,55 @@ impl Hooks {
         }
     }
 
+    /// A trial begins: only the hooks that say so run until
+    /// [`Hooks::trial_end`].
+    pub fn trial_begin(&mut self) {
+        let who: Vec<bool> = self.list.iter().map(|h| h.trial()).collect();
+        for (h, _) in self.list.iter_mut().zip(&who).filter(|x| *x.1) {
+            h.trial_begin();
+        }
+        self.trial = Some(who);
+    }
+
+    /// The hooks that run in trials, for a machine beside the game (see
+    /// [`CallHook::beside`]), without those that cannot be there.
+    pub fn beside(&self) -> Hooks {
+        let mut out = Hooks::new();
+        for h in self.list.iter().filter(|h| h.trial()).filter_map(|h| h.beside()) {
+            out.add(h);
+        }
+        out
+    }
+
+    /// Whether a trial beside the game does what one in it would: every
+    /// hook it needs can be there or has nothing to do right now.
+    pub fn fit_beside(&self) -> bool {
+        self.list.iter().filter(|h| h.trial()).all(|h| h.resting() || h.beside().is_some())
+    }
+
+    pub fn trial_end(&mut self) {
+        for (h, _) in self.list.iter_mut().zip(self.trial.take().unwrap_or_default()).filter(|x| x.1) {
+            h.trial_end();
+        }
+    }
+
+    /// Whether hook `i` runs now.
+    #[inline]
+    fn runs(&self, i: usize) -> bool {
+        self.trial.as_ref().is_none_or(|t| t.get(i).copied().unwrap_or(false))
+    }
+
     pub fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
-        *self.counts.entry(call.addr).or_default() += 1;
+        if self.trial.is_none() {
+            *self.counts.entry(call.addr).or_default() += 1;
+        }
         let Some(ids) = self.by_addr.get(&call.addr).cloned() else {
             return;
         };
         for i in ids {
+            if !self.runs(i) {
+                continue;
+            }
             self.list[i].before(cx, call);
             if call.ret.is_some() {
                 break;
@@ -246,6 +316,9 @@ impl Hooks {
             return;
         };
         for i in ids {
+            if !self.runs(i) {
+                continue;
+            }
             self.list[i].after(cx, call);
         }
     }

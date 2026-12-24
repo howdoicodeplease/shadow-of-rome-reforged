@@ -692,7 +692,7 @@ fn table(p: &mut Params, extra: &[u32]) -> bool {
 
 /// Draws the effect; false when it can't.
 pub(crate) fn draw(c: &mut PostCtx) -> bool {
-    if std::env::var_os("SOR_EDGE_TRACE").is_some() {
+    if sor_fast::env::var_os("SOR_EDGE_TRACE").is_some() {
         let w: Vec<String> = c.draw.wk.chunks(4).map(|b| format!("{:02x?}", b)).collect();
         eprintln!(
             "edgetrace f{} id {} wk [{}] extra {:?} gs {:?} px {:?} zbits {}",

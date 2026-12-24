@@ -53,7 +53,7 @@ fn count(f: impl FnOnce(&mut WaterStats)) {
 }
 
 fn f_once() -> bool {
-    std::env::var_os("SOR_RENDER_STATS").is_some()
+    sor_fast::env::var_os("SOR_RENDER_STATS").is_some()
 }
 
 impl Renderer {
@@ -132,7 +132,7 @@ impl Renderer {
         self.rt_collect_water(p.key, p.zkey, &WaterSet { draw: d.clone(), ..set.clone() });
         let mut verts = Vec::new();
         d.triangles(tex_size, &mut verts);
-        if std::env::var_os("SOR_WATER_DEBUG").is_some() {
+        if sor_fast::env::var_os("SOR_WATER_DEBUG").is_some() {
             eprintln!(
                 "water draw path {} kind {} textures {:?} tex_size {tex_size:?} held {held} tfx {:?} tcc {} texa {:#x} tris {} first {:?}",
                 set.path,
@@ -146,13 +146,13 @@ impl Renderer {
             );
         }
         // SOR_WATER_TINT=1: solid red, to see where native water lands.
-        if std::env::var_os("SOR_WATER_TINT").is_some() {
+        if sor_fast::env::var_os("SOR_WATER_TINT").is_some() {
             m.texture = None;
             for v in verts.iter_mut() {
                 v.rgba = [255, 0, 0, 128];
             }
             d.gs_alpha = 0;
-            if std::env::var_os("SOR_WATER_TINT").is_some_and(|v| v == "2") {
+            if sor_fast::env::var_os("SOR_WATER_TINT").is_some_and(|v| v == "2") {
                 m.depth_test = DepthTest::Always;
             }
         }

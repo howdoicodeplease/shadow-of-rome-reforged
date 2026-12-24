@@ -152,6 +152,9 @@ Every row can be found with the search box at the top of the menu.
 - **  Skipped: cutscenes** (default: Skip; choices: Skip / Watch): Watch: a skipped mission's opening, middle and closing cutscenes still play, only the sneaking is skipped. Skip: straight to the end of the mission.
 - **  Skipped: recap card** (default: On; choices: On / Off): After a skipped mission, a 16:9 card sums up what Octavianus saw and learned. Press Enter, Space or Cross to go on.
 - **  Skipped: Fortune Coins** (default: Add; choices: Add / Lose): Add: the Fortune Coins a skipped mission holds (on the ground, in breakable objects and on guards) go into Octavianus's purse, as if he had picked them all up. Lose: no coins, like an unplayed mission.
+- **Guards notice you** (default: Gradually; choices: Gradually / Instantly): Gradually: a guard in Octavianus's stealth missions who sees you takes about a second to be sure, less when you are close or running, more when you crouch. A mark over him fills while he looks and empties when you get out of sight; red means he raises the alarm. Instantly: the original game, alarm at first sight.
+- **Guards alert others** (default: By shouting; choices: By shouting / All at once): By shouting: only the guard who saw you knows. He shouts, and guards who can hear him join in (12 metres in the open, 6 through walls); after that he tells whoever he comes near. The others keep their rounds. All at once: the original game, every guard in the area knows where you are the moment one of them sees you.
+- **Drop prompt** (default: On; choices: On / Off): Shows the key or controller button that drops what Octavianus holds, under his item box while he holds something. Off: the original game, which never says.
 
 **Maps**
 

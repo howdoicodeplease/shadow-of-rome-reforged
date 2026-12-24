@@ -59,12 +59,20 @@ struct Surface {
     vcolor: vec3<f32>,
 }
 
-fn fetch_vertex(inst: RtInstance, prim: u32, corner: u32) -> RtVertex {
-    let slot = inst.first_index + prim * 3u + corner;
+struct Tri {
+    a: RtVertex,
+    b: RtVertex,
+    c: RtVertex,
+}
+
+// The corners of a triangle: one look at which pool for all three.
+fn fetch_tri(inst: RtInstance, prim: u32) -> Tri {
+    let slot = inst.first_index + prim * 3u;
+    let base = inst.base_vertex;
     if (inst.flags & 1u) != 0u {
-        return d_verts[inst.base_vertex + d_idx[slot]];
+        return Tri(d_verts[base + d_idx[slot]], d_verts[base + d_idx[slot + 1u]], d_verts[base + d_idx[slot + 2u]]);
     }
-    return s_verts[inst.base_vertex + s_idx[slot]];
+    return Tri(s_verts[base + s_idx[slot]], s_verts[base + s_idx[slot + 1u]], s_verts[base + s_idx[slot + 2u]]);
 }
 
 fn unpack_color(c: u32) -> vec4<f32> {
@@ -79,9 +87,8 @@ fn hit_alpha(hit: RayIntersection) -> f32 {
         return mat.base_color.a;
     }
     let b = vec3<f32>(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
-    let uv = fetch_vertex(inst, hit.primitive_index, 0u).uv * b.x
-        + fetch_vertex(inst, hit.primitive_index, 1u).uv * b.y
-        + fetch_vertex(inst, hit.primitive_index, 2u).uv * b.z;
+    let tri = fetch_tri(inst, hit.primitive_index);
+    let uv = tri.a.uv * b.x + tri.b.uv * b.y + tri.c.uv * b.z;
     return textureSampleLevel(albedo_layers, albedo_samp, uv, mat.albedo, 0.0).a * mat.base_color.a;
 }
 
@@ -117,9 +124,10 @@ fn occluded(origin: vec3<f32>, dir: vec3<f32>, t_max: f32) -> bool {
 fn surface_at(hit: RayIntersection, origin: vec3<f32>, dir: vec3<f32>) -> Surface {
     let inst = instances[hit.instance_custom_data + hit.geometry_index];
     let mat = materials[inst.material];
-    let v0 = fetch_vertex(inst, hit.primitive_index, 0u);
-    let v1 = fetch_vertex(inst, hit.primitive_index, 1u);
-    let v2 = fetch_vertex(inst, hit.primitive_index, 2u);
+    let tri = fetch_tri(inst, hit.primitive_index);
+    let v0 = tri.a;
+    let v1 = tri.b;
+    let v2 = tri.c;
     let b = vec3<f32>(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
     let n_obj = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
     var n = normalize(hit.object_to_world * vec4<f32>(n_obj, 0.0));

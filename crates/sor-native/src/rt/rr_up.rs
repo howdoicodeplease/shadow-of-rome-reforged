@@ -187,8 +187,9 @@ impl RrUp {
     }
 
     /// The picture at its display copy as linear light, and everything RR
-    /// needs beside it. `None`: nothing waits.
-    pub fn colour(&mut self, gpu: &mut dyn RtGpu, between: bool, picture: Image, render: [u32; 2], output: [u32; 2]) -> Option<RrUpInputs> {
+    /// needs beside it; RR writes `into` or an image of ours. `None`:
+    /// nothing waits.
+    pub fn colour(&mut self, gpu: &mut dyn RtGpu, between: bool, picture: Image, render: [u32; 2], output: [u32; 2], into: Option<Image>) -> Option<RrUpInputs> {
         if !self.waits(between, render) {
             return None;
         }
@@ -201,10 +202,13 @@ impl RrUp {
         }
         let work = self.work.get_or_insert_with(|| Work { size, colour: target(gpu, "rr colour", size, RGBA16), before: target(gpu, "rr colour before", size, RGBA16) });
         let (colour, before) = (work.colour, work.before);
-        if self.result.is_some_and(|r| r.1 != output) {
+        if self.result.is_some_and(|r| r.1 != output || into.is_some()) {
             gpu.destroy_image(self.result.take().expect("just seen").0);
         }
-        let result = self.result.get_or_insert_with(|| (Self::storage(gpu, "rr result", output), output)).0;
+        let result = match into {
+            Some(i) => i,
+            None => self.result.get_or_insert_with(|| (Self::storage(gpu, "rr result", output), output)).0,
+        };
         let set = self.sets[between as usize].as_mut()?;
         set.fresh = false;
         let binds = [tex(1, picture), tex(7, set.before), tex(8, set.diffuse)];
@@ -253,10 +257,13 @@ impl RrUp {
         gpu.copy_image(i.result, history);
     }
 
-    /// The result into `shown` (output size) and back into `picture`.
-    pub fn finish(&mut self, gpu: &mut dyn RtGpu, i: &RrUpInputs, shown: Image, picture: Image) {
+    /// The result into `shown` (output size; `None`: the host shows it) and
+    /// back into `picture`.
+    pub fn finish(&mut self, gpu: &mut dyn RtGpu, i: &RrUpInputs, shown: Option<Image>, picture: Image) {
         let pipes = self.pipes(gpu);
-        gpu.render(pipes.show, &[Attachment { image: shown, clear: None }], None, &[Draw { binds: &[tex(9, i.result)], vertices: None, indices: None, count: 3 }]);
+        if let Some(shown) = shown {
+            gpu.render(pipes.show, &[Attachment { image: shown, clear: None }], None, &[Draw { binds: &[tex(9, i.result)], vertices: None, indices: None, count: 3 }]);
+        }
         let j = i.camera.map_or([0.0; 2], |c| c.jitter);
         let u = self.uniform(gpu, &GpuRrUp { misc: [0.0; 4], size: [i.render[0] as f32, i.render[1] as f32, i.output[0] as f32, i.output[1] as f32], move_by: [j[0], j[1], 0.0, 0.0] });
         let binds = [u, tex(9, i.result), Bind::new(0, 10, Res::Sampler(pipes.linear))];

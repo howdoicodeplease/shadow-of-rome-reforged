@@ -69,7 +69,7 @@ const ACTIONS: &[(&str, Action, &str)] = &[
     ("left_stick_down", Action::LStick(1), "S"),
     ("left_stick_left", Action::LStick(2), "A"),
     ("left_stick_right", Action::LStick(3), "D"),
-    ("walk", Action::Walk, "LeftCtrl"),
+    ("walk", Action::Walk, "LeftShift"),
     ("right_stick_up", Action::RStick(0), "I"),
     ("right_stick_down", Action::RStick(1), "K"),
     ("right_stick_left", Action::RStick(2), "J"),
@@ -79,8 +79,8 @@ const ACTIONS: &[(&str, Action, &str)] = &[
     ("square", Action::Button(btn::SQUARE), "Mouse2"),
     ("triangle", Action::Button(btn::TRIANGLE), "Space"),
     ("l1", Action::Button(btn::L1), "Q"),
-    ("r1", Action::Button(btn::R1), "LeftShift, Mouse5"),
-    ("l2", Action::Button(btn::L2), "Tab, Mouse4"),
+    ("r1", Action::Button(btn::R1), "Tab, Mouse5"),
+    ("l2", Action::Button(btn::L2), "LeftCtrl, Mouse4"),
     ("r2", Action::Button(btn::R2), "R"),
     ("l3", Action::Button(btn::L3), "C"),
     ("r3", Action::Button(btn::R3), "Mouse3, V"),
@@ -89,10 +89,47 @@ const ACTIONS: &[(&str, Action, &str)] = &[
     ("dpad_up", Action::Button(btn::UP), "Up, WheelUp"),
     ("dpad_down", Action::Button(btn::DOWN), "Down, WheelDown"),
     ("dpad_left", Action::Button(btn::LEFT), "Left"),
-    ("dpad_right", Action::Button(btn::RIGHT), "Right"),
+    ("dpad_right", Action::Button(btn::RIGHT), "G, Right"),
     ("lock_switch", Action::LockSwitch, "F"),
     ("travel_map", Action::TravelMap, "M"),
 ];
+
+/// The version of the default keys, as `keys_layout` in `controls.ini`.
+/// 2: Ctrl crouches, Shift walks, Tab locks on and G drops what is in
+/// hand. Files without the line are from before that (see [`new_keys`]).
+const KEYS_LAYOUT: u32 = 2;
+
+/// Moves a file from before `KEYS_LAYOUT` 2 to the new default keys, one
+/// character's lists at a time: Shift goes from lock-on to walk, Ctrl from
+/// walk to crouch, Tab from crouch to lock-on, and G drops as well as the
+/// right arrow. Every other key stays where the player put it, and a set
+/// that uses one of the three for something else is left alone. Returns
+/// true when anything moved.
+fn new_keys(lists: &mut [Vec<Input>]) -> bool {
+    use KeyCode::{ArrowRight, ControlLeft, KeyG, ShiftLeft, Tab};
+    let at = |a: Action| ACTIONS.iter().position(|x| x.1 == a).unwrap_or(0);
+    let (walk, lock, crouch) = (at(Action::Walk), at(Action::Button(btn::R1)), at(Action::Button(btn::L2)));
+    // (key, the action it had, the action it gets)
+    let moves = [(ShiftLeft, lock, walk), (ControlLeft, walk, crouch), (Tab, crouch, lock)];
+    let had = |lists: &[Vec<Input>], k: KeyCode, a: usize| lists[a].contains(&Input::Key(k));
+    let elsewhere = moves.iter().any(|&(k, old, _)| (0..lists.len()).any(|a| a != old && had(lists, k, a)));
+    if elsewhere || moves.iter().filter(|&&(k, old, _)| had(lists, k, old)).count() < 2 {
+        return false;
+    }
+    // Each action's old key becomes its new one, in the same slot. An
+    // action the player gave keys of its own keeps just those.
+    for &(new, _, a) in &moves {
+        let old = moves.iter().find(|m| m.1 == a).map(|m| Input::Key(m.0));
+        for i in lists[a].iter_mut().filter(|i| Some(**i) == old) {
+            *i = Input::Key(new);
+        }
+    }
+    let drop = at(Action::Button(btn::RIGHT));
+    if lists[drop] == [Input::Key(ArrowRight)] && !lists.iter().any(|l| l.contains(&Input::Key(KeyG))) {
+        lists[drop].insert(0, Input::Key(KeyG));
+    }
+    true
+}
 
 /// Names for the PC settings menu, in `ACTIONS` order.
 pub const ACTION_LABELS: &[&str] = &[
@@ -142,6 +179,8 @@ pub fn action_label(ch: usize, a: usize) -> &'static str {
         (1, 12) => "Sneak along walls",
         (1, 13) => "Walk",
         (1, 4) => "Walk (hold, stick)",
+        // The jug, stone or other thing in Octavianus's hand.
+        (1, 24) => "Drop what you hold",
         // The chariot.
         (2, 0) => "Unused",
         (2, 1) => "Unused",
@@ -166,6 +205,7 @@ pub fn action_tag(ch: usize, a: usize) -> &'static str {
     match (ch, a) {
         (1, 12) => "Sneak",
         (1, 13) => "Walk",
+        (1, 24) => "Drop",
         (2, 2) => "Steer L",
         (2, 3) => "Steer R",
         (2, 9) => "Accel",
@@ -307,6 +347,9 @@ pub struct Controls {
     /// Octavianus's and the chariot's only when they differ from
     /// Agrippa's (otherwise they follow his).
     saved: [Option<(Vec<Vec<Input>>, crate::gamepad::PadMap)>; 3],
+    /// The file was from before the current default keys and its keys
+    /// were moved (see [`new_keys`]).
+    moved_keys: bool,
     /// The game's Options screen (title and pause menus): `false` opens the
     /// PC settings in its place, `true` keeps the original screen.
     pub original_options: bool,
@@ -330,6 +373,10 @@ impl Controls {
         };
         let c = Controls::parse(&text, &path);
         println!("reforged: controls from {}", path.display());
+        if c.moved_keys {
+            println!("reforged: moved to the new default keys (Ctrl crouch, Shift walk, Tab lock-on, G drop)");
+            c.save();
+        }
         c
     }
 
@@ -368,6 +415,7 @@ impl Controls {
             used: false,
             character: 0,
             saved: [None, None, None],
+            moved_keys: false,
             original_options: false,
             invert_y: false,
             held: HashMap::new(),
@@ -381,6 +429,7 @@ impl Controls {
             captured: false,
         };
         let mut seen: Vec<&str> = Vec::new();
+        let mut layout = 1u32;
         // [octavianus] and [chariot] sections hold those characters' own
         // bindings; they start from Agrippa's (the lines above them).
         let mut sec = 0usize;
@@ -425,6 +474,7 @@ impl Controls {
             };
             let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
             match k.as_str() {
+                "keys_layout" => layout = v.parse().unwrap_or(1),
                 "mouse_sensitivity" => match v.parse::<f32>() {
                     // 1.0 = full tilt at 40 mouse units per frame.
                     Ok(s) if s > 0.0 => c.set_sensitivity(s),
@@ -509,6 +559,12 @@ impl Controls {
         for (i, &(name, _, def)) in ACTIONS.iter().enumerate() {
             if !seen.contains(&name) {
                 c.bind_list(i, def, "default");
+            }
+        }
+        if layout < KEYS_LAYOUT {
+            c.moved_keys = new_keys(&mut c.lists);
+            for own in store[1..].iter_mut().flatten() {
+                c.moved_keys |= new_keys(&mut own.0);
             }
         }
         // A section the same as Agrippa's just follows his.
@@ -689,6 +745,8 @@ impl Controls {
         let p = &self.pad_settings;
         let mut s = format!(
             "{HEADER}\
+             # Which default keys this file started from. Leave it as it is.\n\
+             keys_layout = {KEYS_LAYOUT}\n\
              mouse_sensitivity = {}\n\
              invert_mouse_y = {}\n\
              # The mouse turns the camera by angle, like a PC game (false = the\n\
@@ -939,6 +997,18 @@ impl Controls {
             b |= btn::R1;
         }
         b
+    }
+
+    /// What [`Controls::pad_with`] would give the game now, with the mouse
+    /// motion since the last tick and whether switch-target went down, for
+    /// a picture between two ticks: nothing is used up, so the next tick
+    /// still gets all of it, once.
+    pub fn peek(&mut self, gp: Option<crate::gamepad::PadState>) -> (PadInput, (f32, f32), bool) {
+        let keep = (self.wheel, self.switch_edge, self.switch_prev, self.travel_edge, self.travel_prev, self.look, self.mouse_delta, self.mouse_stick);
+        let pad = self.pad_with(gp);
+        let out = (pad, self.look, self.switch_edge);
+        (self.wheel, self.switch_edge, self.switch_prev, self.travel_edge, self.travel_prev, self.look, self.mouse_delta, self.mouse_stick) = keep;
+        out
     }
 
     pub fn pad_with(&mut self, gp: Option<crate::gamepad::PadState>) -> PadInput {
@@ -1266,6 +1336,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_peek_uses_nothing_up() {
+        let mut c = Controls::parse(&default_file(), &PathBuf::from("controls.ini"));
+        (c.orbit_camera, c.captured) = (true, true);
+        c.press(Input::Key(KeyCode::KeyW));
+        c.release(Input::Key(KeyCode::KeyW));
+        c.wheel(1.0);
+        c.mouse_motion(40.0, 0.0);
+        let a = c.peek(None);
+        assert_eq!(a, c.peek(None));
+        // The tick then gets exactly what the pictures saw, once.
+        let pad = c.pad_with(None);
+        assert_eq!((pad, c.take_look()), (a.0, a.1));
+        c.end_tick();
+        assert_eq!(c.peek(None).1, (0.0, 0.0));
+    }
+
+    #[test]
     fn characters_have_their_own_bindings() {
         let mut c = Controls::parse(&default_file(), &PathBuf::from("controls.ini"));
         let agrippa = c.bindings(9).to_vec();
@@ -1314,9 +1401,14 @@ mod tests {
         assert_eq!(p.buttons, btn::CROSS | btn::TRIANGLE);
         assert_eq!(p.sticks[3], 0);
         assert_eq!(p.sticks[2], 0x80);
-        c.press(Input::Key(KeyCode::ControlLeft));
+        c.press(Input::Key(KeyCode::ShiftLeft));
         assert_eq!(c.pad().sticks[3], 0x40);
         c.clear();
+        for (k, b) in [(KeyCode::ControlLeft, btn::L2), (KeyCode::Tab, btn::R1), (KeyCode::KeyG, btn::RIGHT), (KeyCode::KeyE, btn::CIRCLE)] {
+            c.press(Input::Key(k));
+            assert_eq!(c.pad().buttons, b, "{k:?}");
+            c.clear();
+        }
         c.captured = true;
         // Native look: the mouse leaves the stick alone and turns the
         // camera through `take_look`.
@@ -1330,6 +1422,44 @@ mod tests {
         assert!(c.pad().sticks[0] > 0xc0);
         c.wheel(1.0);
         assert_eq!(c.pad().buttons, btn::UP);
+    }
+
+    /// A `controls.ini` from before the keys moved, with `edits` made to it.
+    fn old_file(edits: &[(&str, &str)]) -> String {
+        let mut keys: Vec<(String, String)> = ACTIONS.iter().map(|a| (a.0.to_string(), a.2.to_string())).collect();
+        let old = [("walk", "LeftCtrl"), ("r1", "LeftShift, Mouse5"), ("l2", "Tab, Mouse4"), ("dpad_right", "Right")];
+        for (k, v) in old.iter().chain(edits) {
+            keys.iter_mut().find(|x| x.0 == *k).unwrap().1 = v.to_string();
+        }
+        keys.iter().map(|(k, v)| format!("{k} = {v}\n")).collect()
+    }
+
+    #[test]
+    fn an_old_file_gets_the_new_keys_once() {
+        let at = PathBuf::from("x");
+        let new = Controls::parse("", &at);
+        let c = Controls::parse(&old_file(&[]), &at);
+        assert!(c.moved_keys);
+        assert_eq!(c.lists, new.lists);
+        // Saved and read again: nothing moves a second time, even when the
+        // player then puts the old keys back.
+        assert!(!Controls::parse(&c.to_file(), &at).moved_keys);
+        let back = format!("keys_layout = 2\n{}", old_file(&[]));
+        assert_eq!(input_name(Controls::parse(&back, &at).bindings(4)[0]).as_deref(), Some("LeftCtrl"));
+        // The player's own crouch and drop keys stay; the rest moves.
+        let c = Controls::parse(&old_file(&[("l2", "C"), ("l3", ""), ("dpad_right", "P")]), &at);
+        let names = |i: usize| c.bindings(i).iter().filter_map(|&x| input_name(x)).collect::<Vec<_>>().join(", ");
+        assert_eq!((names(4), names(14), names(15), names(24)), ("LeftShift".into(), "Tab, Mouse5".into(), "C".into(), "P".into()));
+        // Shift used for something else: left alone.
+        let own = old_file(&[("r1", "Mouse5"), ("l1", "LeftShift")]);
+        let c = Controls::parse(&own, &at);
+        assert!(!c.moved_keys);
+        assert_eq!(c.bindings(4), &[Input::Key(KeyCode::ControlLeft)]);
+        // Octavianus's own section moves too.
+        let mut c = Controls::parse(&format!("{}[octavianus]\nl3 = P\n", old_file(&[])), &at);
+        assert!(c.set_character(1) && c.has_own(1));
+        assert_eq!(c.bindings(4), &[Input::Key(KeyCode::ShiftLeft)]);
+        assert_eq!(c.bindings(17), &[Input::Key(KeyCode::KeyP)]);
     }
 
     #[test]

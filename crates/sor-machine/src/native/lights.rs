@@ -80,14 +80,18 @@ pub fn area(ram: &Ram) -> u16 {
     rd32(ram, AREA_NO) as u16
 }
 
-/// Reads the game's lights. `log`: print each one (`SOR_LIGHTS_LOG`).
-pub fn read(ram: &Ram, log: bool) -> SceneLights {
-    let players = (0..4).filter_map(|s| {
+/// Where the players stand (their feet).
+pub fn players(ram: &Ram) -> impl Iterator<Item = [f32; 3]> + '_ {
+    (0..4).filter_map(|s| {
         let w = rd32(ram, crate::coop::PLAYER_SLOTS + 4 * s);
         let p = [0u32, 4, 8].map(|o| rdf(ram, w.wrapping_add(crate::PL_POS + o)));
         (w != 0 && phys(w, 0x100).is_some() && rd8(ram, w) & 8 == 0 && finite(&p)).then_some(p)
-    });
-    let mut out = SceneLights { area: area(ram), players: players.collect(), ..Default::default() };
+    })
+}
+
+/// Reads the game's lights. `log`: print each one (`SOR_LIGHTS_LOG`).
+pub fn read(ram: &Ram, log: bool) -> SceneLights {
+    let mut out = SceneLights { area: area(ram), players: players(ram).collect(), ..Default::default() };
     let mut seen: Vec<u32> = Vec::new();
     let data = rd32(ram, CLASS_LIGHT + M_PDATA);
     let mut lists = vec![CLASS_LIGHT + M_LIST];

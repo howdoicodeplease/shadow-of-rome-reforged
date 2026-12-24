@@ -94,6 +94,7 @@ struct Sig {
     street_crowd: bool,
     foliage: bool,
     dist: u32,
+    people: bool,
     shadow_merge: bool,
     textures: u8,
     sky: u8,
@@ -167,6 +168,7 @@ fn sig(d: &Display) -> Sig {
         street_crowd: d.street_crowd,
         foliage: d.foliage,
         dist: d.draw_distance,
+        people: d.people_detail,
         shadow_merge: d.shadow_merge,
         textures: d.textures,
         sky: d.sky,
@@ -226,6 +228,7 @@ fn values(l: Level) -> Sig {
         street_crowd: false,
         foliage: false,
         dist: 100,
+        people: false,
         // Shade darkened twice was a PS2 fault: never brought back.
         shadow_merge: true,
         textures: 0,
@@ -256,7 +259,7 @@ fn values(l: Level) -> Sig {
         foliage: true,
         shadow_merge: true,
         textures: 2,
-        sky: 1,
+        sky: sor_render::SKY_MODERN,
         blood: 256,
         blood_look: true,
         smoke_look: true,
@@ -269,6 +272,7 @@ fn values(l: Level) -> Sig {
         fx: FxPreset::Remake,
         parallax: 1,
         dist: 150,
+        people: true,
         ..orig
     };
     // Reflections / ambient occlusion per tier (own lines): Low
@@ -333,6 +337,7 @@ pub fn apply(d: &mut Display, l: Level) {
     d.street_crowd = s.street_crowd;
     d.foliage = s.foliage;
     d.draw_distance = s.dist;
+    d.people_detail = s.people;
     d.shadow_merge = s.shadow_merge;
     d.textures = s.textures;
     d.sky = s.sky;

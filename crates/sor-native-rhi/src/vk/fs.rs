@@ -4,7 +4,7 @@
 //! sets the pass's bind group, so the textures read are in their
 //! shader-read layout).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_vk::ash::vk;

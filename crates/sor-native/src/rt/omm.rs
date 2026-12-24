@@ -12,7 +12,7 @@
 //! without them. Vulkan only (`VK_EXT_opacity_micromap`); F1 "Opacity
 //! micromaps", `SOR_RT_OMM`.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Subdivision level: 64 micro-triangles per triangle (16 bytes).

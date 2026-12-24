@@ -426,6 +426,7 @@ impl HudSwap {
             width: w,
             height: h,
             texels: out,
+            levels: Default::default(),
         })
     }
 

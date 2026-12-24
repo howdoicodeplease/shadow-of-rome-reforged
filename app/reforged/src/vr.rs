@@ -166,6 +166,12 @@ impl VrRunner {
         out
     }
 
+    /// [`Self::take_pad`] for a picture between two ticks: nothing is used
+    /// up.
+    pub fn peek_pad(&self) -> crate::vr_hands::VrPad {
+        self.live.pad.lock().map(|p| *p).unwrap_or_default()
+    }
+
     pub fn line(&self) -> String {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }

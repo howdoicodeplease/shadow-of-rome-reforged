@@ -293,6 +293,14 @@ impl Joints {
     }
 }
 
+impl Joints {
+    /// The same for two that are one shared pose, and for no other pose
+    /// while either is held.
+    pub fn id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as usize
+    }
+}
+
 impl std::ops::Deref for Joints {
     type Target = Vec<Mat4>;
     fn deref(&self) -> &Vec<Mat4> {

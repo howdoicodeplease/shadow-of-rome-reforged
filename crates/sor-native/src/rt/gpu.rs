@@ -183,6 +183,7 @@ pub struct VertexAttr {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compare {
     Always,
+    Equal,
     Greater,
     GreaterEqual,
     Less,
@@ -323,6 +324,11 @@ pub trait RtGpu {
     fn buffer_size(&self, buffer: Buffer) -> u64;
     /// See the module docs for when the bytes land.
     fn write_buffer(&mut self, buffer: Buffer, offset: u64, data: &[u8]);
+    /// Copies the first `size` bytes of one buffer to another, on the
+    /// graphics card. False: not done (outside a frame), send them instead.
+    fn copy_buffer(&mut self, _src: Buffer, _dst: Buffer, _size: u64) -> bool {
+        false
+    }
 
     fn create_image(&mut self, desc: &ImageDesc) -> Image {
         self.create_image_mips(desc, 1)
@@ -374,7 +380,8 @@ pub trait RtGpu {
 
     fn create_blas(&mut self, desc: &BlasDesc) -> Blas;
     /// One BLAS over several meshes, a geometry each, in order (a hit's
-    /// `geometry_index` tells which). Their micromaps are not used.
+    /// `geometry_index` tells which). Their micromaps are not used. When the
+    /// first says [`BlasDesc::refit`], all of it can be.
     fn create_joined_blas(&mut self, parts: &[BlasDesc]) -> Blas;
     /// Records the build of a [`create_joined_blas`](Self::create_joined_blas)
     /// one: `parts` in the same order, all naming that BLAS. Goes before the
@@ -401,10 +408,18 @@ pub trait RtGpu {
 
     // ---- recording, in call order ----
 
-    /// Builds the BLASes (from scratch), then the TLAS over `instances`
-    /// (which must fit its `max_instances`).
+    /// Builds the BLASes (or updates them), then the TLAS over `instances`
+    /// (which must fit its `max_instances`). A joined BLAS has an entry for
+    /// each of its meshes, in order, one after another.
     fn build_acceleration_structures(&mut self, blas: &[BlasBuild], tlas: Tlas, instances: &[TlasInstance]);
     fn dispatch(&mut self, pipeline: Pipeline, binds: &[Bind], groups: [u32; 3]);
+    /// Dispatches that may run at the same time: none reads or writes what
+    /// another writes.
+    fn dispatch_together(&mut self, all: &[(Pipeline, &[Bind], [u32; 3])]) {
+        for &(pipeline, binds, groups) in all {
+            self.dispatch(pipeline, binds, groups);
+        }
+    }
     /// One render pass with one raster pipeline over the whole first
     /// attachment (viewport = its size).
     fn render(&mut self, pipeline: Pipeline, colors: &[Attachment], depth: Option<DepthAttachment>, draws: &[Draw]) {
@@ -416,6 +431,9 @@ pub trait RtGpu {
     fn render_steps(&mut self, colors: &[Attachment], depth: Option<DepthAttachment>, steps: &[(Pipeline, &[Draw])]);
     /// Copies the whole of `src` to `dst` (same size and format).
     fn copy_image(&mut self, src: Image, dst: Image);
+    /// Copies every layer of `src`, all mip levels, to the same layers of
+    /// `dst`: same size, format and levels, at least as many layers.
+    fn copy_layers(&mut self, src: Image, dst: Image);
 
     /// Starts a GPU timer phase named `name` (ends at the next call or at
     /// [`RtGpu::end_timer`]). Backends without timers ignore it.

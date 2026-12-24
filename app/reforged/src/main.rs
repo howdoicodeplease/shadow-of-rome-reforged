@@ -26,6 +26,12 @@ use sor_platform::VBlank;
 use sor_runtime::FixedStep;
 use sor_sim::{TickInput, World};
 
+/// Small pieces of memory are asked for and given back thousands of times a
+/// picture and a game step, on several threads: about a tenth of the drawing
+/// thread's own time with the system's allocator.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod area_ahead;
 mod asset_export;
 mod char_import;
@@ -35,8 +41,10 @@ mod win_sched;
 mod cheats;
 mod coop_hud;
 mod crowd_hud;
+mod drop_prompt;
 mod overlay_paint;
 mod picture_log;
+mod live_input;
 mod load_warm;
 mod even_pace;
 mod coop_tags;

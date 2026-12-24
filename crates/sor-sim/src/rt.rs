@@ -65,6 +65,14 @@ impl Default for FrameState {
     }
 }
 
+impl FrameState {
+    /// As in a call `depth` levels down on a thread whose frame bands start
+    /// at `top` (a trial of a step where the game itself runs it).
+    pub fn at(depth: u32, budget: u64, top: u32, bands: u32) -> FrameState {
+        FrameState { depth, budget, region: (top, bands) }
+    }
+}
+
 /// Puts `next` in place on this host thread; returns what was there.
 pub fn swap_frame_state(next: FrameState) -> FrameState {
     FrameState {

@@ -235,7 +235,7 @@ thread_local! {
 }
 
 /// Size of `MD_SCIS_PARTS_TRANS` (its last tag, `Head`, is at 0xa0).
-const SCIS_SIZE: u32 = 0xb0;
+pub(super) const SCIS_SIZE: u32 = 0xb0;
 
 /// `classMODEL_BASE::make_scis_parts_trans` (0x2207f0).
 pub(super) const MAKE_SCIS: u32 = 0x2207f0;

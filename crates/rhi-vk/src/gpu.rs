@@ -15,7 +15,7 @@ use crate::{Context, Error, Result, VkCtx};
 use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
 pub use gpu_allocator::MemoryLocation;
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::ffi::CStr;
 use std::sync::{Arc, Mutex};
 
@@ -590,8 +590,9 @@ pub struct Queue {
     /// own: Vulkan requires a pool to be externally synchronised for every
     /// call on any command buffer allocated from it (recording included),
     /// and `sor-gpu` records on several threads at once (main thread and
-    /// render thread). A pool is reset and reused once its buffer is freed.
-    idle_pools: Mutex<Vec<vk::CommandPool>>,
+    /// render thread). A pool is reset and reused, with its buffer, once
+    /// that is freed.
+    idle_pools: Mutex<Vec<(vk::CommandPool, vk::CommandBuffer)>>,
     /// The pool each live command buffer came from.
     owners: Mutex<HashMap<vk::CommandBuffer, vk::CommandPool>>,
     timeline: vk::Semaphore,
@@ -614,28 +615,30 @@ impl Queue {
     /// A fresh command buffer, begun.
     pub fn begin(&self) -> Result<vk::CommandBuffer> {
         let reused = self.idle_pools.lock().unwrap().pop();
-        let pool = match reused {
+        let (pool, cb) = match reused {
             Some(p) => p,
             None => {
                 let pci = vk::CommandPoolCreateInfo::default()
                     .queue_family_index(self.ctx.queue_family)
                     .flags(vk::CommandPoolCreateFlags::TRANSIENT);
                 // SAFETY: valid device and create info.
-                unsafe { self.ctx.device.create_command_pool(&pci, None) }.ctx("vkCreateCommandPool")?
-            }
-        };
-        let ai = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
-        // SAFETY: the pool is idle and now only this call uses it.
-        let cb = match unsafe { self.ctx.device.allocate_command_buffers(&ai) }.ctx("vkAllocateCommandBuffers") {
-            Ok(v) => v[0],
-            Err(e) => {
-                self.idle_pools.lock().unwrap().push(pool);
-                return Err(e);
+                let pool = unsafe { self.ctx.device.create_command_pool(&pci, None) }.ctx("vkCreateCommandPool")?;
+                let ai = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+                // SAFETY: the pool is new and only this call uses it.
+                match unsafe { self.ctx.device.allocate_command_buffers(&ai) }.ctx("vkAllocateCommandBuffers") {
+                    Ok(v) => (pool, v[0]),
+                    Err(e) => {
+                        // SAFETY: nothing came from it.
+                        unsafe { self.ctx.device.destroy_command_pool(pool, None) };
+                        return Err(e);
+                    }
+                }
             }
         };
         self.owners.lock().unwrap().insert(cb, pool);
         let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: fresh command buffer; its pool has no other user.
+        // SAFETY: a new command buffer, or one whose pool was reset; its
+        // pool has no other user.
         unsafe { self.ctx.device.begin_command_buffer(cb, &bi) }.ctx("vkBeginCommandBuffer")?;
         Ok(cb)
     }
@@ -655,11 +658,8 @@ impl Queue {
             let Some(pool) = self.owners.lock().unwrap().remove(&cb) else { continue };
             // SAFETY: the GPU is done with `cb`, and `pool` holds only it,
             // so no other thread uses the pool now.
-            unsafe {
-                self.ctx.device.free_command_buffers(pool, &[cb]);
-                let _ = self.ctx.device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty());
-            }
-            self.idle_pools.lock().unwrap().push(pool);
+            let _ = unsafe { self.ctx.device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()) };
+            self.idle_pools.lock().unwrap().push((pool, cb));
         }
     }
 
@@ -728,7 +728,7 @@ impl Drop for Queue {
         // SAFETY: all work is finished.
         unsafe {
             self.ctx.device.destroy_semaphore(self.timeline, None);
-            for p in self.idle_pools.get_mut().unwrap().drain(..) {
+            for (p, _) in self.idle_pools.get_mut().unwrap().drain(..) {
                 self.ctx.device.destroy_command_pool(p, None);
             }
             for (_, p) in self.owners.get_mut().unwrap().drain() {

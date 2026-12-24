@@ -306,8 +306,8 @@ mod tests {
             }
         }
         let mut maps = vec![
-            sor_gs::tex::MaterialMap { kind: "normal", width: w, height: h, texels: t.clone() },
-            sor_gs::tex::MaterialMap { kind: "metal", width: w, height: h, texels: t.clone() },
+            sor_gs::tex::MaterialMap::new("normal", w, h, t.clone()),
+            sor_gs::tex::MaterialMap::new("metal", w, h, t.clone()),
         ];
         fix_maps(&mut maps);
         assert!(maps[0].texels.iter().all(|&c| c == flat));

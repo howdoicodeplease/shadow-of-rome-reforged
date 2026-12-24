@@ -351,7 +351,7 @@ impl Renderer {
         } else {
             self.movie_gpu.drawn += 1;
         }
-        if std::env::var_os("SOR_MOVIE_LOG").is_some() && (self.movie_gpu.drawn + self.movie_gpu.drawn_hd) % 30 == 1 {
+        if sor_fast::env::var_os("SOR_MOVIE_LOG").is_some() && (self.movie_gpu.drawn + self.movie_gpu.drawn_hd) % 30 == 1 {
             eprintln!(
                 "[movie] f{} {:?} drawn {} hd {} from {}x{} into {}x{} target px",
                 self.frame,

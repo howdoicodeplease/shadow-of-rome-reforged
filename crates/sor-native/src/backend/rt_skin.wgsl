@@ -9,7 +9,8 @@ struct SkinDraw {
     count: u32,
     out_first: u32,
     // 1 vertices in world space, 2 unlit, 4 the game's light wanted,
-    // 8 path tracer vertices, 16 last frame's positions exist.
+    // 8 path tracer vertices, 16 last frame's positions exist, 32 not in the rays:
+    // of the traced vertices only the positions are written.
     flags: u32,
     joint_first: u32,
     joint_count: u32,
@@ -111,15 +112,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     out_rt[r] = bitcast<u32>(p.x);
     out_rt[r + 1u] = bitcast<u32>(p.y);
     out_rt[r + 2u] = bitcast<u32>(p.z);
-    out_rt[r + 3u] = 0xffffffffu;
-    out_rt[r + 4u] = bitcast<u32>(n.x);
-    out_rt[r + 5u] = bitcast<u32>(n.y);
-    out_rt[r + 6u] = bitcast<u32>(n.z);
-    out_rt[r + 7u] = 0u;
-    out_rt[r + 8u] = bitcast<u32>(uv.x);
-    out_rt[r + 9u] = bitcast<u32>(uv.y);
-    out_rt[r + 10u] = 0u;
-    out_rt[r + 11u] = 0u;
+    if (flags & 32u) == 0u {
+        out_rt[r + 3u] = 0xffffffffu;
+        out_rt[r + 4u] = bitcast<u32>(n.x);
+        out_rt[r + 5u] = bitcast<u32>(n.y);
+        out_rt[r + 6u] = bitcast<u32>(n.z);
+        out_rt[r + 7u] = 0u;
+        out_rt[r + 8u] = bitcast<u32>(uv.x);
+        out_rt[r + 9u] = bitcast<u32>(uv.y);
+        out_rt[r + 10u] = 0u;
+        out_rt[r + 11u] = 0u;
+    }
 
     let pt = (flags & 8u) != 0u;
     var color = select(0x80808080u, 0xffffffffu, pt);

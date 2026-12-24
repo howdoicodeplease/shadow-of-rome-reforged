@@ -145,7 +145,7 @@ type Slot = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>>;
 
 /// Compiled shaders by [`key`], kept for the process and, with a folder, on
 /// disk. Two threads asking for one shader compile it once.
-struct Bytecodes(std::sync::Mutex<Option<std::collections::HashMap<u64, Slot>>>);
+struct Bytecodes(std::sync::Mutex<Option<sor_fast::HashMap<u64, Slot>>>);
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Bytecodes {
@@ -192,7 +192,7 @@ impl Bytecodes {
 /// folder, or `off`), beside sor-gpu's and the ray tracing's.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn cache_dir() -> Option<std::path::PathBuf> {
-    let base = match std::env::var("SOR_SHADER_CACHE") {
+    let base = match sor_fast::env::var("SOR_SHADER_CACHE") {
         Ok(v) if v.eq_ignore_ascii_case("off") => return None,
         Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
         _ => std::env::current_exe().ok()?.parent()?.join("shader-cache"),
@@ -233,7 +233,7 @@ mod win {
 
     fn candidates() -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if let Some(d) = std::env::var_os("RHI_DX12_DXC") {
+        if let Some(d) = sor_fast::env::var_os("RHI_DX12_DXC") {
             out.push(PathBuf::from(d));
         }
         if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
@@ -255,7 +255,7 @@ mod win {
         /// Finds DXC: `RHI_DX12_DXC` (a folder), the exe's folder, then the
         /// Windows SDKs. `RHI_DX12_FXC=1` forces FXC.
         pub fn find() -> Option<Self> {
-            if std::env::var("RHI_DX12_FXC").is_ok_and(|v| v == "1") {
+            if sor_fast::env::var("RHI_DX12_FXC").is_ok_and(|v| v == "1") {
                 return None;
             }
             for dir in candidates() {
@@ -381,7 +381,7 @@ mod win {
     /// answers with the same DXC. `SOR_DX12_WGPU_FXC=1` keeps wgpu's own
     /// choice (None).
     pub fn dxc_for_wgpu() -> Option<PathBuf> {
-        if std::env::var("SOR_DX12_WGPU_FXC").is_ok_and(|v| v == "1") {
+        if sor_fast::env::var("SOR_DX12_WGPU_FXC").is_ok_and(|v| v == "1") {
             return None;
         }
         let d = dxc()?;
@@ -483,7 +483,7 @@ mod win {
     /// order, before they are asked for ([`Shader::from_wgsl`] then finds them). Errors are left
     /// to the caller that asks for the shader. `SOR_PIPE_WARM=0`: not done.
     pub fn warm(ctx: &Context, jobs: impl FnOnce() -> Vec<WarmShader> + Send + 'static) {
-        if std::env::var("SOR_PIPE_WARM").is_ok_and(|v| v == "0") {
+        if sor_fast::env::var("SOR_PIPE_WARM").is_ok_and(|v| v == "0") {
             return;
         }
         let (like_wgpu, minor) = (ctx.like_wgpu, ctx.info.shader_model_minor);

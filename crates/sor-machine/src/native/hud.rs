@@ -54,9 +54,9 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
         return None;
     }
     if pc::LISTS.contains(&this) && pc::on() {
-        let recs = pc::records(g, this);
+        let recs = pc::records_and_labels(g, this);
         match recs {
-            Ok(recs) => {
+            Ok((recs, labels)) => {
                 if why {
                     let mut by: std::collections::BTreeMap<u32, usize> = Default::default();
                     recs.iter().for_each(|r| *by.entry(r.elem).or_default() += 1);
@@ -74,6 +74,7 @@ pub fn entry(g: &mut dyn Guest, int: &[u64], _seen: &Seen) -> Option<Built> {
                         }
                     }
                 }
+                pc::note(this, &recs, labels);
                 return Some(Built { item: Item::Hud(HudList { ot: this, recs }), claims: vec![start..end], meshes: Vec::new() });
             }
             Err(kind) if why => eprintln!("hud-why ot {this:x}: PC HUD left to the packet path (record kind {kind})"),
@@ -126,6 +127,8 @@ pub mod pc {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
+    use sor_native::live_hud::{Label, Lists};
+
     use super::*;
     use crate::hooks::{Call, CallHook, HookCx};
 
@@ -145,6 +148,13 @@ pub mod pc {
     const LEVEL_DISP: u32 = 0x207490;
     /// `classGAUGE::entry00_life_gauge(this, ...)`: the player's life bar.
     const LIFE_GAUGE: u32 = 0x20f400;
+    /// `classITEM_DISP::entry_arrow_icon(this, icon, pos, ...)`: the label
+    /// or arrow over a thing, and `classANM_SPR`'s size of a sprite, which
+    /// it asks for the label's width.
+    const LABEL: u32 = sor_native::live_hud::LABEL;
+    const SPR_SIZE: u32 = 0x334a40;
+    /// The effects' list: a label's pointer line goes there.
+    const EFFECTS: u32 = 0x4f07f0;
     /// The fog colour a fogged record sets first.
     const FOG_COLOUR: u32 = 0x4e4810;
     const MAX_RECS: usize = 1 << 16;
@@ -196,10 +206,25 @@ pub mod pc {
         recs.iter().for_each(|r| {
             o.remove(r);
         });
+        let mut l = label_recs().lock().unwrap();
+        if !l.is_empty() {
+            recs.iter().for_each(|r| {
+                l.remove(r);
+            });
+        }
     }
 
     struct Owners {
         spr_caller: Option<(u32, u32)>,
+        /// The label being drawn.
+        label: Option<Label>,
+        width: u32,
+    }
+
+    /// Record address -> the label it is part of.
+    fn label_recs() -> &'static Mutex<HashMap<u32, Label>> {
+        static M: std::sync::OnceLock<Mutex<HashMap<u32, Label>>> = std::sync::OnceLock::new();
+        M.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     impl CallHook for Owners {
@@ -207,13 +232,21 @@ pub mod pc {
             "pc hud owners"
         }
         fn addrs(&self) -> Vec<u32> {
-            vec![ENTRY_DEPTH, ENTRY, SPR, LEVEL_DISP, LIFE_GAUGE]
+            vec![ENTRY_DEPTH, ENTRY, SPR, LEVEL_DISP, LIFE_GAUGE, LABEL, SPR_SIZE]
         }
-        fn before(&mut self, _cx: &mut HookCx<'_>, call: &mut Call) {
+        fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
             if !on() {
                 return;
             }
             match call.addr {
+                SPR_SIZE => {}
+                LABEL => {
+                    let pos = call.int.get(2).copied().unwrap_or(0) as u32;
+                    self.label = WATCH.load(Ordering::Relaxed).then(|| {
+                        let g = cx.guest();
+                        Label { at: std::array::from_fn(|i| f32::from_bits(g.read_u32(pos + 4 * i as u32))), text: None }
+                    });
+                }
                 LEVEL_DISP => COCKPIT.store(call.int.first().copied().unwrap_or(0) as u32, Ordering::Relaxed),
                 LIFE_GAUGE => GAUGE.store(call.int.first().copied().unwrap_or(0) as u32, Ordering::Relaxed),
                 SPR => self.spr_caller = Some((call.caller, call.int.get(1).copied().unwrap_or(0) as u32 + 1)),
@@ -221,32 +254,247 @@ pub mod pc {
                     let rec = call.int.get(1).copied().unwrap_or(0) as u32;
                     let who = self.spr_caller.unwrap_or((call.caller, 0));
                     owners().lock().unwrap().insert(rec, who);
+                    if let Some(l) = self.label.as_mut() {
+                        if call.int.first().copied().unwrap_or(0) as u32 == EFFECTS {
+                            // The line from the point to its label.
+                            let xy = cx.guest().read_u32(rec + 0x10);
+                            l.text = Some(([(xy & 0xffff) as i32, (xy >> 16) as i32], self.width));
+                        } else if who.0 == LABEL {
+                            label_recs().lock().unwrap().insert(rec, *l);
+                        }
+                    }
                 }
             }
         }
-        fn after(&mut self, _cx: &mut HookCx<'_>, call: &mut Call) {
-            if call.addr == SPR {
-                self.spr_caller = None;
+        fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
+            match call.addr {
+                SPR => self.spr_caller = None,
+                LABEL => self.label = None,
+                // (Its later ones are other sprites'.)
+                SPR_SIZE if self.label.is_some_and(|l| l.text.is_none()) => {
+                    self.width = cx.guest().read_u32(call.int.get(1).copied().unwrap_or(0) as u32 + 8);
+                }
+                _ => {}
             }
         }
     }
 
+    static WATCH: AtomicBool = AtomicBool::new(false);
+    static NEWEST: Mutex<Option<Lists>> = Mutex::new(None);
+
+    /// Whether to keep each list's newest records for [`newest`]
+    /// (pictures between steps).
+    pub fn watch(on: bool) {
+        WATCH.store(on, Ordering::Relaxed);
+        if !on {
+            *NEWEST.lock().unwrap() = None;
+            label_recs().lock().unwrap().clear();
+        }
+    }
+
+    pub(super) fn note(ot: u32, recs: &[HudRec], labels: Vec<Option<Label>>) {
+        if !WATCH.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut n = NEWEST.lock().unwrap();
+        let n = n.get_or_insert_default();
+        if ot == GAME_HUD {
+            n.labels = std::sync::Arc::new(labels);
+        }
+        match n.lists.iter_mut().find(|l| l.0 == ot) {
+            Some(l) => l.1 = std::sync::Arc::new(recs.to_vec()),
+            None => n.lists.push((ot, std::sync::Arc::new(recs.to_vec()))),
+        }
+    }
+
+    /// The lists as the game last drew them. Each time it does makes a new
+    /// one, the same or not: that tells the steps apart.
+    pub(crate) fn newest() -> Lists {
+        NEWEST.lock().unwrap().clone().unwrap_or_default()
+    }
+
     /// Adds the hook that notes which game routine entered each record.
     pub fn install(m: &mut crate::Machine) {
-        m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new())).add(Box::new(Owners { spr_caller: None }));
+        m.hooks.get_or_insert_with(|| Box::new(crate::hooks::Hooks::new())).add(Box::new(Owners { spr_caller: None, label: None, width: 0 }));
     }
 
     /// The records of list `ot` (after `draw`, which leaves them in
     /// place), as `draw_tag_make` (0x133960) reads them. `Err(kind)` for a
     /// record kind not read here (the list then keeps the packet path).
     pub fn records(g: &mut dyn Guest, ot: u32) -> Result<Vec<HudRec>, u32> {
-        let mut seen = Vec::new();
-        let r = read_records(g, ot, &mut seen);
-        forget(&seen);
-        r
+        records_and_labels(g, ot).map(|r| r.0)
     }
 
-    fn read_records(g: &mut dyn Guest, ot: u32, seen: &mut Vec<u32>) -> Result<Vec<HudRec>, u32> {
+    /// [`records`], and of each shape of a label which label it is.
+    pub(super) fn records_and_labels(g: &mut dyn Guest, ot: u32) -> Result<(Vec<HudRec>, Vec<Option<Label>>), u32> {
+        let mut seen = Vec::new();
+        let mut labels = Vec::new();
+        let r = read_records(g, ot, &mut seen, &mut labels);
+        forget(&seen);
+        r.map(|r| (r, labels))
+    }
+
+    /// One record at `p`, into what it does. `Err(kind)`: not read here.
+    pub(crate) fn record(g: &mut dyn Guest, p: u32, elem: u32, part: u32, out: &mut Vec<HudRec>) -> Result<(), u32> {
+        let attr = g.read_u32(p + 4);
+        let mut push = |kind: HudKind| out.push(HudRec { elem, part, kind });
+        let ctx = ((attr >> 9) & 1) as u8;
+        if attr & 0x40 != 0 {
+            // ALPHA_1/2: the record's fixed alpha and blend.
+            let value = (g.read_u8(p + 0xf) as u64) << 32 | ((attr >> 11) & 0xff) as u64;
+            push(HudKind::Reg { reg: 0x42 + ctx, value });
+        }
+        if attr & 0x20 != 0 {
+            push(HudKind::Reg { reg: 0x3d, value: g.read_u32(FOG_COLOUR) as u64 });
+        }
+        let prim = (attr & 0x7ff) as u16;
+        let xyz = |g: &mut dyn Guest, o: u32| HudVert::at(g.read_u64(p + o));
+        let tex = |g: &mut dyn Guest| {
+            let (t, pix, clut) = (g.read_u32(p + 0x10), g.read_u16(p + 0x14) as u32, g.read_u16(p + 0x16) as u32);
+            sor_sim::gen::c_vram::get_tex0_12ea90(g, t, pix, clut)
+        };
+        // A corner `wh` (W + H << 15, as the game adds it) past `v`.
+        let past = |v: HudVert, w: u16, h: u16| {
+            let lo = (v.xyz as u32).wrapping_add((w as i32).wrapping_add((h as i32) << 15) as u32);
+            HudVert { xyz: (v.xyz & !0xffff_ffff) | lo as u64, ..HudVert::at(0) }
+        };
+        let rgba = g.read_u32(p + 8);
+        let kind = attr >> 26;
+        match kind {
+            1 => push(HudKind::Reg { reg: (attr & 0xff) as u8, value: g.read_u64(p + 8) }),
+            // TILE / TILE_WH.
+            5 | 11 => {
+                let verts = vec![xyz(g, 0x10), xyz(g, 0x18)];
+                push(HudKind::Prim { prim, tex0: None, rgba, verts });
+            }
+            6 => {
+                let v0 = xyz(g, 0x10);
+                let v1 = past(v0, g.read_u16(p + 0x18), g.read_u16(p + 0x1a));
+                push(HudKind::Prim { prim, tex0: None, rgba, verts: vec![v0, v1] });
+            }
+            // SPRT_UV.
+            8 => {
+                let tex0 = tex(g);
+                let mut v0 = xyz(g, 0x20);
+                v0.uv = g.read_u32(p + 0x18);
+                let mut v1 = past(v0, g.read_u16(p + 0x28), g.read_u16(p + 0x2a));
+                v1.uv = g.read_u32(p + 0x1c);
+                push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts: vec![v0, v1] });
+            }
+            // POLY_F3 / POLY_F4.
+            12 | 13 => {
+                let n = if kind == 12 { 3 } else { 4 };
+                let verts = (0..n).map(|i| xyz(g, 0x10 + 8 * i)).collect();
+                push(HudKind::Prim { prim, tex0: None, rgba, verts });
+            }
+            // POLY_FT3_UV / POLY_FT4_UV.
+            16 | 17 => {
+                let tex0 = tex(g);
+                let at = [(0x18, 0x20), (0x1c, 0x28), (0x30, 0x38), (0x34, 0x40)];
+                let n = if kind == 16 { 3 } else { 4 };
+                let verts = at[..n]
+                    .iter()
+                    .map(|&(u, x)| HudVert { uv: g.read_u32(p + u), ..HudVert::at(g.read_u64(p + x)) })
+                    .collect();
+                push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts });
+            }
+            // POLY_FT3_ST / POLY_FT4_ST: `ST` and `Q` of their own.
+            14 | 15 => {
+                let tex0 = tex(g);
+                let at = [(0x18, 0x20, 0x28), (0x30, 0x24, 0x38), (0x40, 0x48, 0x50), (0x58, 0x4c, 0x60)];
+                let n = if kind == 14 { 3 } else { 4 };
+                let verts = at[..n]
+                    .iter()
+                    .map(|&(st, q, x)| HudVert { st: Some(g.read_u64(p + st)), q: Some(g.read_u32(p + q)), ..HudVert::at(g.read_u64(p + x)) })
+                    .collect();
+                push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts });
+            }
+            // SPRT_ST: a sprite with float texture coordinates.
+            7 => {
+                let tex0 = tex(g);
+                let mut v0 = xyz(g, 0x20);
+                v0.st = Some(g.read_u64(p + 0x18));
+                let mut v1 = past(v0, g.read_u16(p + 0x30), g.read_u16(p + 0x32));
+                v1.st = Some(g.read_u64(p + 0x28));
+                v0.q = Some(0x3f80_0000);
+                push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts: vec![v0, v1] });
+            }
+            // LINE_G2.
+            18 => {
+                let mut v0 = xyz(g, 0x10);
+                v0.rgba = Some(g.read_u32(p + 0x20));
+                let mut v1 = xyz(g, 0x18);
+                v1.rgba = Some(g.read_u32(p + 0x24));
+                push(HudKind::Prim { prim, tex0: None, rgba: v0.rgba.unwrap_or(0), verts: vec![v0, v1] });
+            }
+            // POLY_G3 / POLY_G4.
+            19 | 20 => {
+                let at: &[(u32, u32)] = if kind == 19 { &[(0x8, 0x18), (0x10, 0x20), (0x14, 0x28)] } else { &[(0x10, 0x18), (0x14, 0x20), (0x28, 0x30), (0x2c, 0x38)] };
+                let verts: Vec<HudVert> = at.iter().map(|&(c, x)| HudVert { rgba: Some(g.read_u32(p + c)), ..HudVert::at(g.read_u64(p + x)) }).collect();
+                let first = verts[0].rgba.unwrap_or(0);
+                push(HudKind::Prim { prim, tex0: None, rgba: first, verts });
+            }
+            // POLY_GT3_UV / POLY_GT4_UV.
+            21 | 22 => {
+                let tex0 = tex(g);
+                let n = if kind == 21 { 3 } else { 4 };
+                let verts: Vec<HudVert> = (0..n)
+                    .map(|i| {
+                        let b = p + 0x18 + 0x10 * i;
+                        HudVert { rgba: Some(g.read_u32(b)), uv: g.read_u32(b + 4), ..HudVert::at(g.read_u64(b + 8)) }
+                    })
+                    .collect();
+                let first = verts[0].rgba.unwrap_or(0);
+                push(HudKind::Prim { prim, tex0: Some(tex0), rgba: first, verts });
+            }
+            // Strips: their length in the attributes.
+            23 | 24 | 27 | 28 | 25 | 26 | 29 | 30 => {
+                let n = (attr >> 19) & 127;
+                let (tex0, first, step, count) = match kind {
+                    23 | 24 => (None, 0x10, 8, n),
+                    27 | 28 => (None, 0x10, 0x10, n),
+                    25 => (Some(tex(g)), 0x18, 0x10, n),
+                    26 | 30 => (Some(tex(g)), 0x18, 0x18, n >> 1),
+                    _ => (Some(tex(g)), 0x18, 0x10, n >> 1),
+                };
+                if count == 0 || count > 64 {
+                    return Err(kind);
+                }
+                let verts: Vec<HudVert> = (0..count)
+                    .map(|i| {
+                        let b = p + first + step * i;
+                        let mut v = HudVert::at(g.read_u64(b));
+                        match kind {
+                            27 | 28 => v.rgba = Some(g.read_u32(b + 8)),
+                            25 => v.uv = g.read_u32(b + 0xc),
+                            26 => {
+                                v.q = Some(g.read_u32(b + 0xc));
+                                v.st = Some(g.read_u64(b + 0x10));
+                                v.rgba = Some(rgba);
+                            }
+                            29 => {
+                                v.uv = g.read_u32(b + 0xc);
+                                v.rgba = Some(g.read_u32(b + 8));
+                            }
+                            30 => {
+                                let rq = g.read_u64(b + 8);
+                                v.rgba = Some(rq as u32);
+                                v.q = Some((rq >> 32) as u32);
+                                v.st = Some(g.read_u64(b + 0x10));
+                            }
+                            _ => {}
+                        }
+                        v
+                    })
+                    .collect();
+                push(HudKind::Prim { prim, tex0, rgba, verts });
+            }
+            k => return Err(k),
+        }
+        Ok(())
+    }
+
+    fn read_records(g: &mut dyn Guest, ot: u32, seen: &mut Vec<u32>, labels: &mut Vec<Option<Label>>) -> Result<Vec<HudRec>, u32> {
         let owners = owners().lock().unwrap().clone();
         let mut out = Vec::new();
         let mut p = g.read_u32(ot + 8);
@@ -262,150 +510,12 @@ pub mod pc {
                 continue;
             }
             seen.push(p);
-            let attr = g.read_u32(p + 4);
             let (elem, part) = owners.get(&p).copied().unwrap_or((0, 0));
-            let mut push = |kind: HudKind| out.push(HudRec { elem, part, kind });
-            let ctx = ((attr >> 9) & 1) as u8;
-            if attr & 0x40 != 0 {
-                // ALPHA_1/2: the record's fixed alpha and blend.
-                let value = (g.read_u8(p + 0xf) as u64) << 32 | ((attr >> 11) & 0xff) as u64;
-                push(HudKind::Reg { reg: 0x42 + ctx, value });
-            }
-            if attr & 0x20 != 0 {
-                push(HudKind::Reg { reg: 0x3d, value: g.read_u32(FOG_COLOUR) as u64 });
-            }
-            let prim = (attr & 0x7ff) as u16;
-            let xyz = |g: &mut dyn Guest, o: u32| HudVert::at(g.read_u64(p + o));
-            let tex = |g: &mut dyn Guest| {
-                let (t, pix, clut) = (g.read_u32(p + 0x10), g.read_u16(p + 0x14) as u32, g.read_u16(p + 0x16) as u32);
-                sor_sim::gen::c_vram::get_tex0_12ea90(g, t, pix, clut)
-            };
-            // A corner `wh` (W + H << 15, as the game adds it) past `v`.
-            let past = |v: HudVert, w: u16, h: u16| {
-                let lo = (v.xyz as u32).wrapping_add((w as i32).wrapping_add((h as i32) << 15) as u32);
-                HudVert { xyz: (v.xyz & !0xffff_ffff) | lo as u64, ..HudVert::at(0) }
-            };
-            let rgba = g.read_u32(p + 8);
-            let kind = attr >> 26;
-            match kind {
-                1 => push(HudKind::Reg { reg: (attr & 0xff) as u8, value: g.read_u64(p + 8) }),
-                // TILE / TILE_WH.
-                5 | 11 => {
-                    let verts = vec![xyz(g, 0x10), xyz(g, 0x18)];
-                    push(HudKind::Prim { prim, tex0: None, rgba, verts });
-                }
-                6 => {
-                    let v0 = xyz(g, 0x10);
-                    let v1 = past(v0, g.read_u16(p + 0x18), g.read_u16(p + 0x1a));
-                    push(HudKind::Prim { prim, tex0: None, rgba, verts: vec![v0, v1] });
-                }
-                // SPRT_UV.
-                8 => {
-                    let tex0 = tex(g);
-                    let mut v0 = xyz(g, 0x20);
-                    v0.uv = g.read_u32(p + 0x18);
-                    let mut v1 = past(v0, g.read_u16(p + 0x28), g.read_u16(p + 0x2a));
-                    v1.uv = g.read_u32(p + 0x1c);
-                    push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts: vec![v0, v1] });
-                }
-                // POLY_F3 / POLY_F4.
-                12 | 13 => {
-                    let n = if kind == 12 { 3 } else { 4 };
-                    let verts = (0..n).map(|i| xyz(g, 0x10 + 8 * i)).collect();
-                    push(HudKind::Prim { prim, tex0: None, rgba, verts });
-                }
-                // POLY_FT3_UV / POLY_FT4_UV.
-                16 | 17 => {
-                    let tex0 = tex(g);
-                    let at = [(0x18, 0x20), (0x1c, 0x28), (0x30, 0x38), (0x34, 0x40)];
-                    let n = if kind == 16 { 3 } else { 4 };
-                    let verts = at[..n]
-                        .iter()
-                        .map(|&(u, x)| HudVert { uv: g.read_u32(p + u), ..HudVert::at(g.read_u64(p + x)) })
-                        .collect();
-                    push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts });
-                }
-                // SPRT_ST: a sprite with float texture coordinates.
-                7 => {
-                    let tex0 = tex(g);
-                    let mut v0 = xyz(g, 0x20);
-                    v0.st = Some(g.read_u64(p + 0x18));
-                    let mut v1 = past(v0, g.read_u16(p + 0x30), g.read_u16(p + 0x32));
-                    v1.st = Some(g.read_u64(p + 0x28));
-                    v0.q = Some(0x3f80_0000);
-                    push(HudKind::Prim { prim, tex0: Some(tex0), rgba, verts: vec![v0, v1] });
-                }
-                // LINE_G2.
-                18 => {
-                    let mut v0 = xyz(g, 0x10);
-                    v0.rgba = Some(g.read_u32(p + 0x20));
-                    let mut v1 = xyz(g, 0x18);
-                    v1.rgba = Some(g.read_u32(p + 0x24));
-                    push(HudKind::Prim { prim, tex0: None, rgba: v0.rgba.unwrap_or(0), verts: vec![v0, v1] });
-                }
-                // POLY_G3 / POLY_G4.
-                19 | 20 => {
-                    let at: &[(u32, u32)] = if kind == 19 { &[(0x8, 0x18), (0x10, 0x20), (0x14, 0x28)] } else { &[(0x10, 0x18), (0x14, 0x20), (0x28, 0x30), (0x2c, 0x38)] };
-                    let verts: Vec<HudVert> = at.iter().map(|&(c, x)| HudVert { rgba: Some(g.read_u32(p + c)), ..HudVert::at(g.read_u64(p + x)) }).collect();
-                    let first = verts[0].rgba.unwrap_or(0);
-                    push(HudKind::Prim { prim, tex0: None, rgba: first, verts });
-                }
-                // POLY_GT3_UV / POLY_GT4_UV.
-                21 | 22 => {
-                    let tex0 = tex(g);
-                    let n = if kind == 21 { 3 } else { 4 };
-                    let verts: Vec<HudVert> = (0..n)
-                        .map(|i| {
-                            let b = p + 0x18 + 0x10 * i;
-                            HudVert { rgba: Some(g.read_u32(b)), uv: g.read_u32(b + 4), ..HudVert::at(g.read_u64(b + 8)) }
-                        })
-                        .collect();
-                    let first = verts[0].rgba.unwrap_or(0);
-                    push(HudKind::Prim { prim, tex0: Some(tex0), rgba: first, verts });
-                }
-                // Strips: their length in the attributes.
-                23 | 24 | 27 | 28 | 25 | 26 | 29 | 30 => {
-                    let n = (attr >> 19) & 127;
-                    let (tex0, first, step, count) = match kind {
-                        23 | 24 => (None, 0x10, 8, n),
-                        27 | 28 => (None, 0x10, 0x10, n),
-                        25 => (Some(tex(g)), 0x18, 0x10, n),
-                        26 | 30 => (Some(tex(g)), 0x18, 0x18, n >> 1),
-                        _ => (Some(tex(g)), 0x18, 0x10, n >> 1),
-                    };
-                    if count == 0 || count > 64 {
-                        return Err(kind);
-                    }
-                    let verts: Vec<HudVert> = (0..count)
-                        .map(|i| {
-                            let b = p + first + step * i;
-                            let mut v = HudVert::at(g.read_u64(b));
-                            match kind {
-                                27 | 28 => v.rgba = Some(g.read_u32(b + 8)),
-                                25 => v.uv = g.read_u32(b + 0xc),
-                                26 => {
-                                    v.q = Some(g.read_u32(b + 0xc));
-                                    v.st = Some(g.read_u64(b + 0x10));
-                                    v.rgba = Some(rgba);
-                                }
-                                29 => {
-                                    v.uv = g.read_u32(b + 0xc);
-                                    v.rgba = Some(g.read_u32(b + 8));
-                                }
-                                30 => {
-                                    let rq = g.read_u64(b + 8);
-                                    v.rgba = Some(rq as u32);
-                                    v.q = Some((rq >> 32) as u32);
-                                    v.st = Some(g.read_u64(b + 0x10));
-                                }
-                                _ => {}
-                            }
-                            v
-                        })
-                        .collect();
-                    push(HudKind::Prim { prim, tex0, rgba, verts });
-                }
-                k => return Err(k),
+            let first = out.len();
+            record(g, p, elem, part, &mut out)?;
+            if elem == LABEL {
+                let l = label_recs().lock().unwrap().get(&p).copied();
+                labels.extend(out[first..].iter().filter(|r| matches!(r.kind, HudKind::Prim { .. })).map(|_| l));
             }
             p = tag & 0x7fff_ffff;
         }

@@ -30,7 +30,7 @@
 //! `SOR_GROUND_LOG=1` (tracker log), `SOR_GROUND_TEST=1` (a ring of test
 //! prints and puffs around the first character).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::{Arc, Mutex};
 
 use sor_native::items::{Camera, MeshKey, ModelDraw, ModelLights, ModelMesh, ModelProgram, ModelSet};
@@ -123,8 +123,8 @@ pub struct WorldFx {
     pub cloud_shadows: bool,
 }
 
-fn env_bool(name: &str) -> Option<bool> {
-    match std::env::var(name).ok()?.trim() {
+fn env_bool(name: &'static str) -> Option<bool> {
+    match sor_fast::env::var(name).ok()?.trim() {
         "1" | "on" | "true" => Some(true),
         "0" | "off" | "false" => Some(false),
         _ => None,
@@ -141,12 +141,12 @@ impl WorldFx {
         if let Some(b) = env_bool("SOR_DUST") {
             w.dust = b;
         }
-        if let Some(v) = std::env::var("SOR_WET").ok() {
+        if let Some(v) = sor_fast::env::var("SOR_WET").ok() {
             if let Some(i) = WET_LEVELS.iter().position(|&n| n == v.trim()) {
                 w.wet = i as u8;
             }
         }
-        if let Some(v) = std::env::var("SOR_VOLUME").ok() {
+        if let Some(v) = sor_fast::env::var("SOR_VOLUME").ok() {
             if let Some(i) = crate::volume::VOLUME_LEVELS.iter().position(|&n| n == v.trim()) {
                 w.volume = i as u8;
             }
@@ -547,7 +547,7 @@ impl Tracker {
         }
         self.now += dt;
         let now = self.now;
-        let log = std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "1");
+        let log = sor_fast::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "1");
         let h = |p: &[f32; 3]| p[1] * up;
         let mut new_prints = Vec::new();
         let mut new_puffs: Vec<([f32; 3], f32, f32)> = Vec::new();
@@ -700,7 +700,7 @@ impl Tracker {
                 self.puff(pos, up, s * k, wide);
             }
         }
-        if std::env::var("SOR_GROUND_TEST").is_ok_and(|v| v == "1") && !self.test_done {
+        if sor_fast::env::var("SOR_GROUND_TEST").is_ok_and(|v| v == "1") && !self.test_done {
             if let Some((_, j)) = notes.iter().max_by_key(|n| n.1.len()) {
                 let c = centroid(j);
                 let g = j.iter().map(|p| p[1] * up).fold(f32::MAX, f32::min);
@@ -785,7 +785,7 @@ struct GroundU {
     wet: [f32; 4],
     counts: [f32; 4],
     /// x: last frame's sky texture is valid (1), y: outdoor memory decay
-    /// per frame.
+    /// per frame, z: characters in `chars`, w: open sky above the player (1).
     sky: [f32; 4],
     prints: [[f32; 4]; MAX_PRINTS * 2],
     puffs: [[f32; 4]; MAX_PUFFS * 2],
@@ -870,7 +870,7 @@ pub(crate) struct Ground {
     chars: Vec<([f32; 3], [f32; 3])>,
     /// Boxes of the model sets noted since the last world fx run (one
     /// instance can come as several sets: every part counts).
-    char_boxes: Vec<([f32; 3], [f32; 3])>,
+    pub(crate) char_boxes: Vec<([f32; 3], [f32; 3])>,
     pub outdoor: OutdoorReadback,
     /// The part of the frame the last ground pass drew (x, y, w, h), for
     /// the colour copy after it; `None`: nothing drawn.
@@ -914,13 +914,13 @@ impl Renderer {
     /// Keeps a CPU copy of each model mesh the native frames send (feet
     /// are found from the skinned vertices); unused ones are dropped after
     /// a while.
-    pub(crate) fn ground_meshes(&mut self, uploads: &[(MeshKey, ModelMesh)]) {
+    pub(crate) fn ground_meshes(&mut self, uploads: Vec<(MeshKey, Arc<ModelMesh>)>) {
         let frame = self.frame;
         for (k, m) in uploads {
-            if k.generation == SPECTATOR_GEN || sor_native::street::is_street(*k) {
+            if k.generation == SPECTATOR_GEN || sor_native::street::is_street(k) {
                 continue;
             }
-            self.ground.meshes.insert(*k, (Arc::new(m.clone()), frame));
+            self.ground.meshes.insert(k, (m, frame));
         }
         // Meshes nobody says goodbye to (`SOR_MESH_FORGET=0`); the others
         // go one by one in [`Self::ground_forget`].
@@ -1083,7 +1083,7 @@ impl Renderer {
             self.ground.char_boxes.clear();
             return;
         }
-        if std::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "1") {
+        if sor_fast::env::var("SOR_GROUND_LOG").is_ok_and(|v| v == "1") {
             let f = &self.atmos.frame;
             eprintln!("ground: frame {} notes {} counts {:?} camera {}", self.frame, self.ground.tracker.notes.len(), f.counts, f.camera.is_some());
         }
@@ -1097,7 +1097,7 @@ impl Renderer {
         self.ground.tracker.update(&fx, v.up, v.eye, frame);
         if let Some(q) = &self.ground.steps_in {
             let steps = std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()));
-            if std::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") {
+            if sor_fast::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") {
                 for st in &steps {
                     eprintln!("ground: game step {:?} ground {} kind {}", st.pos, st.ground, st.kind);
                 }
@@ -1107,7 +1107,7 @@ impl Renderer {
                 self.ground.tracker.steps(&fx, v.up, &steps);
             }
         }
-        if std::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") {
+        if sor_fast::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") {
             eprintln!("ground: view up {} eye {:?} sun {:?} prints {:?}", v.up, v.eye, v.sun, self.ground.tracker.prints.first());
             for p in self.ground.tracker.prints.iter().take(3) {
                 let q = m4::transform(&v.pfw, [p.pos[0], p.pos[1], p.pos[2], 1.0]);
@@ -1146,7 +1146,7 @@ impl Renderer {
     /// The world effects read the frame's depth buffer itself (Vulkan),
     /// not a copy made first (Direct3D 12, or SOR_WFX_DEPTH_COPY=1).
     pub(crate) fn wfx_depth_direct(&self) -> bool {
-        matches!(self.scene.rhi.as_ref(), Some(crate::native_scene::Rhi::Vk(_))) && !std::env::var("SOR_WFX_DEPTH_COPY").is_ok_and(|x| x == "1")
+        matches!(self.scene.rhi.as_ref(), Some(crate::native_scene::Rhi::Vk(_))) && !sor_fast::env::var("SOR_WFX_DEPTH_COPY").is_ok_and(|x| x == "1")
     }
 
     /// The depth view and shader the world effects use (see
@@ -1239,7 +1239,7 @@ impl Renderer {
         } else {
             u.sun_col[3] = SKY_DIST;
         }
-        let view = match std::env::var("SOR_GROUND_VIEW").as_deref() {
+        let view = match sor_fast::env::var("SOR_GROUND_VIEW").as_deref() {
             Ok("marks") => 1.0,
             Ok("wet") => 2.0,
             Ok("sand") => 3.0,
@@ -1251,7 +1251,7 @@ impl Renderer {
         u.size = [v.w as f32, v.h as f32, now % 3600.0, view];
         let steps = if fx.wet >= 2 { 24.0 } else { 14.0 };
         u.wet = [fx.wet as f32, 1.0, steps, fx.footprints as u32 as f32];
-        let tiles_on = !sky_only && !std::env::var("SOR_GROUND_TILES").is_ok_and(|x| x == "0");
+        let tiles_on = !sky_only && !sor_fast::env::var("SOR_GROUND_TILES").is_ok_and(|x| x == "0");
         let (sw, sh) = (v.w as f32, v.h as f32);
         let on_screen = |b: &Option<[f32; 4]>| b.is_none_or(|r| r[2] >= 0.0 && r[3] >= 0.0 && r[0] < sw && r[1] < sh);
         // The nearest prints (to the eye) on screen, faded with age.
@@ -1343,7 +1343,8 @@ impl Renderer {
             }
         }
         let valid = self.ground.scratch.as_ref().is_some_and(|s| s.sky_frames > 1);
-        // The outdoor memory falls from 1 to 0 over ~8 s without sky in view.
+        // The outdoor memory falls from 1 to 0 over ~8 s without sky in view
+        // (under a roof, or where that is not known).
         u.sky = [valid as u32 as f32, 1.0 / 480.0, 0.0, 0.0];
         // The nearest characters' boxes (wet ground leaves them dry).
         let mut chars: Vec<&([f32; 3], [f32; 3])> = self.ground.chars.iter().collect();
@@ -1355,7 +1356,10 @@ impl Renderer {
             u.chars[i * 2 + 1] = [c.1[0], c.1[1], c.1[2], 0.0];
         }
         u.sky[2] = nc as f32;
-        if std::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") && !sky_only {
+        // Open sky above the player, though it is not in view (the camera
+        // looks down at the street): outdoors.
+        u.sky[3] = (self.native.values().next_back().and_then(|f| f.roof) == Some(false)) as u32 as f32;
+        if sor_fast::env::var("SOR_GROUND_LOG").is_ok_and(|x| x == "1") && !sky_only {
             eprintln!("ground: chars {nc}");
         }
         u.counts = [if fx.footprints { np as f32 } else { 0.0 }, if fx.dust { nf as f32 } else { 0.0 }, fx.dust as u32 as f32, self.ground.frame_no as f32];

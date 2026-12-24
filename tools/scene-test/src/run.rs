@@ -342,6 +342,8 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     // SOR_SCENE_REPLAY_HOLD=1: as the game does with in-between frames on:
     // a frame is not presented, only replayed at every alpha (the list
     // should end with 1), and the alpha-1 replay is the shot.
+    let live_fx = std::env::var_os("SOR_SCENE_LIVE_FX").is_some();
+    let mut fx_was = std::collections::VecDeque::new();
     let replay_hold = std::env::var_os("SOR_SCENE_REPLAY_HOLD").is_some() && !replay_alphas.is_empty();
     let mut rsum = 0f64;
     let mut rn = 0u32;
@@ -394,7 +396,8 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
     }
     // SOR_SCENE_GAME_HUD=1: the HUD, the PC frame and the effects as the game sets them.
     let game_hud = std::env::var_os("SOR_SCENE_GAME_HUD").is_some();
-    if game_hud {
+    // (SOR_SCENE_KEEP_FX=1: but the game's own where `effects` has them on.)
+    if game_hud && std::env::var_os("SOR_SCENE_KEEP_FX").is_none() {
         for e in sor_render::effects::Effect::ALL {
             if settings.effects.on(e) {
                 settings.modern_effects.set(e, true);
@@ -409,6 +412,11 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         r.set_hud_art(true);
         r.set_hud_native(true);
         r.set_pc_frame(true);
+        // SOR_SCENE_HUD_NAMES=1: its parts named by the routine that draws
+        // them, as in the game (labels over things, the edges).
+        if let (Some(m), true) = (boot.machine(), std::env::var_os("SOR_SCENE_HUD_NAMES").is_some()) {
+            sor_machine::native::hud::pc::install(m);
+        }
     }
     // The game's footsteps (read-only hook), as the game hands them over.
     let steps = sor_render::GroundSteps::default();
@@ -472,6 +480,30 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
         let f = it.next()?.trim().parse().ok()?;
         Some((d, f, it.next().unwrap_or("").to_string()))
     });
+    let mut live_ease = sor_machine::live_pose::Ease::default();
+    // SOR_SCENE_LIVE: the camera after the last frame, and that frame.
+    let mut huds: std::collections::VecDeque<(u64, sor_render::HudLists)> = Default::default();
+    let (mut live_cam, mut live_cam_at): (_, u64) = (Default::default(), u64::MAX - 1);
+    let scene_input = |f: u64| {
+        let buttons = scene.presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(0u16, |a, p| a | p.1);
+        let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
+        for &(from, len, lx, ly) in &scene.sticks {
+            if from <= f && f < from + len {
+                input.sticks[2] = lx;
+                input.sticks[3] = ly;
+            }
+        }
+        // SOR_SCENE_RSTICK=FROM:LEN:RX:RY (decimal): the right stick
+        // (camera) held over those frames.
+        if let Ok(v) = std::env::var("SOR_SCENE_RSTICK") {
+            let n: Vec<u64> = v.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+            if n.len() == 4 && n[0] <= f && f < n[0] + n[1] {
+                input.sticks[0] = n[2] as u8;
+                input.sticks[1] = n[3] as u8;
+            }
+        }
+        input
+    };
     for f in 0..frames {
         if let Some((d, at, ids)) = live_mods.as_ref().filter(|l| l.1 == f) {
             let md = sor_mod::Mods::load(Path::new(d));
@@ -483,23 +515,8 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             let _ = writeln!(log, "f{at}: mods from {d} handed over, looks {bits:#x}");
         }
         if let Some(m) = boot.machine() {
-            let buttons = scene.presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(0u16, |a, p| a | p.1);
-            let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
-            for &(from, len, lx, ly) in &scene.sticks {
-                if from <= f && f < from + len {
-                    input.sticks[2] = lx;
-                    input.sticks[3] = ly;
-                }
-            }
-            // SOR_SCENE_RSTICK=FROM:LEN:RX:RY (decimal): the right stick
-            // (camera) held over those frames.
-            if let Ok(v) = std::env::var("SOR_SCENE_RSTICK") {
-                let n: Vec<u64> = v.split(':').filter_map(|x| x.trim().parse().ok()).collect();
-                if n.len() == 4 && n[0] <= f && f < n[0] + n[1] {
-                    input.sticks[0] = n[2] as u8;
-                    input.sticks[1] = n[3] as u8;
-                }
-            }
+            let input = scene_input(f);
+            let buttons = input.buttons;
             // SOR_SCENE_ORBIT=FROM:LEN:DEG (decimal): the PC orbit camera
             // on, turned DEG degrees a tick (mouse look) over those frames.
             if let Ok(v) = std::env::var("SOR_SCENE_ORBIT") {
@@ -574,6 +591,10 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             // As the game does before a frame it will replay.
             r.before_frame(&cmds);
         }
+        // SOR_SCENE_UNSEEN=1: the game's own frames are only kept for the
+        // pictures between, as the game step on delta time does (use with
+        // SOR_SCENE_REPLAY_HOLD=1).
+        r.set_unseen(!replay_alphas.is_empty() && std::env::var_os("SOR_SCENE_UNSEEN").is_some());
         r.execute(&cmds, &fe.gs.mem);
         // SOR_SCENE_TARGETS=1: every render target at each shot (debug).
         if std::env::var_os("SOR_SCENE_TARGETS").is_some() && scene.shots.binary_search(&f).is_ok() {
@@ -638,7 +659,56 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             } else {
                 &[]
             };
+            // SOR_SCENE_LIVE=1: those pictures show the newest tick moved
+            // towards where the game's own code says it is heading (the
+            // game step on delta time, `sor_machine::live`), with the next
+            // frame's input. The picture at 1 is the next frame's at 0.
+            let live = std::env::var_os("SOR_SCENE_LIVE").is_some();
+            if live {
+                boot.live_watch(true);
+                boot.live_fx_watch(live_fx);
+            } else if live_fx {
+                // SOR_SCENE_LIVE_FX=1 without the game step: the effects
+                // between the two steps the pictures lie between. The items
+                // drawn now are those of the step before the last.
+                boot.live_fx_watch(true);
+                fx_was.push_front(boot.drawn().fx);
+                fx_was.truncate(3);
+                let of = |i: usize| fx_was.get(i).cloned().flatten();
+                r.set_live_fx(of(1).zip(of(2)), None);
+            }
+            if live {
+                huds.extend(boot.drawn().fx.map(|x| (f, x.hud.clone())));
+                while huds.len() > 4 {
+                    huds.pop_front();
+                }
+            }
+            let mut heading: Option<sor_machine::live::Poses> = None;
             for &a in alphas {
+                if live && live_cam_at + 1 == f {
+                    r.set_drawn_camera(Some(live_cam));
+                    let from = boot.drawn();
+                    let scope = if heading.is_none() { sor_machine::live::Scope::Wide } else { sor_machine::live::Scope::Near };
+                    let t = std::time::Instant::now();
+                    let to = boot.live(scope, scene_input(f + 1));
+                    let _ = writeln!(log, "f{f} a{a}: live {:?} {:.2} ms", to.as_ref().map(|t| t.0.models.len()), t.elapsed().as_secs_f64() * 1000.0);
+                    if let Some((to, _)) = to {
+                        heading = Some(match heading.take() {
+                            Some(wide) => wide.with_near(&to),
+                            None => to,
+                        });
+                    }
+                    let table = |p: &sor_machine::live::Poses| p.models.iter().map(|(&k, j)| (k, std::sync::Arc::from(&j[..]))).collect();
+                    r.set_heading(heading.as_ref().map(|to| sor_render::Heading { was: None, moment: None,
+                        from: table(&from),
+                        now: table(&live_ease.picture(f, &from, to, a)),
+                        cam_from: (from.ws, from.wc),
+                        cam_now: sor_machine::live::camera_at(&from, to, a),
+                    }));
+                    let fx = |p: Option<&sor_machine::live::Poses>| p.and_then(|p| p.fx.clone());
+                    r.set_live_fx(fx(Some(&from)).zip(fx(heading.as_ref())), Some(a));
+                    r.set_live_hud(heading.as_ref().map(|to| sor_render::LiveHud { steps: huds.iter().cloned().collect(), moment: f as f64 + a as f64, ws: sor_machine::live::camera_at(&from, to, a).0 }));
+                }
                 let rt = std::time::Instant::now();
                 let pic = r.replay(a);
                 if sync {
@@ -663,6 +733,48 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
                         None => eprintln!("replay f{f} alpha {a}: no picture (can replay: {})", r.can_replay()),
                     }
                 }
+            }
+            // SOR_SCENE_LIVE_VIEWS=1: the same moments as a split screen of
+            // two (the second player 300 units aside) and as a headset's
+            // left eye: fNNNNN-rA-split.png and fNNNNN-rA-eye.png.
+            if live && shot && heading.is_some() && std::env::var_os("SOR_SCENE_LIVE_VIEWS").is_some() {
+                let from = boot.drawn();
+                for &a in alphas {
+                    r.set_heading(heading.as_ref().map(|to| sor_render::Heading { was: None, moment: None,
+                        from: from.models.iter().map(|(&k, j)| (k, std::sync::Arc::from(&j[..]))).collect(),
+                        now: live_ease.picture(f, &from, to, a).models.iter().map(|(&k, j)| (k, std::sync::Arc::from(&j[..]))).collect(),
+                        cam_from: (from.ws, from.wc),
+                        cam_now: sor_machine::live::camera_at(&from, to, a),
+                    }));
+                    let fx = |p: Option<&sor_machine::live::Poses>| p.and_then(|p| p.fx.clone());
+                    r.set_live_fx(fx(Some(&from)).zip(fx(heading.as_ref())), Some(a));
+                    r.set_live_hud(heading.as_ref().map(|to| sor_render::LiveHud { steps: huds.iter().cloned().collect(), moment: f as f64 + a as f64, ws: sor_machine::live::camera_at(&from, to, a).0 }));
+                    let pl = boot.player_model();
+                    let at = |p: &sor_machine::live::Poses| pl.and_then(|k| p.models.get(&k)).and_then(|j| j.first()).map_or([0.0; 3], |m| [m[3][0], m[3][1], m[3][2]]);
+                    let (p0, p1) = (at(&from), heading.as_ref().map_or([0.0; 3], &at));
+                    let aside = |p: [f32; 3]| [p[0] + 300.0, p[1], p[2]];
+                    let was = r.replace_split(sor_render::split_views(&[(0, p1, p0), (1, aside(p1), aside(p0))]));
+                    let split = r.replay(a);
+                    r.set_split(was);
+                    // (SOR_SCENE_EYE_ROLL=degrees: the head on one side.)
+                    let roll = std::env::var("SOR_SCENE_EYE_ROLL").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0).to_radians() * 0.5;
+                    let eye = |x: f32| sor_render::VrEye { fov: [-0.8, 0.7, 0.8, -0.8], position: [x, 0.0, 0.0], orientation: [0.0, 0.0, roll.sin(), roll.cos()] };
+                    let view = sor_render::VrView { eyes: [eye(-0.032), eye(0.032)], units_per_metre: 100.0, follow_pitch: false, fovea: None };
+                    let [left, right] = r.vr_eyes_for_test(&view, a).map_or([None, None], |e| e.map(Some));
+                    for (t, tag) in [(split, "split"), (left, "eye"), (right, "eye2")] {
+                        match t {
+                            Some(t) => {
+                                let (w, h, px) = r.read_rgba(&t);
+                                write_png(&out.join(format!("f{f:05}-r{a}-{tag}.png")), w, h, &px)?;
+                            }
+                            None => eprintln!("live views f{f} a{a}: no {tag} picture"),
+                        }
+                    }
+                }
+            }
+            if live {
+                let now = boot.drawn();
+                (live_cam, live_cam_at) = ((now.ws, now.wc), f);
             }
             // SOR_PHOTO_CAM=yaw,pitch,fwd,right,up: photo mode's free camera
             // on each shot frame, as fNNNNN-photo.png (and SOR_SCENE_FILTER=N
@@ -835,6 +947,10 @@ fn run_inner(scene: &Scene, d: Box<dyn Disc + Send>, disc: &DiscArgs, out: &Path
             c.sort();
             eprintln!("SCENE-HOOKS {:x?} names {:?}", c, hk.names());
         }
+    }
+    if live_fx {
+        let [pictures, draws, missing, hud, cloth] = r.live_fx_stats();
+        stats.push_str(&format!("between steps: {pictures} pictures with their own effects ({draws} draws, {missing} without a texture), {hud} with their own HUD, {cloth} cloth meshes\n"));
     }
     std::fs::write(out.join("stats.txt"), &stats).map_err(|e| e.to_string())?;
     std::fs::write(out.join("log.txt"), &log).map_err(|e| e.to_string())?;

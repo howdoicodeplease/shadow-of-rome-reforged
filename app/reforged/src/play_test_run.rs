@@ -435,6 +435,19 @@ impl Child {
         pad.connected = true;
     }
 
+    /// What [`Self::pad`] will add at the next tick, for a picture drawn
+    /// before it (delta time). Uses nothing up.
+    pub(super) fn peek(&self, pad: &mut sor_platform::pad::PadInput) {
+        pad.buttons |= self.hold.buttons;
+        if let Some(&(bits, _)) = self.taps.front().filter(|t| self.tap_frame < t.1) {
+            pad.buttons |= bits;
+        }
+        if let Some(s) = self.hold.sticks {
+            pad.sticks = s;
+        }
+        pad.connected = true;
+    }
+
     fn tap(&mut self, bits: u16, n: u32) {
         for _ in 0..n.max(1) {
             self.taps.push_back((bits, 8));
@@ -1082,6 +1095,18 @@ impl Game {
     fn play_test_watch(&mut self, now: &Now) {
         let gen = self.picture_gen;
         let ticks = self.ticks;
+        // The game itself stopped: loading a snapshot does not bring it
+        // back, so the next route needs a fresh start.
+        let crash = match &self.boot.state {
+            RunState::Running => None,
+            s => Some(format!("{s:?}")),
+        };
+        let Some(t) = self.play_test.as_mut() else { return };
+        if let Some(c) = crash {
+            t.check(true, "GAME CRASHED", &format!("{:.1} s: {}", t.t(), c.replace('\n', " ")), None);
+            eprintln!("play test: the game crashed, quitting so the next route starts fresh");
+            std::process::exit(3);
+        }
         let Some(t) = self.play_test.as_mut() else { return };
         if gen == t.last_gen {
             // The game runs on but no picture comes (a render thread that

@@ -65,7 +65,7 @@ pub fn gpu_log_epoch(t: std::time::Instant) {
 /// `SOR_GPU_LOG`'s file, with its header line.
 fn gpu_log() -> Option<std::io::BufWriter<std::fs::File>> {
     use std::io::Write;
-    let mut f = std::io::BufWriter::new(std::fs::File::create(std::env::var_os("SOR_GPU_LOG")?).ok()?);
+    let mut f = std::io::BufWriter::new(std::fs::File::create(sor_fast::env::var_os("SOR_GPU_LOG")?).ok()?);
     // `handed`: the frame's last work given to the GPU (ms); `start`, `end`:
     // its first and last mark on the GPU's own clock (ms); `busy`: between
     // them, without the waits for the CPU; `steps`: ms after each `=`.
@@ -111,10 +111,10 @@ pub(crate) struct GpuProf {
 
 impl GpuProf {
     pub(crate) fn new(device: &gpu::Device, queue: &gpu::Queue) -> Option<GpuProf> {
-        if std::env::var("SOR_GPU_PROF").is_ok_and(|v| v == "0") || !device.features().contains(gpu::Features::TIMESTAMP_QUERY) {
+        if sor_fast::env::var("SOR_GPU_PROF").is_ok_and(|v| v == "0") || !device.features().contains(gpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
-        let verbose = std::env::var_os("SOR_GPU_PROF").is_some();
+        let verbose = sor_fast::env::var_os("SOR_GPU_PROF").is_some();
         let log = gpu_log();
         let buf = |usage, label| device.create_buffer(&gpu::BufferDescriptor { label: Some(label), size: u64::from(N) * 8, usage, mapped_at_creation: false });
         let slots = (0..if log.is_some() { RING_LOG } else { RING })
@@ -147,7 +147,9 @@ impl GpuProf {
         self.labels.clear();
         self.cur = None;
         self.shown += 1;
-        if self.shown % self.every != 0 {
+        // Spread out, not every eighth: game frames and the pictures between
+        // come in a fixed order, and one kind would never be timed.
+        if self.every > 1 && self.shown.wrapping_mul(0x9e37_79b9_7f4a_7c15) >= u64::MAX / self.every {
             return;
         }
         self.cur = self.slots.iter().position(|s| !s.busy.load(Ordering::Acquire));

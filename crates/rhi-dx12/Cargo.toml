@@ -10,6 +10,7 @@ publish = false
 # `unsafe` (D3D12 calls). Every unsafe block says why it is sound.
 
 [dependencies]
+sor-fast.workspace = true
 naga = { version = "31", features = ["wgsl-in", "hlsl-out"] }
 log = "0.4"
 

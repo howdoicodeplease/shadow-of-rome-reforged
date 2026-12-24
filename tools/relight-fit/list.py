@@ -1,5 +1,8 @@
 """python3 list.py FITS OUT: the lights fit.py found, as rt/relight_areas.txt."""
+# FITS/by_eye.json, area -> [r,g,b]: how much stronger the lights of seen.py
+# are than it worked out, from the finished picture next to the original.
 import json,sys,glob,os
+EYE={}
 NAMES={'011': 'Underground Arena',
     '012': "Gladiators' Dorm",
     '013': 'Mess Hall',
@@ -72,13 +75,16 @@ MOON={'0a0':((-0.26,0.47,-0.84),(0.36,0.47,0.70),(0.085,0.122,0.2)),
     '055':((0.8,0.6,0.04),(0.32,0.42,0.62),(0.065,0.09,0.145)),
     '056':((0.5,0.72,0.48),(0.32,0.42,0.62),(0.075,0.1,0.16))}
 # The numbers above came out like dusk (2.5 to 5 times the game's own light
-# in the forum). With F1 "Light sources" on New: moon, sky, fires and ambient
+# in the forum). With F1 "Light sources" on Visible: moon, sky, fires and ambient
 # each times this.
 NIGHT={'0a0':(.18,.22,.7,.2),'0e8':(.22,.28,.7,.3)}
 NIGHT.update({a:(.4,.4,1,.6) for a in '050 051 052 053 054 055 056'.split()})
 NIGHT.update({a:(.28,.32,1,.6) for a in '0c5 0c7 0c9'.split()})
-# Here every `lamp` of the solver stands where nothing glows: New leaves them out.
+# Here every `lamp` of the solver stands where nothing glows: Visible leaves them out.
 HIDDEN={'0a0','0e8'}
+# Good as they are (project owner, Dec 22-23 2026), or no room at all: no other lights
+# with Visible.
+KEEP={'0c0','0c1','0cd','0cf','0a0','0e8','0c5','0c7','0c9','050','051','052','053','054','055','056'}
 # Lights put in or changed by hand, `fire`/`lamp` lines: the forum's funeral
 # fire and the temple's two braziers burn but had no light (0a0).
 MORE['0a0']=['fire 0 860 -780 4500 90 5.5 2.6 0.85','fire -945 1040 -1760 2000 30 2.4 1.15 0.4','fire 945 1040 -1760 2000 30 2.4 1.15 0.4']
@@ -91,8 +97,15 @@ for new in '072 073 074 075 076 077'.split(): LIKE[new]='071'
 for new in '0a4 0a6 0a7'.split(): LIKE[new]='0a2'
 # Polished floors over an upside-down copy of the room: height, textures.
 MIRROR={'0ba':'0 c8bcba373d322037 7895ba85fea0dc1f','0ef':'189 4e5dc2aa65908b25 1ccce113f619dcba'}
+# One light of seen.py's as it looks best in pictures: place, how much stronger
+# per colour. The wall torches by the locked gate light their bricks yellow (0bd).
+# The game's light file has fires here that its level shows no light of (109).
+TWEAK={'0bd':[((479,127,1291),(1.3,1.1,.7)),((1083,-226,1117),(2.4,3.,1.7)),((1083,-226,716),(2.4,3.,1.7))],'109':[((947,65,366),(.35,.35,.35)),((470,210,395),(.35,.35,.35))]}
+p=os.path.join(sys.argv[1],'by_eye.json')
+if os.path.exists(p): EYE=json.load(open(p))
 out=['# Written by tools/relight-fit: see rt/relight.rs.\n']
 for p in sorted(glob.glob(os.path.join(sys.argv[1],'*.json'))):
+    if p.endswith('by_eye.json'): continue
     j=json.load(open(p))
     if j['area'] in('070','071','0a2') or j.get('skip') or j['area'] in LIKE: continue
     out.append(f"area {int(j['area'],16):x} {NAMES.get(j['area'],'')}".rstrip())
@@ -100,6 +113,9 @@ for p in sorted(glob.glob(os.path.join(sys.argv[1],'*.json'))):
     j['box'][0][1]=FLOOR.get(j['area'],j['box'][0][1])
     out.append('box '+f([x-50 for x in j['box'][0]]+[x+50 for x in j['box'][1]],0))
     out.append('ambient '+f(j['ambient']))
+    more=sum(EYE.get(j['area'],[1,1,1]))/3
+    # Dim places: the light bounced around many times counts as much as the lamps.
+    if j.get('seen') and j['area'] not in KEEP and more>1.3: out.append('new ambient '+f([x*min(more*1.25,3) for x in j['ambient']]))
     out.append('gain '+f([GAIN.get(j['area'],j['gain'])],2))
     if j['area'] in('0f5',): out.append('paint 1')
     if j.get('glow'): out.append('glow '+' '.join(j['glow']))
@@ -107,13 +123,27 @@ for p in sorted(glob.glob(os.path.join(sys.argv[1],'*.json'))):
     if j['area'] in NIGHT: out.append('dim '+f(NIGHT[j['area']]))
     moon=MOON.get(j['area'])
     if moon: out+=['sky '+f(moon[2]),'moon '+f(moon[0])+' '+f(moon[1])]
+    seen=j.get('seen')
+    # Only sun, sky and flames already: nothing to leave out.
+    if j['area'] in KEEP or not [l for l in j['lights'] if l['kind'] not in('sky','sun','fire')]: seen=None
+    for k in('glow','panes'):
+        if seen and j.get('new_'+k,j.get(k))!=j.get(k): out.append('new '+k+' '+' '.join(j['new_'+k]))
+    if seen and j.get('backdrop'): out.append('new backdrop '+' '.join(j['backdrop']))
     for l in j['lights']:
         if moon and l['kind'] in('sky','sun'): continue
         if l['kind']=='fire' and j['area'] in FLAME: l['color']=FLAME[j['area']]
         c=f([x*(FIRE.get(j['area'],1) if l['kind']=='fire' else 1) for x in l['color']])
-        if l['kind']=='sky': out.append('sky '+c)
-        elif l['kind']=='sun': out.append('sun '+f(l['at'],4)+' '+c)
-        else: out.append(('fire ' if l['kind']=='fire' else 'hidden ' if j['area'] in HIDDEN else 'lamp ')+f(l['at']+[l['range']],0)+(' 18 ' if l['kind']=='fire' else ' 30 ')+c)
+        old='old ' if seen else ''
+        if l['kind']=='sky': out.append(old+'sky '+c)
+        elif l['kind']=='sun': out.append(old+'sun '+f(l['at'],4)+' '+c)
+        else: out.append(('old ' if seen or (l['kind']!='fire' and j['area'] in HIDDEN) else '')+('fire ' if l['kind']=='fire' else 'lamp ')+f(l['at']+[l['range']],0)+(' 18 ' if l['kind']=='fire' else ' 30 ')+c)
+    for l in seen or []:
+        own=next((k for at,k in TWEAK.get(j['area'],[]) if l.get('at') and sum((a-b)**2 for a,b in zip(l['at'],at))<900),(1,1,1))
+        c=f([x*k*m for x,k,m in zip(l['color'],EYE.get(j['area'],[1,1,1]),own)])
+        if l['kind']=='sky': out.append('new sky '+c)
+        elif l['kind']=='sun': out.append('new sun '+f(l['at'],4)+' '+c)
+        elif l['kind']=='window': out.append('new window '+f(l['at'],0)+' '+f(l['facing'],2)+' '+f([l['radius']],0)+' '+c)
+        else: out.append('new '+l['kind']+' '+f(l['at']+[l['range'],l['radius']],0)+' '+c)
     out+=MORE.get(j['area'],[])+['']
 out+=[f'like {int(n,16):x} {int(o,16):x}' for n,o in LIKE.items()]+['']
 open(sys.argv[2],'w').write('\n'.join(out))

@@ -344,6 +344,7 @@ names! {
     DYNAMIC_MIN_HEIGHT = "NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height" => c"DLSS.Get.Dynamic.Min.Render.Height";
 
     // Creation.
+    FREE_MEM_ON_RELEASE = "NVSDK_NGX_Parameter_FreeMemOnReleaseFeature" => c"FreeMemOnReleaseFeature";
     CREATION_NODE_MASK = "NVSDK_NGX_Parameter_CreationNodeMask" => c"CreationNodeMask";
     VISIBILITY_NODE_MASK = "NVSDK_NGX_Parameter_VisibilityNodeMask" => c"VisibilityNodeMask";
     WIDTH = "NVSDK_NGX_Parameter_Width" => c"Width";

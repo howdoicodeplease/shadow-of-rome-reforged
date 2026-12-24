@@ -28,7 +28,7 @@
 //! metal. A texture pack's authored maps can replace these later through
 //! the same [`MaterialTable`] key.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -36,6 +36,7 @@ use super::gpu::{
     uniform, Attachment, Bind, Buffer, BufferUsage, ColorTarget, Compare, DepthAttachment, DepthState, Draw, Format, Image, ImageDesc, ImageUsage, Pipeline,
     RasterDesc, Res, RtGpu, Sampler, TargetWrite, VertexAttr, VertexFormat,
 };
+use super::layers;
 use super::{
     invert, mul, pixel_from_world, world_from_pixel, AlbedoImage, RtFrameInput, RtInstance, RtLight, RtLightKind, RtMesh, RtQuality, RtScene, RtSettings,
     RtVertex, RtView, ScreenTrace, MASK_ALL, MASK_SHADOW, PREPASS_NORMAL_FORMAT,
@@ -133,7 +134,7 @@ impl Tuning {
     /// The defaults with `SOR_RT_TUNE` applied.
     pub fn from_env() -> Self {
         let mut t = Tuning::default();
-        if let Ok(s) = std::env::var("SOR_RT_TUNE") {
+        if let Ok(s) = sor_fast::env::var("SOR_RT_TUNE") {
             for kv in s.split(',') {
                 let Some((k, v)) = kv.split_once('=') else { continue };
                 let Ok(v) = v.trim().parse::<f32>() else { continue };
@@ -196,7 +197,7 @@ pub fn set_raster_materials(on: bool) {
 }
 
 fn raster_materials() -> bool {
-    RASTER_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) && !std::env::var("SOR_RT_BUMP").is_ok_and(|v| v == "1")
+    RASTER_MATERIALS.load(std::sync::atomic::Ordering::Relaxed) && !sor_fast::env::var("SOR_RT_BUMP").is_ok_and(|v| v == "1")
 }
 
 /// Counters for the stats line and the tests.
@@ -204,11 +205,17 @@ fn raster_materials() -> bool {
 pub struct GameRtStats {
     pub frames: u64,
     pub model_draws: u32,
+    /// People left out: not in the picture, not in the rays (`bounds`).
+    pub unseen: u32,
     pub stage_draws: u32,
     pub triangles: u64,
     pub instances: u32,
     /// Level meshes among them traced as one joined piece.
     pub joined: u32,
+    /// People traced as one piece each.
+    pub whole: u32,
+    /// How many of the ways to time are on ([`super::pt`]'s `Ways`).
+    pub ways: u32,
     pub blas_builds: u32,
     pub blas_updates: u32,
     pub lights: u32,
@@ -321,6 +328,12 @@ struct PtComp {
     /// to the pixel (texels): minus the jitter when the denoiser gave back
     /// an unjittered picture (Ray Reconstruction), else 0.
     shift: [f32; 4],
+}
+
+/// Indices that draw `triangles` from the last to the first. Their last 3n
+/// draw the first n that way.
+fn backward_indices(triangles: u32) -> Vec<u32> {
+    (0..triangles).rev().flat_map(|t| [t * 3, t * 3 + 1, t * 3 + 2]).collect()
 }
 
 /// How far the game's depth may be from the prepass's (relative, absolute).
@@ -446,19 +459,10 @@ fn with_mips(mut chain: Vec<u8>, side: u32, strands: bool) -> Vec<u8> {
     chain.reserve(n * n * 4 / 2);
     for _ in 1..LAYER_MIPS {
         let to = chain.len();
-        for y in 0..n / 2 {
-            for x in 0..n / 2 {
-                let i = from + (y * 2 * n + x * 2) * 4;
-                let at = [i, i + 4, i + n * 4, i + n * 4 + 4];
-                let mut t: [u8; 4] = std::array::from_fn(|c| ((at.iter().map(|&k| chain[k + c] as u32).sum::<u32>() + 2) / 4) as u8);
-                if strands {
-                    // One of the directions there are, if half have one.
-                    let mut a = at.map(|k| chain[k + 3]);
-                    a.sort_unstable();
-                    t[3] = if a[1] < 255 { a[0] } else { 255 };
-                }
-                chain.extend_from_slice(&t);
-            }
+        chain.resize(to + (n / 2) * (n / 2) * 4, 0);
+        let (above, below) = chain.split_at_mut(to);
+        for (rows, out) in above[from..].chunks_exact(n * 8).zip(below.chunks_exact_mut(n / 2 * 4)) {
+            half_row(rows, n, out, strands);
         }
         from = to;
         n /= 2;
@@ -466,11 +470,20 @@ fn with_mips(mut chain: Vec<u8>, side: u32, strands: bool) -> Vec<u8> {
     chain
 }
 
-/// Layers an array is made with to hold `n`: 8, 32, then all of them.
-/// Growing sends every layer again, over a megabyte each, so it must not
-/// happen with many in it (a hitch in play).
-fn grown(n: u32, max: u32) -> u32 {
-    [8, 32].into_iter().find(|&c| n <= c && c < max).unwrap_or(max)
+/// One row of the next mip from two rows of `n` texels.
+fn half_row(rows: &[u8], n: usize, out: &mut [u8], strands: bool) {
+    let (a, b) = rows.split_at(n * 4);
+    for ((a, b), t) in a.chunks_exact(8).zip(b.chunks_exact(8)).zip(out.chunks_exact_mut(4)) {
+        for c in 0..4 {
+            t[c] = ((a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16 + 2) / 4) as u8;
+        }
+        if strands {
+            // One of the directions there are, if half have one.
+            let mut d = [a[3], a[7], b[3], b[7]];
+            d.sort_unstable();
+            t[3] = if d[1] < 255 { d[0] } else { 255 };
+        }
+    }
 }
 
 /// Writes a [`with_mips`] chain to layer `layer` of `image`.
@@ -504,25 +517,36 @@ fn stretch(w: usize, h: usize, src: &[u8], side: u32) -> Vec<u8> {
             .collect()
     };
     let (xs, ys) = (steps(w), steps(h));
-    let row = |y: usize| -> Vec<u32> {
-        let r = &src[y * w * 4..(y + 1) * w * 4];
-        xs.iter()
-            .flat_map(|&(a, b, f)| std::array::from_fn::<u32, 4, _>(|c| r[a * 4 + c] as u32 * (256 - f) + r[b * 4 + c] as u32 * f))
-            .collect()
+    let row = |y: usize, out: &mut Vec<u16>| {
+        let (r, _) = src[y * w * 4..(y + 1) * w * 4].as_chunks::<4>();
+        out.resize(n * 4, 0);
+        for (o, &(a, b, f)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
+            // 255 * 256 at most.
+            let (p, q, f) = (r[a], r[b], f as u16);
+            *o = std::array::from_fn(|c| p[c] as u16 * (256 - f) + q[c] as u16 * f);
+        }
     };
-    let mut out = Vec::with_capacity(n * n * 4);
+    let mut out = vec![0u8; n * n * 4];
     let mut rows = [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())];
-    for &(a, b, f) in &ys {
+    for (&(a, b, f), out) in ys.iter().zip(out.chunks_exact_mut(n * 4)) {
         for (k, y) in [a, b].into_iter().enumerate() {
             if rows[k].0 != y {
                 if k == 0 && rows[1].0 == y {
                     rows.swap(0, 1);
                 } else {
-                    rows[k] = (y, row(y));
+                    rows[k].0 = y;
+                    row(y, &mut rows[k].1);
                 }
             }
         }
-        out.extend(rows[0].1.iter().zip(&rows[1].1).map(|(p, q)| ((p * (256 - f) + q * f + (1 << 15)) >> 16) as u8));
+        let (f, g) = (f as u16, 256 - f as u16);
+        for ((o, &p), &q) in out.iter_mut().zip(&rows[0].1).zip(&rows[1].1) {
+            // `(p * g + q * f + (1 << 15)) >> 16` in 16 bits (`p`, `q` are
+            // at most 255 * 256), twice as quick.
+            let high = (p >> 8) * g + (q >> 8) * f;
+            let low = (p & 255) * g + (q & 255) * f;
+            *o = ((high + (low >> 8) + 128) >> 8) as u8;
+        }
     }
     out
 }
@@ -530,7 +554,7 @@ fn stretch(w: usize, h: usize, src: &[u8], side: u32) -> Vec<u8> {
 /// Most map slots (two array layers each: normal, then roughness/metal/ao).
 /// `SOR_RT_MAP_SLOTS` lowers it (tests of slot reuse).
 fn map_slots() -> u32 {
-    std::env::var("SOR_RT_MAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(120u32).clamp(1, 120)
+    sor_fast::env::var("SOR_RT_MAP_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(120u32).clamp(1, 120)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -552,13 +576,8 @@ struct MapStore {
     owners: Vec<Vec<u64>>,
     last_used: Vec<u64>,
     frame: u64,
-    /// The array on the GPU (made at the first render) and how many slots
-    /// it holds; remade when `cap` grew.
-    image: Option<Image>,
-    image_cap: u32,
-    /// Slots whose layers changed since the last upload.
-    dirty: Vec<u32>,
-    cap: u32,
+    /// The array on the GPU: the slots above that are drawn have places in it.
+    gpu: layers::Slots,
     full_warned: bool,
 }
 
@@ -700,7 +719,7 @@ struct StageGroup {
 }
 
 /// See [`GameRt::covered`].
-pub type Covered = std::sync::Arc<std::collections::HashSet<(crate::items::PartKey, MeshKey, u32)>>;
+pub type Covered = std::sync::Arc<sor_fast::HashSet<(crate::items::PartKey, MeshKey, u32)>>;
 
 /// One prepass draw of a level group, or of its last vertices from `skip` on.
 #[derive(Clone, Copy)]
@@ -728,10 +747,12 @@ fn brightness(c: [u8; 4]) -> [u8; 4] {
     [m, m, m, c[3]]
 }
 
-/// Whether a triangle's stored light is bright and the same all over.
+/// Whether a triangle's stored light is bright, and the same all over or on
+/// one single texel (a sky painted in its corners).
 fn evenly_lit(t: [&crate::items::StageVertex; 3]) -> bool {
     let light = |v: &crate::items::StageVertex| [v.rgbf[0], v.rgbf[1], v.rgbf[2]];
-    t[0].rgbf[1] >= PANE_LIGHT && t.iter().all(|v| light(v) == light(t[0]))
+    let same = t.iter().all(|v| light(v) == light(t[0])) || t.iter().all(|v| v.uv == t[0].uv);
+    same && t.iter().all(|v| v.rgbf[1] >= PANE_LIGHT)
 }
 
 /// The triangles of group `g`, those lit brightly and evenly at the end, and
@@ -744,10 +765,32 @@ fn stage_tris<'a>(mesh: &'a StageMesh, strip: &[(u32, u32)], g: u32) -> (Vec<[&'
     (all, n)
 }
 
+/// A model mesh made ready for the tracer, on any thread
+/// ([`prepare_model_mesh`]); every key with the same mesh shares it.
+#[derive(Clone)]
+pub struct PreparedModel(std::sync::Arc<ModelGeo>);
+
+/// The work of [`GameRt::add_model_mesh`] for a detailed model's mesh read
+/// from a file. Under one key it never changes, so its corners are shared as
+/// the crowds' are (three of four are copies).
+pub fn prepare_model_mesh(mesh: &ModelMesh) -> PreparedModel {
+    let tris = reference::strip_indices_continuous(mesh);
+    let indices: Vec<u32> = tris.iter().flatten().copied().collect();
+    let tight = (crate::weld::on() && super::skin::share_corners_on()).then(|| super::skin::shared_corners(&mesh.vertices, &indices));
+    PreparedModel(std::sync::Arc::new(ModelGeo { mesh: mesh.clone(), tris, shape: omm_shape(mesh, &indices), indices, reach: Default::default(), tight }))
+}
+
 /// A model mesh's triangle list (cached per mesh).
 struct ModelGeo {
     mesh: ModelMesh,
     tris: Vec<[u32; 3]>,
+    /// How far its vertices reach from their joints (`bounds`), made when
+    /// first asked for.
+    reach: std::sync::OnceLock<super::bounds::Reach>,
+    /// The crowds' and the detailed meshes: each corner once and the
+    /// triangles over those
+    /// ([`super::skin::shared_corners`]), what the GPU skins.
+    tight: Option<(Vec<crate::items::ModelVertex>, Vec<u32>)>,
     /// `tris` flattened (every draw of the mesh hands these over).
     indices: Vec<u32>,
     /// [`omm_shape`] of the mesh, for `micromap_for`.
@@ -765,11 +808,11 @@ impl super::scene::SharedIndices for ModelGeo {
 
 impl super::skin::SkinMesh for ModelGeo {
     fn vertices(&self) -> &[crate::items::ModelVertex] {
-        &self.mesh.vertices
+        self.tight.as_ref().map_or(&self.mesh.vertices, |t| &t.0)
     }
 
     fn indices(&self) -> &[u32] {
-        &self.indices
+        self.tight.as_ref().map_or(&self.indices, |t| &t.1)
     }
 }
 
@@ -814,6 +857,23 @@ struct TexInfo {
     /// strength: character textures keep a mask in alpha (white on gear,
     /// a grey copy on skin and cloth).
     gear: f32,
+    /// Its albedo layer, when a worker made it ([`PreparedTexture::make_layer`]);
+    /// taken when the layer is sent, dropped when it is not needed soon.
+    layer: Option<Vec<u8>>,
+    /// The visit it was last asked for in ([`GameRt::set_visit`]).
+    seen: std::sync::atomic::AtomicU64,
+}
+
+/// Texture copies let go ([`GameRt::forget_textures`]), to be freed on any
+/// thread.
+pub struct OldTextures(#[allow(dead_code)] Vec<TexInfo>);
+
+impl TexInfo {
+    /// `full` stretched to an albedo layer, with its smaller levels.
+    fn albedo_layer(&self) -> Vec<u8> {
+        let side = layer_side();
+        with_mips(stretch(self.full_w.max(1) as usize, self.full_h.max(1) as usize, &self.full, side), side, false)
+    }
 }
 
 impl TexInfo {
@@ -928,6 +988,9 @@ pub struct GameRt {
     /// The game's texture behind a copy the renderer draws in its place (a
     /// pack's colour, a parallax variant): [`Self::stands_for`].
     originals: HashMap<u64, u64>,
+    /// Painted skies (game ids) the modern sky is drawn for: never traced,
+    /// whatever the size of their dome.
+    skies: sor_fast::HashSet<u64>,
     /// Relief meshes, instead of `stage_src` ([`Self::add_relief_mesh`]).
     relief_src: HashMap<MeshKey, std::sync::Arc<PreparedStage>>,
     /// Relief meshes to build in the next traced frame, before one draws
@@ -961,6 +1024,8 @@ pub struct GameRt {
     generation: Option<u64>,
     /// See [`Self::set_area`].
     area: Option<u64>,
+    /// See [`Self::set_visit`].
+    visit: u64,
     reset_history: bool,
     /// The preset changed: the view takes the new settings at the next
     /// render.
@@ -980,7 +1045,9 @@ pub struct GameRt {
     pub covered: Covered,
     pt: Option<PtState>,
     /// The game's textures at full size for the path tracer's prepass.
-    albedo: AlbedoStore,
+    albedo: layers::Slots,
+    /// Textures that came with their layer made, and the frame they came.
+    brought: Vec<(u64, u64)>,
     /// Last frame's skinned world positions per (draw key, occurrence).
     prev_skinned: HashMap<(u64, u32), std::sync::Arc<Skinned>>,
     /// The frame's skinned-position maps, kept (emptied) for the next
@@ -989,6 +1056,12 @@ pub struct GameRt {
     /// This frame is an in-between frame drawn at this alpha between the
     /// last two game frames (`set_between`; None: a game frame).
     between: Option<f32>,
+    /// The in-between frame's joints are its own (`set_placed`), not the
+    /// lerp of the last two game frames'.
+    placed: bool,
+    /// This in-between frame traces new bounced light, as a game frame does
+    /// (`set_light_due`).
+    light_due: bool,
     /// The last two game frames' skinned draws (older first) by (draw
     /// key, occurrence among the skinned draws): an in-between frame
     /// lerps them instead of skinning (`SOR_RT_BETWEEN_REUSE`).
@@ -1034,6 +1107,10 @@ struct PtState {
     /// An alpha-blended part's solid texels, then the thin ones' colour.
     solid_pipeline: Pipeline,
     blend_pipeline: Pipeline,
+    level_depth: Pipeline,
+    level_pipeline: Pipeline,
+    /// [`backward_indices`] and how many.
+    backward: (Buffer, u32),
     comp_pipeline: Pipeline,
     pre_frame_buf: Buffer,
     comp_buf: Buffer,
@@ -1096,6 +1173,9 @@ struct Frame {
     st: GameRtStats,
     pt_model_verts: Vec<PtVertex>,
     point_lights: Vec<RtLight>,
+    /// All of a relit area's lights, for the path tracer (`lights`: those
+    /// around the player); empty: use `lights`.
+    every_light: Vec<RtLight>,
 }
 
 /// `SOR_RT_BLEND_CUT=0`: alpha-blended model parts stay out of the rays
@@ -1133,23 +1213,7 @@ fn cutout_prepass_on() -> bool {
 
 /// Most albedo layers (`SOR_RT_ALBEDO_SLOTS`, default 192).
 fn albedo_slots() -> u32 {
-    std::env::var("SOR_RT_ALBEDO_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(192u32).clamp(1, 1024)
-}
-
-/// The game's textures as one array the path tracer's prepass samples, one
-/// layer per texture id; when every layer is taken, the least
-/// recently drawn is reused.
-#[derive(Default)]
-struct AlbedoStore {
-    slot_of: HashMap<u64, u32>,
-    /// Texture id in each slot.
-    ids: Vec<u64>,
-    last_used: Vec<u64>,
-    frame: u64,
-    image: Option<Image>,
-    image_cap: u32,
-    dirty: Vec<u32>,
-    full_warned: bool,
+    sor_fast::env::var("SOR_RT_ALBEDO_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(192u32).clamp(1, 1024)
 }
 
 fn texture(gpu: &mut dyn RtGpu, label: &str, size: [u32; 2], format: Format, target: bool) -> Image {
@@ -1374,13 +1438,17 @@ pub fn set_crowd_rt(mode: u8) {
 }
 
 pub fn crowd_rt() -> u8 {
-    match std::env::var("SOR_CROWD_RT").as_deref() {
+    match sor_fast::env::var("SOR_CROWD_RT").as_deref() {
         Ok("full") | Ok("0") => CROWD_RT_FULL,
         Ok("instanced") | Ok("1") => CROWD_RT_INSTANCED,
         Ok("off") | Ok("2") => CROWD_RT_OFF,
         _ => CROWD_RT.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
+
+/// The mesh generation of the arena's 3D spectators (sor-machine's
+/// `native/crowd.rs`).
+const SPECTATOR_GEN: u32 = 0xc20d_c20d;
 
 fn hash64(parts: &[u64]) -> u64 {
     // FNV-1a over the words; keys only need to be distinct.
@@ -1593,31 +1661,44 @@ fn small_copy(w: u32, h: u32, rgba: &[u8], max: u32) -> (u32, u32, Vec<u8>) {
     let ps2_alpha = rgba.chunks_exact(4).all(|p| p[3] <= 0x80);
     let (ow, oh) = (w.clamp(1, max), h.clamp(1, max));
     let (w, h) = (w.max(1) as usize, h.max(1) as usize);
+    // The texels, white and opaque past the end of a short one.
+    let mut whole = std::borrow::Cow::Borrowed(rgba);
+    if whole.len() < w * h * 4 {
+        whole.to_mut().resize(w * h * 4, 255);
+    }
+    let double = |t: &mut [u8]| {
+        if ps2_alpha {
+            t.chunks_exact_mut(4).for_each(|t| t[3] = t[3].saturating_mul(2));
+        }
+    };
+    if (ow as usize, oh as usize) == (w, h) {
+        let mut out = whole[..w * h * 4].to_vec();
+        double(&mut out);
+        return (ow, oh, out);
+    }
+    let (px, _) = whole.as_chunks::<4>();
     let mut out = vec![0u8; (ow * oh * 4) as usize];
-    for y in 0..oh as usize {
-        let (y0, y1) = (y * h / oh as usize, ((y + 1) * h).div_ceil(oh as usize).min(h).max(y * h / oh as usize + 1));
-        for x in 0..ow as usize {
-            let (x0, x1) = (x * w / ow as usize, ((x + 1) * w).div_ceil(ow as usize).min(w).max(x * w / ow as usize + 1));
+    let span = |i: usize, from: usize, to: usize| {
+        let a = i * from / to;
+        (a, ((i + 1) * from).div_ceil(to).min(from).max(a + 1))
+    };
+    for (y, out) in out.chunks_exact_mut(ow as usize * 4).enumerate() {
+        let (y0, y1) = span(y, h, oh as usize);
+        for (x, o) in out.chunks_exact_mut(4).enumerate() {
+            let (x0, x1) = span(x, w, ow as usize);
             let mut s = [0u32; 4];
             for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let i = (sy * w + sx) * 4;
-                    for (c, sum) in s.iter_mut().enumerate() {
-                        *sum += rgba.get(i + c).copied().unwrap_or(255) as u32;
-                    }
+                for p in &px[sy * w + x0..sy * w + x1] {
+                    s = std::array::from_fn(|c| s[c] + p[c] as u32);
                 }
             }
-            let k = ((y1 - y0) * (x1 - x0)).max(1) as u32;
-            let o = (y * ow as usize + x) * 4;
-            for c in 0..4 {
-                let mut v = s[c] / k;
-                if c == 3 && ps2_alpha {
-                    v = (v * 2).min(255);
-                }
-                out[o + c] = v as u8;
+            let k = ((y1 - y0) * (x1 - x0)) as u32;
+            for (o, s) in o.iter_mut().zip(s) {
+                *o = (s / k) as u8;
             }
         }
     }
+    double(&mut out);
     (ow, oh, out)
 }
 
@@ -1652,7 +1733,17 @@ pub fn prepare_texture(w: u32, h: u32, rgba: &[u8]) -> Option<PreparedTexture> {
     let ps2_alpha = px.chunks_exact(4).all(|c| c[3] <= 0x80);
     let full_a = if ps2_alpha { 0x78 } else { 0xf0 };
     let gear = px.chunks_exact(4).filter(|c| c[3] >= full_a).count() as f32 / (w * h).max(1) as f32;
-    Some(PreparedTexture(TexInfo { w: sw, h: sh, rgba: small, full_w, full_h, full, mean, solid, roughness, min_alpha, dense, ps2_alpha, gear }))
+    Some(PreparedTexture(TexInfo { w: sw, h: sh, rgba: small, full_w, full_h, full, mean, solid, roughness, min_alpha, dense, ps2_alpha, gear, layer: None, seen: Default::default() }))
+}
+
+impl PreparedTexture {
+    /// Makes its albedo layer here too (`only_cut`: only when it has
+    /// see-through texels, as the hybrid tracer needs).
+    pub fn make_layer(&mut self, only_cut: bool) {
+        if !only_cut || self.0.min_alpha < 0x78 {
+            self.0.layer = Some(self.0.albedo_layer());
+        }
+    }
 }
 
 /// A texture's pack maps resampled into the two layers the prepass reads
@@ -1766,7 +1857,7 @@ impl GameRt {
             depth: None,
         });
         let comp_buf = buffer(gpu, "rt composite", COMP_SIZE, BufferUsage::UNIFORM);
-        let debug_view = match std::env::var("SOR_RT_VIEW").as_deref() {
+        let debug_view = match sor_fast::env::var("SOR_RT_VIEW").as_deref() {
             Ok("vis") | Ok("shadows") => 1,
             Ok("ao") => 2,
             Ok("gi") => 3,
@@ -1805,6 +1896,7 @@ impl GameRt {
             stage_src: HashMap::new(),
             grounds: HashMap::new(),
             originals: HashMap::new(),
+            skies: Default::default(),
             relief_src: HashMap::new(),
             relief_new: Vec::new(),
             stages: HashMap::new(),
@@ -1817,7 +1909,7 @@ impl GameRt {
             pre_frame_buf,
             pre_draw_buf,
             map_sampler,
-            maps: MapStore::new(1),
+            maps: MapStore::new(),
             model_vbuf: buffer(gpu, "rt pre model verts", 1 << 16, BufferUsage::VERTEX),
             model_ibuf: buffer(gpu, "rt pre model indices", 1 << 16, BufferUsage::INDEX),
             comp_pipeline,
@@ -1826,26 +1918,30 @@ impl GameRt {
             jitter: [0.0; 2],
             generation: None,
             area: None,
+            visit: 0,
             reset_history: true,
             settings_changed: false,
             trash: Trash::default(),
             stats: GameRtStats::default(),
-            times: std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1"),
-            path_tracing: std::env::var("SOR_RT_PT").is_ok_and(|v| v == "1"),
+            times: sor_fast::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1"),
+            path_tracing: sor_fast::env::var("SOR_RT_PT").is_ok_and(|v| v == "1"),
             covered: Default::default(),
             pt_settings: PtSettings::from_env(PtSettings::default()),
             pt: None,
-            albedo: AlbedoStore::default(),
+            albedo: layers::Slots::new("pt albedo layers", 1, albedo_slots()),
+            brought: Vec::new(),
             prev_skinned: HashMap::new(),
             skinned_spare: (HashMap::new(), HashMap::new()),
             between: None,
+            placed: false,
+            light_due: false,
             game_sk: [HashMap::new(), HashMap::new()],
             crowd_poses: HashMap::new(),
             crowd_people: HashMap::new(),
             crowd_bank: HashMap::new(),
             omm: HashMap::new(),
             bank_pool: BankPool::default(),
-            pt_debug: match std::env::var("SOR_RT_VIEW").as_deref() {
+            pt_debug: match sor_fast::env::var("SOR_RT_VIEW").as_deref() {
                 Ok("pt_noisy") => 1,
                 Ok("pt_albedo") => 2,
                 Ok("pt_normal") => 3,
@@ -1885,9 +1981,7 @@ impl GameRt {
                 gpu.destroy_buffer(b);
             }
         }
-        if let Some(i) = self.maps.image.take() {
-            gpu.destroy_image(i);
-        }
+        self.maps.gpu.destroy(gpu);
         if let Some(p) = self.pt.take() {
             p.view.destroy(gpu);
             for b in [p.pre_frame_buf, p.comp_buf, p.model_vbuf] {
@@ -1897,9 +1991,7 @@ impl GameRt {
                 gpu.destroy_image(i);
             }
         }
-        if let Some(i) = self.albedo.image.take() {
-            gpu.destroy_image(i);
-        }
+        self.albedo.destroy(gpu);
         for b in [self.pre_frame_buf, self.pre_draw_buf, self.model_vbuf, self.model_ibuf, self.comp_buf] {
             gpu.destroy_buffer(b);
         }
@@ -1962,6 +2054,15 @@ impl GameRt {
         super::relight::find(self.dynl.lights().area)
     }
 
+    /// Whether level pieces and rigid props stop the sun. The faithful
+    /// style leaves them out where the level keeps the game's stored light,
+    /// which has their shadows in it. Under real lights that light is gone,
+    /// and without them the sun shines through every wall and roof.
+    fn all_cast(&self) -> (bool, bool) {
+        let real = self.relight.is_some();
+        (self.tuning.level_shadows || real, self.tuning.prop_shadows || real)
+    }
+
     /// Average GPU ms per phase ([`PHASES`], 0 for a phase that did not
     /// run) since the last call, with `SOR_RT_GPU_TIMES=1` and the backend's
     /// timers on. Takes the backend's times ([`RtGpu::take_times`]), so
@@ -2004,7 +2105,7 @@ impl GameRt {
                 // tracing finds there (shade / sunlit 0.54 against 0.53);
                 // 0.75 left shade at a fifth, dark and oversaturated after
                 // tone mapping (`SOR_RT_SHADE=old`; `SOR_RT_FULL_SUN=x`).
-                sun_share: match std::env::var("SOR_RT_FULL_SUN").ok().and_then(|v| v.parse().ok()) {
+                sun_share: match sor_fast::env::var("SOR_RT_FULL_SUN").ok().and_then(|v| v.parse().ok()) {
                     Some(v) => v,
                     None if shade_old() => b.sun_share.max(0.75),
                     None => 0.4,
@@ -2031,6 +2132,26 @@ impl GameRt {
     /// frame before), or a game frame (None).
     pub fn set_between(&mut self, alpha: Option<f32>) {
         self.between = alpha;
+    }
+
+    /// An in-between frame placed by the game run ahead
+    /// (`sor_render::Heading`): its joints lie on no line between the last
+    /// two game frames, so its draws are skinned.
+    pub fn set_placed(&mut self, placed: bool) {
+        self.placed = placed;
+    }
+
+    /// In-between frames keep the bounced light the game frame before them
+    /// traced. When that one went untraced, one of them has to trace it.
+    pub fn set_light_due(&mut self, due: bool) {
+        self.light_due = due;
+    }
+
+    /// Forgets the last two game frames' skinned draws: a game frame went
+    /// untraced (a hidden one, `sor_render` unseen-light), so the next
+    /// in-betweens skin their draws instead of blending stale ones.
+    pub fn forget_game_skins(&mut self) {
+        self.game_sk = Default::default();
     }
 
     /// The area this frame shows, as a count of area loads
@@ -2191,11 +2312,31 @@ impl GameRt {
 
     /// A model mesh the renderer received (each once).
     pub fn add_model_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
+        let crowd = key.generation == SPECTATOR_GEN || crate::street::is_street(key);
+        // The crowds' meshes come again now and then, the same (for replays).
+        if crowd && super::skin::share_corners_on() && self.models.get(&key).is_some_and(|g| g.mesh == *mesh) {
+            return;
+        }
         let tris = reference::strip_indices_continuous(mesh);
         let indices: Vec<u32> = tris.iter().flatten().copied().collect();
-        self.models.insert(key, std::sync::Arc::new(ModelGeo { mesh: mesh.clone(), tris, shape: omm_shape(mesh, &indices), indices }));
+        // (Only the crowds, and detailed models in `prepare_model_mesh`:
+        // cloth comes anew every tick, and its count of different corners
+        // could change under the motion vectors.)
+        let tight = (crowd && super::skin::share_corners_on()).then(|| super::skin::shared_corners(&mesh.vertices, &indices));
+        self.models.insert(key, std::sync::Arc::new(ModelGeo { mesh: mesh.clone(), tris, shape: omm_shape(mesh, &indices), indices, reach: Default::default(), tight }));
         // The key's vertices may have changed: its skinned draws go.
         self.skin_cache.retain(|_, e| e.2 != key);
+    }
+
+    /// [`Self::add_model_mesh`] with the work done beforehand. False: a
+    /// crowd's mesh, which is prepared another way.
+    pub fn add_prepared_model(&mut self, key: MeshKey, p: PreparedModel) -> bool {
+        if key.generation == SPECTATOR_GEN || crate::street::is_street(key) {
+            return false;
+        }
+        self.models.insert(key, p.0);
+        self.skin_cache.retain(|_, e| e.2 != key);
+        true
     }
 
     /// Skins on the GPU, or on the CPU (`SOR_RT_GPU_SKIN` sets the start).
@@ -2269,11 +2410,45 @@ impl GameRt {
         if crate::candles::holder(id) == Some(true) {
             p.0.dense = p.0.mostly_solid();
         }
+        if p.0.layer.is_some() {
+            self.brought.push((id, self.stats.frames));
+        }
         self.textures.entry(id).or_insert(p.0);
+        self.saw(id);
     }
 
     pub fn has_texture(&self, id: u64) -> bool {
-        self.textures.contains_key(&id)
+        self.saw(id)
+    }
+
+    /// Texture `id` is asked for in this visit; false: it is not here.
+    fn saw(&self, id: u64) -> bool {
+        let t = self.textures.get(&id);
+        if let Some(t) = t {
+            t.seen.store(self.visit, std::sync::atomic::Ordering::Relaxed);
+        }
+        t.is_some()
+    }
+
+    /// Another area (a count of changes) is on screen from now on.
+    pub fn set_visit(&mut self, visit: u64) {
+        self.visit = visit;
+    }
+
+    /// Takes out the copies of textures not asked for since
+    /// [`Self::set_visit`] and not `kept`; one that is drawn again is added
+    /// again.
+    pub fn forget_textures(&mut self, kept: impl Fn(u64) -> bool) -> OldTextures {
+        let visit = self.visit;
+        let old: Vec<u64> = self.textures.iter().filter(|(id, t)| t.seen.load(std::sync::atomic::Ordering::Relaxed) < visit && !kept(**id)).map(|(id, _)| *id).collect();
+        OldTextures(old.iter().filter_map(|id| self.textures.remove(id)).collect())
+    }
+
+    /// Bytes of the textures' copies and of the pack maps' (for the memory
+    /// log).
+    pub fn texture_memory(&self) -> [usize; 2] {
+        let one = |t: &TexInfo| t.rgba.len() + t.full.len() + t.layer.as_ref().map_or(0, Vec::len);
+        [self.textures.values().map(one).sum(), self.maps.layers.iter().flatten().map(Vec::len).sum()]
     }
 
     /// True when texture `id`'s pack maps have not been looked for yet
@@ -2305,7 +2480,7 @@ impl GameRt {
             Some(p) => {
                 let kinds = p.kinds.clone();
                 let info = self.maps.place(p)?;
-                if std::env::var_os("SOR_RENDER_STATS").is_some() {
+                if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
                     eprintln!("ray tracing: texture {id:016x} uses pack maps {}", kinds.join(", "));
                 }
                 Some(info)
@@ -2321,9 +2496,21 @@ impl GameRt {
     /// pack maps and the lists of people, windows and the like go by.
     pub fn stands_for(&mut self, variant: u64, original: u64) {
         let game = self.game_id(original);
+        self.saw(variant);
         if game != variant {
             self.originals.insert(variant, game);
         }
+    }
+
+    /// `variant` is the modern sky drawn for the painted one `original`.
+    pub fn stands_for_sky(&mut self, variant: u64, original: u64) {
+        self.stands_for(variant, original);
+        self.skies.insert(self.game_id(original));
+    }
+
+    /// The painted skies are drawn again.
+    pub fn forget_skies(&mut self) {
+        self.skies.clear();
     }
 
     /// The game's own id of a drawn texture.
@@ -2595,7 +2782,7 @@ impl GameRt {
             let skey = if count >= 3 { hash64(&[mesh_word(key), g as u64, 0x5747]) } else { 0 };
             if skey != 0 && !overlay {
                 let indices: Vec<u32> = (0..verts.len() as u32).collect();
-                if std::env::var("SOR_RT_DEBUG").as_deref() == Ok("2") {
+                if sor_fast::env::var("SOR_RT_DEBUG").as_deref() == Ok("2") {
                     eprintln!("rt debug2: level {:#x} group {g}: {}", mesh_word(key), tri_report(&|i| verts[i as usize].pos, &indices, 2000.0));
                 }
                 self.scene.add_static(
@@ -2805,7 +2992,8 @@ impl GameRt {
         });
         // An area with real lights: only those (and its fires).
         let room = self.room_now();
-        if room.map(|a| (a.area, a.sun)) != self.relight.map(|a| (a.area, a.sun)) {
+        let which = |a: super::relight::AreaLight| (a.area, a.sun, a.lamps.as_ptr());
+        if room.map(which) != self.relight.map(which) {
             self.settings_changed = true;
             self.reset_history = true;
         }
@@ -2816,7 +3004,7 @@ impl GameRt {
             lights = self.room_lights(&a, eye);
             ambient = a.ambient;
         }
-        if std::env::var("SOR_RT_LIGHT_LOG").is_ok_and(|v| v == "1") {
+        if sor_fast::env::var("SOR_RT_LIGHT_LOG").is_ok_and(|v| v == "1") {
             let l: Vec<String> = lights
                 .iter()
                 .map(|l| match l.kind {
@@ -2835,6 +3023,8 @@ impl GameRt {
             Collected::Water(_) => None,
         }));
         if gen.is_some() && gen != self.generation {
+            self.maps.gpu.new_area(self.stats.frames + 1);
+            self.albedo.new_area(self.stats.frames + 1);
             if self.generation.is_some() {
                 eprintln!("ray tracing: another area, the scene and its history start again");
                 self.scene.clear();
@@ -2882,11 +3072,12 @@ impl GameRt {
             ..Default::default()
         };
         self.maps.frame = st.frames;
-        self.albedo.frame = st.frames;
+        self.maps.gpu.begin_frame(st.frames);
+        self.albedo.begin_frame(st.frames);
         // Environment reads are slow on Windows (a lock and a system
         // call each): once per frame, not per draw.
-        let debug = std::env::var_os("SOR_RT_DEBUG").is_some();
-        let debug2 = std::env::var("SOR_RT_DEBUG").as_deref() == Ok("2");
+        let debug = sor_fast::env::var_os("SOR_RT_DEBUG").is_some();
+        let debug2 = sor_fast::env::var("SOR_RT_DEBUG").as_deref() == Ok("2");
         let fill_on = game_fill_on();
         // (The debug lines read the vertices.)
         let gpu_skin = self.gskin_on && !debug && self.gskin.ready(gpu);
@@ -2916,11 +3107,15 @@ impl GameRt {
         // crowd): done up front on several threads, used in order below.
         // With real lights the hybrid picture has the same light divided out.
         let room = self.relight;
+        let (level_casts, props_cast) = self.all_cast();
         let fill = (pt && fill_on) || room.is_some();
         let mut lap = t0;
         cpu_part(0, &mut lap);
         // Crowd people traced as shared bank poses (not skinned here).
         let crowd_mode = crowd_rt();
+        // The arena's 3D spectators, under the level's real lights like
+        // everyone in it: in the prepass, not in the rays.
+        let spectators = crowd_mode == CROWD_RT_FULL || (room.is_some() && gpu_skin && super::relight::new_sources());
         let people = std::mem::take(&mut self.crowd_people);
         let poses = std::mem::take(&mut self.crowd_poses);
         let crowd_hint = |d: &ModelDraw| -> Option<(u64, Mat4)> {
@@ -2931,8 +3126,10 @@ impl GameRt {
             poses.get(&pose).filter(|j| j.len() == d.joints.len())?;
             Some((pose, place))
         };
+        // People outside the picture who are not in the rays are left out.
+        let edges = (gpu_skin && super::bounds::on()).then(|| super::bounds::Edges::of(&pfw, size));
         let mut bank_calls: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let mut covered = std::collections::HashSet::with_capacity(self.covered.len());
+        let mut covered = sor_fast::HashSet::with_capacity(self.covered.len());
         let mut skinned = if gpu_skin {
             Vec::new()
         } else {
@@ -2946,7 +3143,7 @@ impl GameRt {
                 .filter(|d| !(matches!(d.program, ModelProgram::LightMap | ModelProgram::LightMapClipped | ModelProgram::Effect(_)) || d.material.alpha_fail))
                 // Detailed crowd spectators (mesh generation 0xc20d_c20d):
                 // only with "Crowd in ray tracing" Full (crowd thread).
-                .filter(|d| crowd_mode == CROWD_RT_FULL || d.mesh.generation != 0xc20d_c20d)
+                .filter(|d| spectators || d.mesh.generation != SPECTATOR_GEN)
                 .filter_map(|d| self.models.get(&d.mesh).filter(|g| !g.tris.is_empty()).map(|g| (d, g)))
                 .collect();
             // Draws skinned last frame with the same inputs come from the
@@ -2969,7 +3166,7 @@ impl GameRt {
             // lerps the joints, so a draw's skinned vertices are the lerp of
             // the last two game frames' (`lerp_skinned`).
             let reuse = between_reuse_on();
-            let between = self.between.filter(|_| reuse);
+            let between = self.between.filter(|_| reuse && !self.placed);
             let mut occ_seen: HashMap<u64, u32> = HashMap::new();
             let mut game_now: HashMap<(u64, u32), std::sync::Arc<Skinned>> = HashMap::new();
             let mut gk_of: Vec<Option<(u64, u32)>> = Vec::new();
@@ -3053,7 +3250,7 @@ impl GameRt {
                 for ((i, _, _), s) in lerps.iter().zip(lerped) {
                     out[*i] = Some(std::sync::Arc::new(s));
                 }
-            } else if reuse {
+            } else if reuse && self.between.is_none() {
                 // A game frame: its skinned draws for the in-betweens after it.
                 for (gk, s) in gk_of.iter().zip(&out) {
                     if let (Some(gk), Some(s)) = (gk, s) {
@@ -3099,7 +3296,7 @@ impl GameRt {
                     // rays: rigid props (gates, doors, ceilings drawn as
                     // models) would black out characters indoors, as the
                     // game's character light ignores them.
-                    let casts = self.tuning.prop_shadows || set.draws.iter().any(|d| d.joints.len() > 1);
+                    let casts = props_cast || set.draws.iter().any(|d| d.joints.len() > 1);
                     // The path tracer shadows with everything.
                     let model_mask = if casts || pt { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
                     let thing = set.draws.iter().all(|d| d.joints.len() <= super::people::THING_JOINTS);
@@ -3117,10 +3314,10 @@ impl GameRt {
                         // Out of the picture: traced only. They come in one
                         // set, so each says for itself whether it casts.
                         let unseen = d.part.part & crate::items::MODEL_UNSEEN != 0;
-                        let model_mask = if !unseen || pt || self.tuning.prop_shadows || d.joints.len() > 1 { model_mask } else { MASK_ALL & !MASK_SHADOW };
+                        let model_mask = if !unseen || pt || props_cast || d.joints.len() > 1 { model_mask } else { MASK_ALL & !MASK_SHADOW };
                         // As the skinning jobs above: spectators only with
                         // the crowd in ray tracing Full.
-                        if crowd_mode != CROWD_RT_FULL && d.mesh.generation == 0xc20d_c20d {
+                        if !spectators && d.mesh.generation == SPECTATOR_GEN {
                             continue;
                         }
                         // Alpha-blended parts with an alpha test (hair, fringes)
@@ -3263,19 +3460,27 @@ impl GameRt {
                             *seen += 1;
                             (key, occ)
                         });
-                        let placed = (gpu_skin && opaque_blend).then(|| {
-                            let mesh: std::sync::Arc<dyn super::skin::SkinMesh> = std::sync::Arc::<ModelGeo>::clone(geo);
-                            self.gskin.draw(d, &mesh, fill, motion)
-                        });
                         // Hundreds of street people: lit like everyone, but
                         // not in the rays (as the flat ones they replace).
-                        if opaque_blend && !crate::street::is_street(d.mesh) {
+                        let bystander = crate::street::is_street(d.mesh) || (d.mesh.generation == SPECTATOR_GEN && crowd_mode != CROWD_RT_FULL);
+                        // Not in the picture and not in the rays: no work.
+                        if let Some(edges) = &edges {
+                            if bystander && d.program != ModelProgram::World && geo.reach.get_or_init(|| super::bounds::Reach::of(&geo.mesh.vertices)).outside(&d.joints, edges) {
+                                st.unseen += 1;
+                                continue;
+                            }
+                        }
+                        let placed = (gpu_skin && opaque_blend).then(|| {
+                            let mesh: std::sync::Arc<dyn super::skin::SkinMesh> = std::sync::Arc::<ModelGeo>::clone(geo);
+                            self.gskin.draw(d, &mesh, fill, motion, !bystander)
+                        });
+                        if opaque_blend && !bystander {
                             let key = hash64(&[d.part.instance as u64, d.part.seen().part as u64, mesh_word(d.mesh), 0x4d4f]);
                             let opaque = self.tuning.force_opaque || cutout_free;
                             let micromap = if opaque { None } else { self.micromap_for(gpu, hash64(&[mesh_word(d.mesh), d.part.seen().part as u64]), geo.shape, tex, &|| skin_model(d, geo).0, indices) };
                             let _t = PartTimer::start(5);
                             if let Some(p) = placed {
-                                self.scene.set_dynamic_placed(key, &p, opaque, micromap);
+                                self.scene.set_dynamic_placed(key, d.part.instance as u64, &p, opaque, micromap);
                             } else if one_copy {
                                 let sv: std::sync::Arc<dyn super::scene::SharedVertices> = std::sync::Arc::<Skinned>::clone(&sk);
                                 let si: std::sync::Arc<dyn super::scene::SharedIndices> = std::sync::Arc::<ModelGeo>::clone(geo);
@@ -3505,7 +3710,7 @@ impl GameRt {
                                 continue;
                             }
                             let (pid, rough, metal) = self.material(tex, true, false);
-                            let mask = if self.tuning.level_shadows || pt { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
+                            let mask = if level_casts || pt { MASK_ALL } else { MASK_ALL & !MASK_SHADOW };
                             let mut pad = if pt { self.pt_pad(tex, true) } else { [0.0; 40] };
                             if let Some(id) = tex.filter(|_| m.repeat && !unseen) {
                                 self.ground_pad(id, false, &mut pad);
@@ -3520,6 +3725,9 @@ impl GameRt {
                             // People that are part of the level, under real
                             // lights ([`people`]).
                             let game_tex = tex.map(|t| self.game_id(t));
+                            if game_tex.is_some_and(|t| self.skies.contains(&t) || room.is_some_and(|a| a.backdrop.contains(&t))) {
+                                continue;
+                            }
                             let figure = room.and(game_tex).and_then(super::people::figure);
                             // A flat card would only shade itself and the
                             // row behind it: rays pass it by.
@@ -3671,6 +3879,7 @@ impl GameRt {
             st,
             pt_model_verts,
             point_lights,
+            every_light: std::mem::take(&mut self.dynl.every),
         })
     }
 
@@ -3758,6 +3967,7 @@ impl GameRt {
         let sst = self.scene.stats();
         st.instances = sst.instances;
         st.joined = sst.joined;
+        st.whole = sst.whole;
         st.blas_builds = sst.blas_builds;
         st.blas_updates = sst.blas_updates;
         st.materials = self.materials.len() as u32;
@@ -3884,7 +4094,7 @@ impl GameRt {
         // Skin as skin (F1 Skin scattering on, `SOR_RT_SKIN=0` off): where
         // a material pack marks skin (`_sss`), the composite's highlights
         // and reflections treat it as a rough dielectric, never as metal.
-        if crate::rt::pt::skin_sss() > 0 && !std::env::var("SOR_RT_SKIN").is_ok_and(|v| v == "0") {
+        if crate::rt::pt::skin_sss() > 0 && !sor_fast::env::var("SOR_RT_SKIN").is_ok_and(|v| v == "0") {
             flags |= 16;
         }
         if raster_materials() {
@@ -3892,7 +4102,7 @@ impl GameRt {
         }
         // Skin scattering (F1 Skin scattering On / Strong; `SOR_RT_SSS=0`
         // off): soft warm shadow edges on skin a material pack marks.
-        if flags & 16 != 0 && !std::env::var("SOR_RT_SSS").is_ok_and(|v| v == "0") {
+        if flags & 16 != 0 && !sor_fast::env::var("SOR_RT_SSS").is_ok_and(|v| v == "0") {
             flags |= 128;
             if crate::rt::pt::skin_sss() >= 2 {
                 flags |= 256;
@@ -3900,7 +4110,7 @@ impl GameRt {
         }
         // `SOR_RT_GI_TINT=old`: bounce light as a ratio per colour channel
         // (washed rooms purple; now luminance plus a mild tint).
-        if std::env::var("SOR_RT_GI_TINT").is_ok_and(|v| v == "old") {
+        if sor_fast::env::var("SOR_RT_GI_TINT").is_ok_and(|v| v == "old") {
             flags |= 64;
         }
         // Full style: characters in shade keep the sky's share (flag 512).
@@ -4020,65 +4230,32 @@ impl GameRt {
     /// colour), marking it used this frame.
     fn albedo_slot(&mut self, tex: Option<u64>) -> f32 {
         let Some(id) = tex.filter(|id| self.textures.contains_key(id)) else { return -1.0 };
-        let a = &mut self.albedo;
-        if let Some(&slot) = a.slot_of.get(&id) {
-            a.last_used[slot as usize] = a.frame;
-            return slot as f32;
-        }
-        let max = albedo_slots();
-        let slot = if (a.ids.len() as u32) < max {
-            a.ids.push(id);
-            a.last_used.push(a.frame);
-            a.ids.len() as u32 - 1
-        } else {
-            let (k, &last) = a.last_used.iter().enumerate().min_by_key(|(_, &f)| f).expect("slots exist");
-            if last >= a.frame {
-                if !a.full_warned {
-                    eprintln!("path tracing: more than {max} textures in one frame; the rest use their mean colour");
-                    a.full_warned = true;
-                }
-                return -1.0;
-            }
-            a.slot_of.remove(&a.ids[k]);
-            a.ids[k] = id;
-            a.last_used[k] = a.frame;
-            k as u32
-        };
-        a.slot_of.insert(id, slot);
-        a.dirty.push(slot);
-        slot as f32
+        self.albedo.slot(id).map_or(-1.0, |s| s as f32)
     }
 
-    /// Brings the albedo array up to date (remade with every layer when it
-    /// grew) and returns it.
+    /// Brings the albedo array up to date and returns it.
     fn sync_albedo(&mut self, gpu: &mut dyn RtGpu) -> Image {
-        let a = &mut self.albedo;
-        let want = grown(a.ids.len() as u32, albedo_slots());
-        if a.image.is_none() || a.image_cap < want {
-            if let Some(old) = a.image.take() {
-                gpu.destroy_image(old);
-            }
-            let desc = ImageDesc {
-                label: "pt albedo layers",
-                width: layer_side(),
-                height: layer_side(),
-                layers: want,
-                format: Format::Rgba8Unorm,
-                usage: ImageUsage { sampled: true, ..Default::default() },
-            };
-            a.image = Some(gpu.create_image_mips(&desc, LAYER_MIPS));
-            a.image_cap = want;
-            a.dirty = (0..a.ids.len() as u32).collect();
-        }
-        let image = a.image.expect("made above");
-        a.dirty.sort_unstable();
-        a.dirty.dedup();
         let side = layer_side();
-        let todo: Vec<(u32, &TexInfo)> = a.dirty.drain(..).filter_map(|slot| Some((slot, self.textures.get(&a.ids[slot as usize])?))).collect();
+        let (image, mut todo) = self.albedo.sync(gpu, side, LAYER_MIPS);
+        // Those a worker made are only sent.
+        todo.retain(|&(slot, id)| {
+            let Some(chain) = self.textures.get_mut(&id).and_then(|t| t.layer.take()) else { return true };
+            write_chain(gpu, image, slot, side, &chain);
+            false
+        });
+        let now = self.stats.frames;
+        self.brought.retain(|&(id, at)| {
+            let keep = now < at + 120;
+            if let (false, Some(t)) = (keep, self.textures.get_mut(&id)) {
+                t.layer = None;
+            }
+            keep
+        });
+        let todo: Vec<(u32, &TexInfo)> = todo.into_iter().filter_map(|(slot, id)| Some((slot, self.textures.get(&id)?))).collect();
         // After a load there are many at once: made side by side, a few at a
         // time (each is over a megabyte).
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
-        let make = &|t: &TexInfo| with_mips(stretch(t.full_w.max(1) as usize, t.full_h.max(1) as usize, &t.full, side), side, false);
+        let make = &|t: &TexInfo| t.albedo_layer();
         for some in todo.chunks(threads) {
             let made: Vec<Vec<u8>> = if let [(_, t)] = some {
                 vec![make(t)]
@@ -4193,6 +4370,11 @@ impl GameRt {
                     gpu.raster_pipeline_writes(&RasterDesc { label: "pt prepass blend", fs: "fs_pt_blend", depth: at(false), ..pre }, &[keep, keep, TargetWrite::Blend, keep, keep]);
                 let solid_pipeline =
                     gpu.raster_pipeline_writes(&RasterDesc { label: "pt prepass solid", fs: "fs_pt_solid", depth: at(true), ..pre }, &[all, all, TargetWrite::Blend, all, all]);
+                // The level: its depth first, then its surfaces where that is
+                // theirs (`fs_pt_depth`).
+                let exact = |compare, write| Some(DepthState { format: Format::Depth32Float, compare, write });
+                let level_depth = gpu.raster_pipeline_writes(&RasterDesc { label: "pt prepass level depth", fs: "fs_pt_depth", depth: exact(Compare::Greater, true), ..pre }, &[keep; 5]);
+                let level_pipeline = gpu.raster_pipeline(&RasterDesc { label: "pt prepass level", depth: exact(Compare::Equal, false), ..pre });
                 let comp_pipeline = gpu.raster_pipeline(&RasterDesc {
                     label: "pt composite",
                     wgsl: &source,
@@ -4209,6 +4391,9 @@ impl GameRt {
                     pre_pipeline,
                     blend_pipeline,
                     solid_pipeline,
+                    level_depth,
+                    level_pipeline,
+                    backward: (buffer(gpu, "pt backward indices", 4, BufferUsage::INDEX), 0),
                     comp_pipeline,
                     pre_frame_buf: buffer(gpu, "pt pre frame", PT_PRE_FRAME_SIZE, BufferUsage::UNIFORM),
                     comp_buf: buffer(gpu, "pt composite", PT_COMP_SIZE, BufferUsage::UNIFORM),
@@ -4249,7 +4434,7 @@ impl GameRt {
             return false;
         }
         let Some(f) = self.collect(gpu, target, &items, true) else { return false };
-        let Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, gpu_skin, bank_calls, model_idx, mut st, pt_model_verts, point_lights, .. } = f;
+        let Frame { mut lap, t0, size, pfw, pfw_raw, wfp, eye, lights, ambient, draws, stage_calls, model_calls, gpu_skin, bank_calls, model_idx, mut st, pt_model_verts, point_lights, every_light, .. } = f;
         // Fires flicker in the path tracer too (F1 "Fire flicker").
         let mut point_lights = point_lights;
         self.pt_fire_lights(&mut point_lights);
@@ -4315,6 +4500,17 @@ impl GameRt {
             }
         }
 
+        {
+            let most = stage_calls.iter().map(|c| c.count).max().unwrap_or(0);
+            let p = self.pt.as_mut().expect("made above");
+            if most > p.backward.1 {
+                let n = most.div_ceil(3).next_power_of_two();
+                gpu.destroy_buffer(p.backward.0);
+                p.backward = (buffer(gpu, "pt backward indices", n as u64 * 12, BufferUsage::INDEX), n * 3);
+                gpu.write_buffer(p.backward.0, 0, bytemuck::cast_slice(&backward_indices(n)));
+            }
+        }
+
         // 1. Acceleration structures.
         gpu.timer("build");
         if gpu_skin {
@@ -4327,12 +4523,14 @@ impl GameRt {
         let sst = self.scene.stats();
         st.instances = sst.instances;
         st.joined = sst.joined;
+        st.whole = sst.whole;
         st.blas_builds = sst.blas_builds;
         st.blas_updates = sst.blas_updates;
         st.materials = self.materials.len() as u32;
 
         let tg = self.targets.as_ref().expect("made by collect");
         let p = self.pt.as_mut().expect("made above");
+        st.ways = p.view.ways().count();
         // 2. Prepass, with the path tracer's extra targets.
         gpu.timer("prepass");
         {
@@ -4350,12 +4548,13 @@ impl GameRt {
                 .map(|slot| [frame, per_draw(slot), maps, sampler, albedo])
                 .collect();
             let mut calls: Vec<Draw> = Vec::with_capacity(binds.len());
+            let mut level: Vec<Draw> = Vec::with_capacity(stage_calls.len());
             // Blended parts go last, in the game's order.
             let mut soft: Vec<Draw> = Vec::new();
             for (k, &StageCall { mesh: key, group: g, skip, count, laid, .. }) in stage_calls.iter().enumerate() {
                 let Some(vbuf) = stage_vbufs[k] else { continue };
                 let grp = &self.stages[&key].groups[g];
-                let to = if laid { &mut soft } else { &mut calls };
+                let to = if laid { &mut soft } else { &mut level };
                 to.push(Draw { binds: &binds[k], vertices: Some((vbuf, (grp.first + skip) as u64 * PT_VERTEX_SIZE)), indices: None, count });
             }
             for (k, &ModelCall { skinned, first, count, blend, .. }) in model_calls.iter().enumerate() {
@@ -4381,7 +4580,20 @@ impl GameRt {
                     });
                 }
             }
-            let mut steps: Vec<(Pipeline, &[Draw])> = vec![(p.pre_pipeline, &calls)];
+            // The level's depth, everyone in front of it, then the level's
+            // surfaces: the last triangle to the first, as of two at one
+            // depth the first is the one seen (`backward_indices`).
+            // `SOR_PT_LEVEL_ONCE=0`: all in one go, as before.
+            let backward: Vec<Draw> = level
+                .iter()
+                .rev()
+                .map(|d| Draw { indices: Some((p.backward.0, (p.backward.1 - d.count) as u64 * 4)), ..d.clone() })
+                .collect();
+            let mut steps: Vec<(Pipeline, &[Draw])> = if p.view.ways().level_once {
+                vec![(p.level_depth, &level), (p.pre_pipeline, &calls), (p.level_pipeline, &backward)]
+            } else {
+                vec![(p.pre_pipeline, &level), (p.pre_pipeline, &calls)]
+            };
             for d in soft.chunks(1) {
                 steps.push((p.solid_pipeline, d));
                 steps.push((p.blend_pipeline, d));
@@ -4402,6 +4614,10 @@ impl GameRt {
         // 3. Path tracing ("pt_di", "pt_gi", "pt_spec"). Every light, in
         // linear colour: the characters' directional lights and the stage's
         // point lights.
+        // An area's real lights: all of them, not those around the player
+        // (`light_grid` lists which reach where).
+        let all_lights = self.relight.is_some() && !every_light.is_empty();
+        let lights = if all_lights { every_light } else { lights };
         let mut all: Vec<RtLight> = lights.iter().chain(point_lights.iter()).copied().collect();
         // (Real lights are linear already.)
         let given = if self.relight.is_some() { lights.len() } else { 0 };
@@ -4428,10 +4644,11 @@ impl GameRt {
                 camera_position: eye,
                 depth_clear: 0.0,
                 lights: &all,
+                all_lights,
                 sky,
                 room: self.relight,
                 reset_history: reset,
-                between: self.between.is_some(),
+                between: self.between.is_some() && !self.light_due,
             },
         );
         step_since("pt-trace", at);
@@ -4665,47 +4882,26 @@ fn tri_report(pos: &dyn Fn(u32) -> [f32; 3], indices: &[u32], long: f32) -> Stri
 }
 
 impl MapStore {
-    fn new(cap: u32) -> Self {
+    fn new() -> Self {
         MapStore {
             by_id: HashMap::new(),
             layers: Vec::new(),
             owners: Vec::new(),
             last_used: Vec::new(),
             frame: 0,
-            image: None,
-            image_cap: 0,
-            dirty: Vec::new(),
-            cap,
+            gpu: layers::Slots::new("rt pack maps", 2, map_slots()),
             full_warned: false,
         }
     }
 
-    /// Brings the GPU array up to date (remade with every layer when the
-    /// store grew) and returns it.
+    /// Brings the GPU array up to date and returns it.
     fn sync(&mut self, gpu: &mut dyn RtGpu) -> Image {
-        if self.image.is_none() || self.image_cap != self.cap {
-            if let Some(old) = self.image.take() {
-                gpu.destroy_image(old);
-            }
-            let desc = ImageDesc {
-                label: "rt pack maps",
-                width: layer_side(),
-                height: layer_side(),
-                layers: self.cap * 2,
-                format: Format::Rgba8Unorm,
-                usage: ImageUsage { sampled: true, ..Default::default() },
-            };
-            self.image = Some(gpu.create_image_mips(&desc, LAYER_MIPS));
-            self.image_cap = self.cap;
-            self.dirty = (0..self.layers.len() as u32).collect();
-        }
-        let image = self.image.expect("made above");
-        self.dirty.sort_unstable();
-        self.dirty.dedup();
-        for slot in self.dirty.drain(..) {
-            let [a, b] = &self.layers[slot as usize];
-            write_chain(gpu, image, slot * 2, layer_side(), a);
-            write_chain(gpu, image, slot * 2 + 1, layer_side(), b);
+        let side = layer_side();
+        let (image, todo) = self.gpu.sync(gpu, side, LAYER_MIPS);
+        for (slot, held) in todo {
+            let [a, b] = &self.layers[held as usize];
+            write_chain(gpu, image, slot * 2, side, a);
+            write_chain(gpu, image, slot * 2 + 1, side, b);
         }
         image
     }
@@ -4732,13 +4928,9 @@ impl MapStore {
             }
         }
         let PreparedMaps { layers: [a, b], bits, roughness, metallic, .. } = p;
-        if !reuse && slot >= self.cap {
-            // The GPU array is remade with every layer at the next sync.
-            self.cap = grown(slot + 1, max);
-        }
-        self.dirty.push(slot);
         if reuse {
             self.layers[slot as usize] = [a, b];
+            self.gpu.changed(slot as u64);
             self.last_used[slot as usize] = self.frame;
         } else {
             self.layers.push([a, b]);
@@ -4764,7 +4956,10 @@ impl MapStore {
         match tex.and_then(|t| self.by_id.get(&t).copied().flatten()) {
             Some(mi) => {
                 self.last_used[mi.slot as usize] = self.frame;
-                [mi.slot as f32, mi.bits as f32, clamp, 0.0]
+                match self.gpu.slot(mi.slot as u64) {
+                    Some(at) => [at as f32, mi.bits as f32, clamp, 0.0],
+                    None => [-1.0, 0.0, clamp, 0.0],
+                }
             }
             None => [-1.0, 0.0, clamp, 0.0],
         }
@@ -4774,7 +4969,7 @@ impl MapStore {
 /// Whether path tracing lights characters with a share of the game's own
 /// character light (`SOR_PT_CHAR_FILL=0` turns it off, for comparisons).
 fn game_fill_on() -> bool {
-    !std::env::var("SOR_PT_CHAR_FILL").is_ok_and(|v| v.trim() == "0")
+    !sor_fast::env::var("SOR_PT_CHAR_FILL").is_ok_and(|v| v.trim() == "0")
 }
 
 /// The game's vertex light per vertex of a model draw, as the PS2 lights
@@ -4887,7 +5082,7 @@ fn omm_count(i: usize) {
 /// `SOR_RENDER_STATS`, read once.
 fn stats_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SOR_RENDER_STATS").is_some())
+    *ON.get_or_init(|| sor_fast::env::var_os("SOR_RENDER_STATS").is_some())
 }
 
 /// The per-draw loop's time (SOR_RENDER_STATS, printed with the CPU
@@ -4931,7 +5126,7 @@ fn cpu_parts_frame() {
     let Ok(mut p) = CPU_PARTS.lock() else { return };
     p.1 += 1;
     if p.1 >= 60 {
-        if std::env::var_os("SOR_RENDER_STATS").is_some() {
+        if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
             let n = p.1 as f64;
             if let Ok(mut d) = DRAW_PARTS.lock() {
                 eprintln!(
@@ -5548,12 +5743,6 @@ mod layer_tests {
     }
 
     #[test]
-    fn arrays_grow_before_they_hold_much() {
-        assert_eq!([0, 8, 9, 32, 33, 192].map(|n| super::grown(n, 192)), [8, 8, 32, 32, 192, 192]);
-        assert_eq!([1, 4].map(|n| super::grown(n, 4)), [4, 4]);
-    }
-
-    #[test]
     fn mips_average_colours_but_not_strand_directions() {
         let side = 64u32;
         let len: usize = (0..LAYER_MIPS).map(|m| ((side >> m) * (side >> m) * 4) as usize).sum();
@@ -5563,5 +5752,147 @@ mod layer_tests {
         assert!(m[(side * side * 4) as usize..].chunks_exact(4).all(|t| t == [50, 7, 9, 40]));
         let m = with_mips(src, side, false);
         assert_eq!(m[(side * side * 4) as usize + 3], 148);
+    }
+}
+
+#[cfg(test)]
+mod quick_tests {
+    //! The quick texel loops against the plain ones they replaced: the same
+    //! bytes.
+    use super::{small_copy, stretch, with_mips, LAYER_MIPS};
+
+    fn plain_with_mips(mut chain: Vec<u8>, side: u32, strands: bool) -> Vec<u8> {
+        let (mut n, mut from) = (side as usize, 0);
+        chain.reserve(n * n * 4 / 2);
+        for _ in 1..LAYER_MIPS {
+            let to = chain.len();
+            for y in 0..n / 2 {
+                for x in 0..n / 2 {
+                    let i = from + (y * 2 * n + x * 2) * 4;
+                    let at = [i, i + 4, i + n * 4, i + n * 4 + 4];
+                    let mut t: [u8; 4] = std::array::from_fn(|c| ((at.iter().map(|&k| chain[k + c] as u32).sum::<u32>() + 2) / 4) as u8);
+                    if strands {
+                        // One of the directions there are, if half have one.
+                        let mut a = at.map(|k| chain[k + 3]);
+                        a.sort_unstable();
+                        t[3] = if a[1] < 255 { a[0] } else { 255 };
+                    }
+                    chain.extend_from_slice(&t);
+                }
+            }
+            from = to;
+            n /= 2;
+        }
+        chain
+    }
+
+    fn plain_stretch(w: usize, h: usize, src: &[u8], side: u32) -> Vec<u8> {
+        let n = side as usize;
+        if (w, h) == (n, n) {
+            return src.to_vec();
+        }
+        // Source texels either side of a layer texel's centre, and the second's
+        // share out of 256.
+        let steps = |len: usize| -> Vec<(usize, usize, u32)> {
+            (0..n)
+                .map(|i| {
+                    let p = (((2 * i + 1) * len * 128) / n) as i64 - 128;
+                    let k = p.max(0) as usize;
+                    let a = (k >> 8).min(len - 1);
+                    (a, (a + 1).min(len - 1), (k & 255) as u32)
+                })
+                .collect()
+        };
+        let (xs, ys) = (steps(w), steps(h));
+        let row = |y: usize| -> Vec<u32> {
+            let r = &src[y * w * 4..(y + 1) * w * 4];
+            xs.iter()
+                .flat_map(|&(a, b, f)| std::array::from_fn::<u32, 4, _>(|c| r[a * 4 + c] as u32 * (256 - f) + r[b * 4 + c] as u32 * f))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(n * n * 4);
+        let mut rows = [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())];
+        for &(a, b, f) in &ys {
+            for (k, y) in [a, b].into_iter().enumerate() {
+                if rows[k].0 != y {
+                    if k == 0 && rows[1].0 == y {
+                        rows.swap(0, 1);
+                    } else {
+                        rows[k] = (y, row(y));
+                    }
+                }
+            }
+            out.extend(rows[0].1.iter().zip(&rows[1].1).map(|(p, q)| ((p * (256 - f) + q * f + (1 << 15)) >> 16) as u8));
+        }
+        out
+    }
+
+    fn plain_small_copy(w: u32, h: u32, rgba: &[u8], max: u32) -> (u32, u32, Vec<u8>) {
+        let ps2_alpha = rgba.chunks_exact(4).all(|p| p[3] <= 0x80);
+        let (ow, oh) = (w.clamp(1, max), h.clamp(1, max));
+        let (w, h) = (w.max(1) as usize, h.max(1) as usize);
+        let mut out = vec![0u8; (ow * oh * 4) as usize];
+        for y in 0..oh as usize {
+            let (y0, y1) = (y * h / oh as usize, ((y + 1) * h).div_ceil(oh as usize).min(h).max(y * h / oh as usize + 1));
+            for x in 0..ow as usize {
+                let (x0, x1) = (x * w / ow as usize, ((x + 1) * w).div_ceil(ow as usize).min(w).max(x * w / ow as usize + 1));
+                let mut s = [0u32; 4];
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let i = (sy * w + sx) * 4;
+                        for (c, sum) in s.iter_mut().enumerate() {
+                            *sum += rgba.get(i + c).copied().unwrap_or(255) as u32;
+                        }
+                    }
+                }
+                let k = ((y1 - y0) * (x1 - x0)).max(1) as u32;
+                let o = (y * ow as usize + x) * 4;
+                for c in 0..4 {
+                    let mut v = s[c] / k;
+                    if c == 3 && ps2_alpha {
+                        v = (v * 2).min(255);
+                    }
+                    out[o + c] = v as u8;
+                }
+            }
+        }
+        (ow, oh, out)
+    }
+
+    fn noise(n: usize, seed: u64, top: u8) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let v = (x >> 24) as u8;
+                if i % 4 == 3 { v.min(top) } else { v }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn same_bytes_as_the_plain_loops() {
+        for (w, h) in [(1u32, 1u32), (2, 2), (1, 7), (7, 1), (5, 3), (64, 64), (256, 128), (300, 200), (33, 600)] {
+            for top in [0x80u8, 255] {
+                let s = noise((w * h * 4) as usize, 77 + (w * h) as u64, top);
+                for max in [8, 64, 512] {
+                    assert_eq!(plain_small_copy(w, h, &s, max), small_copy(w, h, &s, max), "{w}x{h} to {max}");
+                }
+                let short = &s[..s.len() * 2 / 3 / 4 * 4];
+                assert_eq!(plain_small_copy(w, h, short, 64), small_copy(w, h, short, 64), "{w}x{h} short");
+                for side in [64u32, 512] {
+                    if w > side || h > side {
+                        continue;
+                    }
+                    let a = plain_stretch(w as usize, h as usize, &s, side);
+                    assert_eq!(a, stretch(w as usize, h as usize, &s, side), "{w}x{h} to {side}");
+                    for strands in [false, true] {
+                        assert_eq!(plain_with_mips(a.clone(), side, strands), with_mips(a.clone(), side, strands), "{w}x{h} {strands}");
+                    }
+                }
+            }
+        }
     }
 }

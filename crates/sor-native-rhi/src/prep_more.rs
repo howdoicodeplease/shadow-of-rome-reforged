@@ -4,7 +4,7 @@
 //! (`dx12`, `vk`) only record what this hands them.
 
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use sor_native::decal::DecalVertex;
 use sor_native::fx::{FxDraw, FxSet, FxVertex};
@@ -139,7 +139,7 @@ fn blood_tuning() -> ([f32; 7], bool) {
                 }
             }
         }
-        (t, std::env::var("SOR_BLOOD_DEBUG").is_ok_and(|v| v.trim() == "1"))
+        (t, sor_fast::env::var("SOR_BLOOD_DEBUG").is_ok_and(|v| v.trim() == "1"))
     })
 }
 
@@ -305,7 +305,7 @@ impl Prep {
             let all = if d.color_only() { 1 } else { 0 };
             // SOR_FX_RGB_ONLY=old: AFAIL = RGB_ONLY draws (blood splats)
             // wrote depth from every pixel, see-through ones too.
-            let new_rgb = std::env::var_os("SOR_FX_RGB_ONLY").is_none_or(|v| v != "old");
+            let new_rgb = sor_fast::env::var_os("SOR_FX_RGB_ONLY").is_none_or(|v| v != "old");
             let passes: &[(u8, Option<u8>, bool)] = match (d.alpha_rgb_only(), d.depth_on_pass()) {
                 (_, Some(r)) => &[(all, None, false), (3, Some(r), dw)],
                 (Some(r), _) if all == 1 && new_rgb => &[(1, None, false), (3, Some(r), dw)],

@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn black_under_alpha_gets_its_colour_back() {
         let (orig, mut up) = pair(0x0030_5070, 0);
-        let mut maps = [MaterialMap { kind: "height", width: 64, height: 64, texels: (0..64 * 64).map(|i| if i < 64 * 32 { 0x80 } else { 0 }).collect() }];
+        let mut maps = [MaterialMap::new("height", 64, 64, (0..64 * 64).map(|i| if i < 64 * 32 { 0x80 } else { 0 }).collect())];
         assert!(restore(&mut up, 64, 64, &orig, 16, 16, &mut maps));
         assert_eq!(up[60 * 64 + 5], 0x0030_5070, "colour back, alpha kept");
         assert_eq!(up[3 * 64 + 5], 0x8040_4040, "solid part untouched");

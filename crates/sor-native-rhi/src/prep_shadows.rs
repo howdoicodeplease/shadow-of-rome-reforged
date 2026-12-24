@@ -203,7 +203,7 @@ fn light_view(s: &PlanarShadows) -> Option<(M4, [f32; 3], [f32; 3])> {
         [u[2] / side, v[2] / side, -l[2] / deep, 0.0],
         [-u0 / side, -v0 / side, top / deep, 1.0],
     ];
-    if std::env::var_os("SOR_SHADOW_MAP_LOG").is_some() {
+    if sor_fast::env::var_os("SOR_SHADOW_MAP_LOG").is_some() {
         let mut seen: Vec<[f32; 3]> = Vec::new();
         for c in &s.casters {
             if let Some(d) = to_light(&c.flatten, mean) {

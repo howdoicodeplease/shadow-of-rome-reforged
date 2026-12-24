@@ -468,7 +468,7 @@ fn main() {
     if let Some(d) = std::env::var_os("SOR_WIDE_ART") {
         r.set_wide_art(Some(Box::new(sor_mod::wideart::WideArtDir::new(std::path::Path::new(&d), false))));
     }
-    // SOR_LOSE=FRAME:MODE:REASON: leave the area as a loss at FRAME (mode 2 =
+    // SOR_LOSE=FRAME:MODE:REASON[:ARG]: leave the area as a loss at FRAME (mode 2 =
     // the player fell, 13 = failed; REASON picks the Game Over words, 0 =
     // Agrippa's own fall), as the game's scripts do.
     let lose: Option<Vec<u64>> = std::env::var("SOR_LOSE").ok().map(|v| v.split(':').map(|x| x.parse().expect("SOR_LOSE F:MODE:REASON")).collect());
@@ -593,6 +593,11 @@ fn main() {
         if let (Some(l), Some(m)) = (lose.as_deref().filter(|l| l[0] == f), boot.machine()) {
             m.ram.wr(0x4be2f8, l[1] as u8);
             m.ram.wr(0x4be2f9, l[2] as u8);
+            // The fourth number is the event's own argument: the shop
+            // (1 to 8) for mode 5, reason 9 in the market (area 0d1).
+            if let Some(&a) = l.get(3) {
+                m.ram.wr(0x4be2fe, a as u8);
+            }
             let b = m.ram.rd(0x4ea16d);
             m.ram.wr(0x4ea16d, b | 0x08);
             println!("LOSE f{f}: mode {} reason {}", l[1], l[2]);

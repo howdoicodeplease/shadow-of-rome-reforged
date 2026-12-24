@@ -38,7 +38,7 @@
 //! Pieces of different detail next to each other can differ by the coarser
 //! one's tolerance; a short skirt behind their borders closes that.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use crate::items::{MeshKey, StageMesh, StageVertex};
@@ -1523,7 +1523,7 @@ fn cut_at_corners(faces: &mut Vec<Face>) {
     const CELL: f32 = 64.0;
     let cell = |p: V3| p.map(|v| (v / CELL).floor() as i32);
     let mut grid: HashMap<[i32; 3], Vec<(u32, V3)>> = HashMap::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = sor_fast::HashSet::new();
     for c in faces.iter().flat_map(|f| f.c) {
         if seen.insert(c.id) {
             grid.entry(cell(c.pos)).or_default().push((c.id, c.pos));

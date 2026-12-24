@@ -4,7 +4,7 @@
 //! and every sampled texture in wgpu's shader-read state. Nothing here
 //! changes a wgpu texture's state.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_dx12::cmd::{Targets, Use};
@@ -262,7 +262,7 @@ impl Dx12Native {
     /// False when nothing was recorded because a handle or format could
     /// not be had (nothing was drawn).
     pub fn encode_gs(&mut self, batch: &GsBatch) -> bool {
-        self.encode_gs_many(std::slice::from_ref(batch))
+        self.encode_gs_many(std::slice::from_ref(batch), None)
     }
 
     /// [`Dx12Native::encode_gs`] for several groups of one flush (same
@@ -271,8 +271,10 @@ impl Dx12Native {
     /// sampled in another: wgpu left each in the state of the last
     /// hand-over that used it, so the list moves each to what its group
     /// wants and, at the end, back to that state (which wgpu's tracking
-    /// holds).
-    pub fn encode_gs_many(&mut self, batches: &[GsBatch]) -> bool {
+    /// holds). With `enc` the draws go into it, after its hand-overs, and
+    /// to the queue with the rest of the frame (only when textures rest in
+    /// one layout: `layouts_on`).
+    pub fn encode_gs_many(&mut self, batches: &[GsBatch], enc: Option<&mut gpu::CommandEncoder>) -> bool {
         if batches.iter().all(|b| b.passes.iter().all(|p| p.draws.is_empty())) {
             return true;
         }
@@ -435,74 +437,101 @@ impl Dx12Native {
         }
         let mut now = wgpu_state.clone();
         self.flush_uploads();
-        let cl = match self.frames.begin() {
-            Ok(cl) => cl.clone(),
-            Err(e) => {
-                eprintln!("native dx12: {e}");
-                return false;
-            }
+        let own = match enc {
+            Some(_) => None,
+            None => match self.frames.begin() {
+                Ok(cl) => Some(cl.clone()),
+                Err(e) => {
+                    eprintln!("native dx12: {e}");
+                    return false;
+                }
+            },
         };
         let gs = self.gs.as_deref().expect("made above");
         let &(_, _, _, (vi, vo), vlen) = gs.data.as_ref().expect("set above");
         let vbv = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: self.slots[self.cur].arena.buf(vi).address() + vo, SizeInBytes: vlen as u32, StrideInBytes: GS_STRIDE };
         let mut stats = (0u64, 0u64);
-        for (passes, want) in groups.iter().zip(&wants) {
-            for &(k, u) in want {
-                let cur = now.get_mut(&k).expect("noted");
-                if *cur != u {
-                    rhi_dx12::cmd::transition_raw(&cl, &res[&k], *cur, u);
-                    *cur = u;
-                }
-            }
-            for pass in passes {
-                if pass.draws.is_empty() {
-                    continue;
-                }
-                let colors = [(pass.rtv, None)];
-                rhi_dx12::cmd::begin_rendering(
-                    &ctx,
-                    &cl,
-                    &Targets {
-                        color: &colors,
-                        depth: pass.dsv.map(|h| (h, None)),
-                        extent: Extent { width: pass.size[0], height: pass.size[1] },
-                    },
-                );
-                let mut bound = None;
-                for d in &pass.draws {
-                    let Some(p) = gs.pipes.get(&d.key) else { continue };
-                    if bound != Some(d.key) {
-                        p.bind(&cl);
-                        // SAFETY: recording; the view points at a live buffer
-                        // kept until this slot's fence passes.
-                        unsafe { cl.IASetVertexBuffers(0, Some(&[vbv])) };
-                        bound = Some(d.key);
+        let mut rec = |cl: &ID3D12GraphicsCommandList| {
+            for (passes, want) in groups.iter().zip(&wants) {
+                for &(k, u) in want {
+                    let cur = now.get_mut(&k).expect("noted");
+                    if *cur != u {
+                        rhi_dx12::cmd::transition_raw(cl, &res[&k], *cur, u);
+                        *cur = u;
                     }
-                    p.bind_set(&cl, 0, &usets[d.uset].0);
-                    p.bind_set(&cl, 1, &tsets[d.tset].0);
-                    let [x, y, w, h] = d.scissor;
-                    let r = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
-                    // SAFETY: recording with pipeline, tables and targets set.
-                    unsafe {
-                        cl.RSSetScissorRects(&[r]);
-                        cl.OMSetBlendFactor(Some(&[d.constant; 4]));
-                        cl.DrawInstanced(d.count, 1, d.first, 0);
-                    }
-                    stats.0 += 1;
                 }
-                rhi_dx12::cmd::end_rendering(&ctx, &cl);
-                stats.1 += 1;
+                for pass in passes {
+                    if pass.draws.is_empty() {
+                        continue;
+                    }
+                    let colors = [(pass.rtv, None)];
+                    rhi_dx12::cmd::begin_rendering(
+                        &ctx,
+                        cl,
+                        &Targets {
+                            color: &colors,
+                            depth: pass.dsv.map(|h| (h, None)),
+                            extent: Extent { width: pass.size[0], height: pass.size[1] },
+                        },
+                    );
+                    let mut bound = None;
+                    for d in &pass.draws {
+                        let Some(p) = gs.pipes.get(&d.key) else { continue };
+                        if bound != Some(d.key) {
+                            p.bind(cl);
+                            // SAFETY: recording; the view points at a live buffer
+                            // kept until this slot's fence passes.
+                            unsafe { cl.IASetVertexBuffers(0, Some(&[vbv])) };
+                            bound = Some(d.key);
+                        }
+                        p.bind_set(cl, 0, &usets[d.uset].0);
+                        p.bind_set(cl, 1, &tsets[d.tset].0);
+                        let [x, y, w, h] = d.scissor;
+                        let r = RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 };
+                        // SAFETY: recording with pipeline, tables and targets set.
+                        unsafe {
+                            cl.RSSetScissorRects(&[r]);
+                            cl.OMSetBlendFactor(Some(&[d.constant; 4]));
+                            cl.DrawInstanced(d.count, 1, d.first, 0);
+                        }
+                        stats.0 += 1;
+                    }
+                    rhi_dx12::cmd::end_rendering(&ctx, &cl);
+                    stats.1 += 1;
+                }
             }
-        }
-        for (k, u) in &wgpu_state {
-            if now[k] != *u {
-                rhi_dx12::cmd::transition_raw(&cl, &res[k], now[k], *u);
+            for (k, u) in &wgpu_state {
+                if now[k] != *u {
+                    rhi_dx12::cmd::transition_raw(cl, &res[k], now[k], *u);
+                }
             }
+        };
+        if let Some(cl) = &own {
+            rec(cl);
+            if let Err(e) = self.frames.submit() {
+                eprintln!("native dx12: submit: {e}");
+            }
+            self.slots[self.cur].wait = self.frames.last_value();
+        } else if let Some(enc) = enc {
+            // Used by raw handle: alive until the commands finish.
+            for p in batches.iter().flat_map(|b| &b.passes) {
+                enc.keep_alive(p.color.keep_alive());
+                if let Some(z) = p.depth {
+                    enc.keep_alive(z.keep_alive());
+                }
+                for v in p.draws.iter().flat_map(|d| d.views.iter()) {
+                    enc.keep_alive(v.keep_alive());
+                }
+            }
+            enc.record_dx12(|_, cmd| match cmd.list.cast::<ID3D12GraphicsCommandList>() {
+                Ok(cl) => rec(&cl),
+                Err(e) => eprintln!("native dx12: list: {e}"),
+            });
+            let v = self.ext_next;
+            self.ext_next += 1;
+            enc.signal_dx12(self.ext_fence.clone(), v);
+            self.slots[self.cur].ext_wait = v;
         }
-        if let Err(e) = self.frames.submit() {
-            eprintln!("native dx12: submit: {e}");
-        }
-        self.slots[self.cur].wait = self.frames.last_value();
         self.prep.stats.gs_draws += stats.0;
         self.prep.stats.gs_passes += stats.1;
         self.prep.stats.segments += 1;

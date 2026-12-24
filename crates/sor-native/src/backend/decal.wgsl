@@ -163,38 +163,43 @@ fn wobble(p: vec2<f32>) -> vec2<f32> {
 
 const PI: f32 = 3.14159265;
 
-@fragment
-fn fs(i: VOut) -> @location(0) vec4<f32> {
-    // The world point under this pixel (everything that takes derivatives
-    // comes first, while every pixel of the quad still runs).
-    let dims = vec2<i32>(textureDimensions(scene_depth));
-    let pix = clamp(vec2<i32>(i.pos.xy), vec2(0), dims - 1);
-    let d = textureLoad(scene_depth, pix, 0);
-    let g = i.pos.xy / vec2<f32>(dims) * P.view.xy + P.view.zw - P.misc.yz;
-    let zg = d / max(P.misc.x, 1e-20);
-    let hw = P.inv_ws * vec4(g, zg, 1.0);
-    let w = hw.xyz / select(hw.w, 1e-20, abs(hw.w) < 1e-20);
+// The world point on the plane through `w` (unit normal `n`) that the GS
+// screen point `g` looks at. Not taken from the neighbouring pixels' depth:
+// that jumps at every edge, and with it all that is measured by it.
+fn on_plane(g: vec2<f32>, zg: f32, w: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let h = P.inv_ws * vec4(g, zg, 1.0);
+    let ray = h.xyz / select(h.w, 1e-20, abs(h.w) < 1e-20) - P.eye.xyz;
+    let down = dot(ray, n);
+    // Never flatter than about 2 degrees: the point would fly off.
+    let least = 0.03 * length(ray);
+    let d = select(max(down, least), min(down, -least), down < 0.0);
+    return P.eye.xyz + ray * (dot(w - P.eye.xyz, n) / d);
+}
+
+struct Pool {
+    // How much blood (its edge is at EDGE), and how deep it lies.
+    m: f32,
+    deep: f32,
+    // The first splat here (64: none).
+    first: u32,
+    // `Splat::more` of the splats here, weighted by amount.
+    more: vec4<f32>,
+};
+
+// All the splats at a world point as one: their amounts run together (a
+// soft maximum), the rest is their mean.
+fn pool(near: vec2<u32>, w: vec3<f32>, far: f32) -> Pool {
     let p1 = vec4(w, 1.0);
-    let n = P.splats[i.which].h_row.xyz;
-    let dpx = dpdx(w);
-    let dpy = dpdy(w);
-
-    // A pixel's length on the ground, in texels of the splat, and from it
-    // how far the drops are too fine to be told apart. (The shorter side:
-    // the other may reach over the edge of something in front.)
-    let slant = max(abs(dot(n, normalize(P.eye.xyz - w))), 0.04);
-    let print = min(length(dpx), length(dpy)) / slant * length(P.splats[i.which].s_row.xyz) / TEXEL;
-    let far = smoothstep(0.7, 2.2, print);
-
-    // All the splats here as one: their amounts run together (a soft
-    // maximum), the rest is their mean, weighted by amount.
-    let ragged = (wobble(w.xz * 0.45) * 0.6 + wobble(w.xz * 1.3) * 0.3) * TEXEL * (1.0 - far);
-    var first = 64u;
+    var ragged = vec2(0.0);
+    if (far < 1.0) {
+        ragged = (wobble(w.xz * 0.45) * 0.6 + wobble(w.xz * 1.3) * 0.3) * TEXEL * (1.0 - far);
+    }
+    var o: Pool;
+    o.first = 64u;
     var sum = 0.0;
-    var deep = 0.0;
     var mean = vec4(0.0);
     for (var half = 0u; half < 2u; half++) {
-        var bits = i.near[half];
+        var bits = near[half];
         while (bits != 0u) {
             let b = firstTrailingBit(bits);
             bits &= bits - 1u;
@@ -206,39 +211,103 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
             if (uv.x <= c.rect.x || uv.x >= c.rect.y || uv.y <= c.rect.z || uv.y >= c.rect.w || abs(h) >= reach) {
                 continue;
             }
-            first = min(first, j);
+            o.first = min(o.first, j);
             // Nothing at the cell's border, so its square never shows.
             let e = min(min(uv.x - c.rect.x, c.rect.y - uv.x), min(uv.y - c.rect.z, c.rect.w - uv.y));
             let inside = (1.0 - smoothstep(reach * 0.6, reach, abs(h))) * smoothstep(0.5, 2.5, e / TEXEL);
             let a = amount(uv + ragged, c.rect, c.more.w > 0.5, far) * inside;
             let k = a.x * a.x * a.x;
             sum += k;
-            deep += a.y;
+            o.deep += a.y;
             mean += k * vec4(c.more.xyz, 1.0);
         }
     }
-    let m = pow(sum, 1.0 / 3.0);
-    let more = mean / max(mean.w, 1e-9);
-    // Liquid edge: a smooth threshold, one pixel wide whatever the distance.
-    let fw = max(fwidth(m), 1e-4);
-    let thr = 0.33;
-    let edge = smoothstep(thr - fw, thr + fw, m);
-    // Thickness: a thin film at the rim, deeper where the blood is dense
-    // or splats lie together; uneven, as sand and stone take it up.
-    let rim = smoothstep(thr, thr + 0.22, m);
-    let hgt = rim * (1.0 - exp(-deep * 2.6)) * (0.9 + 0.1 * (1.0 - far) * wobble(w.xz * 0.8).x);
+    o.m = pow(sum, 1.0 / 3.0);
+    o.more = mean / max(mean.w, 1e-9);
+    return o;
+}
+
+const EDGE: f32 = 0.33;
+
+// Thickness: a thin film at the rim, deeper where the blood is dense or
+// splats lie together; uneven, as sand and stone take it up.
+fn height(m: f32, deep: f32, w: vec3<f32>, far: f32) -> f32 {
+    let rim = smoothstep(EDGE, EDGE + 0.22, m);
+    return rim * (1.0 - exp(-deep * 2.6)) * (0.9 + 0.1 * (1.0 - far) * wobble(w.xz * 0.8).x);
+}
+
+// What blood of a thickness lets through of the light on the ground under
+// it: a film at the rim, a deep red pool in the middle.
+fn tint_of(thick: f32, wet: f32) -> vec3<f32> {
+    let wet_thin = vec3(0.50, 0.075, 0.055);
+    let wet_thick = vec3(0.24, 0.016, 0.014);
+    let dry_thin = vec3(0.56, 0.36, 0.27);
+    let dry_thick = vec3(0.24, 0.105, 0.075);
+    return mix(mix(dry_thin, dry_thick, thick), mix(wet_thin, wet_thick, thick), wet);
+}
+
+@fragment
+fn fs(i: VOut) -> @location(0) vec4<f32> {
+    // The world point under this pixel (everything that takes derivatives
+    // comes first, while every pixel of the quad still runs).
+    let dims = vec2<i32>(textureDimensions(scene_depth));
+    let pix = clamp(vec2<i32>(i.pos.xy), vec2(0), dims - 1);
+    let d = textureLoad(scene_depth, pix, 0);
+    let step = P.view.xy / vec2<f32>(dims);
+    let g = i.pos.xy * step + P.view.zw - P.misc.yz;
+    let zg = d / max(P.misc.x, 1e-20);
+    let hw = P.inv_ws * vec4(g, zg, 1.0);
+    let w = hw.xyz / select(hw.w, 1e-20, abs(hw.w) < 1e-20);
+    let n = P.splats[i.which].h_row.xyz;
+    var ns = cross(dpdx(w), dpdy(w));
+
+    // A pixel's sides on the ground, and its shorter one in texels of the
+    // splat: from that, how far the drops are too fine to be told apart.
+    let dpx = on_plane(g + vec2(step.x, 0.0), zg, w, n) - w;
+    let dpy = on_plane(g + vec2(0.0, step.y), zg, w, n) - w;
+    let slant = max(abs(dot(n, normalize(P.eye.xyz - w))), 0.04);
+    let print = min(length(dpx), length(dpy)) / slant * length(P.splats[i.which].s_row.xyz) / TEXEL;
+    let far = smoothstep(0.7, 2.2, print);
+
+    let c = pool(i.near, w, far);
+    let more = c.more;
+    let hgt = height(c.m, c.deep, w, far);
     let dhx = dpdx(hgt);
     let dhy = dpdy(hgt);
+    let fw = max(fwidth(c.m), 1e-4);
+
+    // Wet to dry.
+    let dry = smoothstep(P.tune.z, P.tune.w, more.x);
+    let wet = 1.0 - dry;
+
+    // The liquid's edge and colour. Where the edge may cross the pixel it
+    // is looked for at four points in it and those are averaged: along the
+    // ground a pixel is many drops long, and one look per pixel made the
+    // rim jump as the camera moved.
+    var edge = smoothstep(EDGE - fw, EDGE + fw, c.m);
+    var through = mix(vec3(1.0), tint_of(hgt * more.z, wet), edge * more.y);
+    if (abs(c.m - EDGE) < 2.0 * fw + 0.12) {
+        edge = 0.0;
+        through = vec3(0.0);
+        for (var k = 0; k < 8; k++) {
+            // Eight places along either side of the pixel, no two in line.
+            let o = vec2(f32(k) * 0.125 - 0.4375, f32((k * 3 + 1) % 8) * 0.125 - 0.4375);
+            let ws = w + dpx * o.x + dpy * o.y;
+            let q = pool(i.near, ws, far);
+            let e = smoothstep(EDGE - 0.05, EDGE + 0.05, q.m) * 0.125;
+            edge += e;
+            through += mix(vec3(0.125), tint_of(height(q.m, q.deep, ws, far) * more.z, wet) * 0.125, e * 8.0 * more.y);
+        }
+    }
 
     // On a surface that faces the splat.
-    var ns = cross(dpx, dpy);
     let nl = length(ns);
     ns = select(n, ns / nl, nl > 1e-12);
     if (dot(ns, P.eye.xyz - w) < 0.0) {
         ns = -ns;
     }
     let facing = smoothstep(0.35, 0.75, dot(ns, n));
-    let fresh = d > 0.0 && first == i.which;
+    let fresh = d > 0.0 && c.first == i.which;
     let cov = select(0.0, edge * facing * more.y, fresh);
 
     if ((u32(P.eye.w) & 1u) != 0u) {
@@ -249,36 +318,27 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Wet to dry.
-    let dry = smoothstep(P.tune.z, P.tune.w, more.x);
-    let wet = 1.0 - dry;
-    // What the blood lets through of the light on the ground under it:
-    // a film at the rim, a deep red pool in the middle.
-    let wet_thin = vec3(0.50, 0.075, 0.055);
-    let wet_thick = vec3(0.24, 0.016, 0.014);
-    let dry_thin = vec3(0.56, 0.36, 0.27);
-    let dry_thick = vec3(0.24, 0.105, 0.075);
-    let thick = hgt * more.z;
-    let tint = mix(mix(dry_thin, dry_thick, thick), mix(wet_thin, wet_thick, thick), wet);
-    var x = mix(vec3(1.0), tint, cov);
+    var x = mix(vec3(1.0), through, facing);
 
     // Gloss (wet only): the surface's bumps from the pooled thickness
-    // (surface gradient), a sharp highlight of the sun or moon and a sky
+    // (surface gradient), a soft highlight of the sun or moon and a sky
     // sheen at grazing angles, relative to the light the ground already
     // has (so it stays dark in shadow). Drops finer than the pixels have no
-    // bumps of their own: a glint on each rim jumped from drop to drop with
-    // every move of the camera. Their shine is one broad, soft one.
+    // bumps of their own, and no highlight is sharp: glints jumped from
+    // drop to drop with every move of the camera.
     let bump = P.tune2.y * (1.0 - far) * (1.0 - far);
     let r1 = cross(dpy, n);
     let r2 = cross(n, dpx);
     let det = dot(dpx, r1);
-    let grad = sign(det) * (dhx * r1 + dhy * r2) * bump;
+    var grad = sign(det) * (dhx * r1 + dhy * r2) * bump;
+    // Never steep: at the rim of a pinhole single pixels lit up.
+    grad *= min(1.0, 0.25 * abs(det) / max(length(grad), 1e-12));
     var nb = abs(det) * n - grad;
     let nbl = length(nb);
     nb = select(n, nb / nbl, nbl > 1e-12);
     let v = normalize(P.eye.xyz - w);
     let nov = max(dot(nb, v), 0.02);
-    let f_v = 0.02 + 0.98 * pow(1.0 - nov, 5.0);
+    let f_v = 0.02 + 0.98 * pow(1.0 - max(abs(dot(n, v)), 0.02), 5.0);
     var gloss = f_v * P.light_col.w;
     if (P.light.w > 0.0) {
         let l = P.light.xyz;
@@ -287,7 +347,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let hv = normalize(l + v);
         let noh = max(dot(nb, hv), 0.0);
         let voh = max(dot(v, hv), 0.0);
-        let soft = mix(0.14, 0.4, far);
+        let soft = 0.4;
         let a = soft * soft;
         let dd = noh * noh * (a - 1.0) + 1.0;
         let dist = a / (PI * dd * dd);
@@ -295,7 +355,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let spec = dist * fr * 0.25 / max(nol * nov, 0.05) * nol;
         // Relative to the ground's own diffuse light from it (albedo
         // ~0.6, lit at the ground's own angle).
-        gloss += min(spec * PI / (0.6 * ngl), mix(3.0, 0.8, far));
+        gloss += min(spec * PI / (0.6 * ngl), 0.8);
     }
     let core = cov * hgt * hgt;
     x += vec3(gloss * P.tune2.x * wet * core);

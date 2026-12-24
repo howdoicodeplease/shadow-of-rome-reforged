@@ -46,8 +46,8 @@ const MOVE_LEFT: usize = 2;
 const MOVE_RIGHT: usize = 3;
 const DPAD_UP: usize = 21;
 const DPAD_DOWN: usize = 22;
-const DPAD_LEFT: usize = 23;
-const DPAD_RIGHT: usize = 24;
+pub const DPAD_LEFT: usize = 23;
+pub const DPAD_RIGHT: usize = 24;
 
 /// The prompts for the device in use. `in_menu`: a game menu is up, where
 /// the modern layout (`circle_back`) turns Circle into back.
@@ -208,7 +208,7 @@ fn keyboard_terms(c: &Controls) -> sor_machine::pcterms::Terms {
     t.insert("CAMERA".into(), "mouse".into());
     let arrows = [DPAD_UP, DPAD_DOWN, DPAD_LEFT, DPAD_RIGHT]
         .iter()
-        .all(|&i| c.bindings(i).first().and_then(|&b| input_name(b)).is_some_and(|n| ["Up", "Down", "Left", "Right"].contains(&n.as_str())));
+        .all(|&i| c.bindings(i).iter().filter_map(|&b| input_name(b)).any(|n| ["Up", "Down", "Left", "Right"].contains(&n.as_str())));
     let (one, many) = if arrows { ("arrow key", "arrow keys") } else { ("direction key", "direction keys") };
     t.insert("DPAD".into(), one.into());
     t.insert("DPADS".into(), many.into());
@@ -309,7 +309,8 @@ mod tests {
         let t = message_terms(&c, None);
         assert_eq!(t["MOVE"].split('\t').next(), Some("WASD keys"));
         assert_eq!(t["FORWARD"].split('\t').next(), Some("W key"));
-        assert!(t["R1"].starts_with("Left Shift key"), "{}", t["R1"]);
+        assert!(t["R1"].starts_with("Tab key"), "{}", t["R1"]);
+        assert_eq!(t["L2"].split('\t').next(), Some("Left Ctrl key"));
         assert_eq!(t["SELECT"].split('\t').next(), Some("Backspace key"));
         assert_eq!(t["DPADS"], "arrow keys");
         assert_eq!(t["ICON0"], "key");
@@ -318,8 +319,8 @@ mod tests {
         assert_eq!(t["ICON2"], "button");
         assert_eq!(t["ICON3"], "key");
         assert_eq!(t["STEER"], "A or D key");
-        assert_eq!(t["L1R1"], "Q and Left Shift keys");
-        assert_eq!(t["DRIGHT"].split('\t').next(), Some("Right Arrow key"));
+        assert_eq!(t["L1R1"], "Q and Tab keys");
+        assert_eq!(t["DRIGHT"].split('\t').next(), Some("G key"));
     }
 
     #[test]

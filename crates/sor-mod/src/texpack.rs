@@ -119,6 +119,7 @@ impl Plan {
                         }
                         id ^= EDGE_SALT;
                     }
+                    maps.iter_mut().for_each(MaterialMap::compact);
                     Some(Arc::new(Replacement { id, width: w, height: h, texels, maps }))
                 }
                 (Some(Err(e)), _) => {
@@ -135,6 +136,7 @@ impl Plan {
                 if self.edges {
                     crate::edges::fix_maps(&mut maps);
                 }
+                maps.iter_mut().for_each(MaterialMap::compact);
                 (!maps.is_empty()).then(|| {
                     Arc::new(Replacement { id: self.id, width: self.game.0, height: self.game.1, texels: self.game.2.clone(), maps })
                 })
@@ -439,6 +441,7 @@ pub fn encode_png(path: &Path, w: u32, h: u32, texels: &[u32]) -> Result<(), Str
 }
 
 mod ahead;
+mod kept;
 
 /// The packs of all loaded mods, plus the optional dump.
 pub struct TexturePacks {
@@ -449,9 +452,9 @@ pub struct TexturePacks {
     maps: HashMap<u64, Vec<PathBuf>>,
     /// Detailed meshes by the original mesh's hash (later mods win).
     meshes: HashMap<u64, PathBuf>,
-    loaded: HashMap<u64, Option<Arc<Replacement>>>,
+    loaded: kept::Kept<u64>,
     /// Looks' colours by (texture id, look bit), see `look_replace`.
-    look_loaded: HashMap<(u64, u32), Option<Arc<Replacement>>>,
+    look_loaded: kept::Kept<(u64, u32)>,
     dump: Option<Dumper>,
     /// Upscaled-set colour files by id: index 0 enhanced, 1 remastered.
     sets: HashMap<u64, [Option<PathBuf>; 2]>,
@@ -469,6 +472,8 @@ pub struct TexturePacks {
     loader: Option<Loader>,
     /// Reading for areas not reached yet ([`TextureReplacer::prefetch_ahead`]).
     ahead: Option<ahead::Ahead>,
+    /// The textures of its newest list.
+    wanted: HashSet<u64>,
     /// Tests: background or not regardless of [`BACKGROUND`].
     force_background: Option<bool>,
 }
@@ -523,8 +528,9 @@ impl TexturePacks {
             files: colours,
             maps,
             meshes,
-            loaded: HashMap::new(),
-            look_loaded: HashMap::new(),
+            loaded: kept::Kept::new(),
+            look_loaded: kept::Kept::new(),
+            wanted: HashSet::new(),
             dump,
             sets: HashMap::new(),
             set_now: COLOUR_SET.load(Relaxed),
@@ -606,6 +612,12 @@ impl TexturePacks {
     }
 }
 
+/// Kinds listed but not read: no renderer draws with the `albedo` map yet
+/// (4 MB of memory and a file to decode for each texture).
+fn unread(kind: &str) -> bool {
+    kind == "albedo"
+}
+
 /// The material map files beside a colour file (`<stem>_normal.png` and
 /// so on), in [`MAP_KINDS`] order.
 fn material_map_files(colour: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -645,23 +657,32 @@ fn load_files(colour: Option<&Path>, extra: Option<&Vec<PathBuf>>, parallel: boo
     if let Some(c) = colour {
         jobs.push((c, true));
     }
-    jobs.extend(beside.iter().map(|(_, p)| (p.as_path(), false)));
-    jobs.extend(extra.iter().map(|(_, p)| (p.as_path(), false)));
+    jobs.extend(beside.iter().filter(|m| !unread(m.0)).map(|(_, p)| (p.as_path(), false)));
+    jobs.extend(extra.iter().filter(|m| !unread(m.0)).map(|(_, p)| (p.as_path(), false)));
     let mut out = decode_all(&jobs, parallel).into_iter();
     let colour = colour.map(|_| out.next().unwrap_or_else(|| Err("missing".into())));
     let mut maps = Vec::new();
     for (kind, p) in &beside {
+        if unread(kind) {
+            maps.push(MaterialMap::new(kind, 0, 0, Vec::new()));
+            continue;
+        }
         match out.next() {
-            Some(Ok((width, height, texels))) => maps.push(MaterialMap { kind, width, height, texels }),
+            Some(Ok((width, height, texels))) => maps.push(MaterialMap::new(kind, width, height, texels)),
             Some(Err(e)) => eprintln!("mods: texture {}: {e}", p.display()),
             None => {}
         }
     }
     for (kind, p) in &extra {
+        if unread(kind) {
+            maps.retain(|m| m.kind != *kind);
+            maps.push(MaterialMap::new(kind, 0, 0, Vec::new()));
+            continue;
+        }
         match out.next() {
             Some(Ok((width, height, texels))) if width > 0 && height > 0 => {
                 maps.retain(|m| m.kind != *kind);
-                maps.push(MaterialMap { kind, width, height, texels });
+                maps.push(MaterialMap::new(kind, width, height, texels));
             }
             Some(Ok(_)) | None => {}
             Some(Err(e)) => eprintln!("mods: texture {}: {e}", p.display()),
@@ -715,7 +736,7 @@ impl TextureReplacer for TexturePacks {
         // The look that gave this mesh, and its colour for this texture.
         let (_, bit) = Self::look_pick_bit(self.look_meshes.get(&mesh_hash), self.looks_now)?;
         if let Some(r) = self.look_loaded.get(&(t.id, bit)) {
-            return r.clone();
+            return r;
         }
         let path = self.look_colours.get(&t.id).and_then(|v| v.iter().rev().find(|(_, l)| *l == bit)).map(|(p, _)| p.clone());
         let Some(p) = path else {
@@ -731,7 +752,7 @@ impl TextureReplacer for TexturePacks {
         if self.background() && !sync {
             self.take_finished();
             if let Some(r) = self.look_loaded.get(&(t.id, bit)) {
-                return r.clone();
+                return r;
             }
             if self.loader.as_ref().is_some_and(|l| l.look_asked.contains(&(t.id, bit))) {
                 return None;
@@ -769,7 +790,7 @@ impl TextureReplacer for TexturePacks {
         self.sync_choice();
         self.take_finished();
         if let Some(r) = self.loaded.get(&t.id) {
-            return r.clone();
+            return r;
         }
         if let Some(r) = self.take_ahead(t.id) {
             return Some(r);
@@ -782,6 +803,38 @@ impl TextureReplacer for TexturePacks {
         r
     }
 
+    fn replace_ui(&mut self, t: &Texture) -> Option<Arc<Replacement>> {
+        let r = self.replace(t);
+        if r.is_some() {
+            self.loaded.pin(&t.id);
+        }
+        r
+    }
+
+    fn new_area(&mut self) {
+        self.loaded.new_area();
+        self.look_loaded.new_area();
+    }
+
+    fn trim(&mut self) {
+        // One allowance for what is kept and what is read ahead.
+        let cap = ahead::cap();
+        let (mut gone, stays) = self.loaded.trim(cap, &self.wanted);
+        gone.extend(self.look_loaded.trim(0, &HashSet::new()).0);
+        if let Some(a) = &self.ahead {
+            a.set_cap(cap - stays);
+        }
+        if !gone.is_empty() {
+            // Hundreds of MB at times: not on the render thread.
+            let _ = std::thread::Builder::new().name("texture packs freed".into()).spawn(move || drop(gone));
+        }
+    }
+
+    fn held(&mut self) -> [usize; 3] {
+        let ([now, old], [look, old_look]) = (self.loaded.bytes(), self.look_loaded.bytes());
+        [now + look, old + old_look, self.ahead.as_ref().map_or(0, |a| a.held())]
+    }
+
     fn pending(&mut self, id: u64) -> bool {
         self.take_finished();
         self.loader.as_ref().is_some_and(|l| l.asked.contains(&id))
@@ -792,14 +845,14 @@ impl TextureReplacer for TexturePacks {
         if self.background() {
             self.take_finished();
             for t in ts {
-                if !self.loaded.contains_key(&t.id) && self.take_ahead(t.id).is_none() {
+                if !self.loaded.has(&t.id) && self.take_ahead(t.id).is_none() {
                     self.ask(t);
                 }
             }
             return;
         }
         for t in ts {
-            if !self.loaded.contains_key(&t.id) {
+            if !self.loaded.has(&t.id) {
                 self.take_ahead(t.id);
             }
         }
@@ -807,7 +860,7 @@ impl TextureReplacer for TexturePacks {
         let want: Vec<&Texture> = ts
             .iter()
             .copied()
-            .filter(|t| !self.loaded.contains_key(&t.id) && seen.insert(t.id))
+            .filter(|t| !self.loaded.has(&t.id) && seen.insert(t.id))
             .filter(|t| self.colour_for(t.id).is_some() || self.maps.contains_key(&t.id))
             .collect();
         if want.len() < 2 {
@@ -832,17 +885,20 @@ impl TextureReplacer for TexturePacks {
                 .collect();
             hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
-        self.loaded.extend(built);
+        for (id, r) in built {
+            self.loaded.insert(id, r);
+        }
     }
 
     fn prefetch_ahead(&mut self, mut ts: Vec<Texture>) {
         self.sync_choice();
         self.take_finished();
+        self.wanted = ts.iter().map(|t| t.id).collect();
         let mut seen = HashSet::new();
         let mut want = Vec::new();
         for t in &mut ts {
             let asked = self.loader.as_ref().is_some_and(|l| l.asked.contains(&t.id));
-            if asked || self.loaded.contains_key(&t.id) || !seen.insert(t.id) {
+            if asked || self.loaded.has(&t.id) || !seen.insert(t.id) {
                 continue;
             }
             // The texels are moved, not copied: a few hundred textures
@@ -983,6 +1039,35 @@ mod tests {
     }
 
     #[test]
+    fn an_area_seen_again_reads_the_same_again() {
+        let dir = std::env::temp_dir().join(format!("sor-mod-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in 1u32..=2 {
+            encode_png(&dir.join(format!("{id:016x}.png")), 2, 1, &[0x8000_0000 | id, 0x4000_0100 | id]).unwrap();
+            for (k, v) in [("normal", 0x40ff_8081), ("roughness", 0xff12_1212), ("albedo", 0xff00_0001)] {
+                encode_png(&dir.join(format!("{id:016x}_{k}.png")), 1, 1, &[v]).unwrap();
+            }
+        }
+        let mut files = Vec::new();
+        scan(&dir, &mut files);
+        let mut p = TexturePacks::new(files, None);
+        p.force_background = Some(false);
+        let tex = |id| Texture { id, width: 1, height: 1, texels: vec![0x8012_3456], tex0: Tex0(0) };
+        let first = p.replace(&tex(1)).unwrap();
+        // The normal map whole, the grey one a byte a texel, the one nobody
+        // draws with not at all.
+        let m: Vec<_> = first.maps.iter().map(|m| (m.kind, m.rgba().into_owned(), m.bytes())).collect();
+        assert_eq!(m, [("normal", vec![0x80ff_8081], 4), ("roughness", vec![0xff12_1212], 1), ("albedo", vec![], 0)]);
+        p.replace_ui(&tex(2)).unwrap();
+        p.new_area();
+        p.loaded.trim(0, &HashSet::new());
+        assert!(!p.loaded.has(&1) && p.loaded.has(&2), "the menu's stays");
+        assert_eq!(p.replace(&tex(1)).unwrap(), first);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn background_loading_gives_the_same_a_moment_later() {
         let dir = std::env::temp_dir().join(format!("sor-mod-bg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1005,7 +1090,7 @@ mod tests {
         let t = tex(2);
         assert!(bg.replace(&t).is_none(), "nothing yet: the game's own texture is drawn");
         // (Such small files may be read already here and below.)
-        assert!(bg.pending(2) || bg.loaded.contains_key(&2));
+        assert!(bg.pending(2) || bg.loaded.has(&2));
         assert!(bg.replace(&tex(77)).is_none());
         assert!(!bg.pending(77), "no pack file: nothing to wait for");
         let r = loop {
@@ -1021,7 +1106,7 @@ mod tests {
         assert_eq!((r.id, r.width, &r.texels, r.maps.len()), (w.id, w.width, &w.texels, w.maps.len()));
         let refs = [tex(3), tex(4)];
         bg.prefetch(&refs.iter().collect::<Vec<_>>());
-        assert!([3, 4].iter().all(|id| bg.pending(*id) || bg.loaded.contains_key(id)));
+        assert!([3, 4].iter().all(|id| bg.pending(*id) || bg.loaded.has(id)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1155,7 +1240,7 @@ mod tests {
         let tex = |id: u64| Texture { id, width: 1, height: 1, texels: vec![0x8012_3456], tex0: Tex0(0) };
         let r = packs.replace(&tex(0xabc)).unwrap();
         assert_eq!(r.texels, vec![0x8000_0001, 0x8000_0002]);
-        let kinds: Vec<(&str, u32)> = r.maps.iter().map(|m| (m.kind, m.texels[0] & 0xff)).collect();
+        let kinds: Vec<(&str, u32)> = r.maps.iter().map(|m| (m.kind, m.rgba()[0] & 0xff)).collect();
         assert_eq!(kinds, vec![("normal", 0x11), ("roughness", 0x22), ("sss", 0x23)]);
         // Maps only: the game's own texels, with the maps.
         let r = packs.replace(&tex(0xdef)).unwrap();

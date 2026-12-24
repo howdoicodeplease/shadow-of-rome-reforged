@@ -107,6 +107,11 @@ impl OnlineTest {
         Some(taps.iter().find(|&&(at, held, _)| (at..at + held).contains(&t)).map_or(0, |&(_, _, b)| b))
     }
 
+    /// `SOR_ONLINE_TEST_QUIT` is done: the title comes up.
+    pub fn past_quit(&self) -> bool {
+        self.phase == 2 && self.quit.is_some_and(|q| self.since.elapsed().as_secs_f64() > q + 8.0)
+    }
+
     /// This side's scripted pad for the next tick: walks in a direction
     /// that changes now and then, sometimes attacks.
     pub fn pad(&mut self, mut p: PadInput) -> PadInput {

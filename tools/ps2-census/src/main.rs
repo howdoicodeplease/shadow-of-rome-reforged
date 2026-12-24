@@ -671,6 +671,9 @@ struct Site {
     /// VU1 work its VIF1 data still starts: [kept calls, kept unpacks,
     /// owned calls, owned unpacks] (owned = of an item that is not free).
     vu1: [u64; 4],
+    /// Captured bytes still in the transfers: VIF1 [not owned, owned],
+    /// then GIF (path 3) [not owned, owned].
+    cap: [u64; 4],
     owned_prims: u64,
     skims: u64,
     paths: u8,
@@ -1033,6 +1036,18 @@ fn data_addr(ram: &[u8], tag_addr: u32, len: u32) -> Option<u32> {
     })
 }
 
+/// The mark of an item the capture left out whole, the first time.
+fn mark_skipped(fe: &mut sor_gfx::Frontend, fc: &mut FrameCtx, src: Src, o: sor_native::ownership::Owner) {
+    if fe.native.place(o) {
+        fe.gs.mark_native(o.frame, o.anchor.0);
+        if let Some(t) = sor_native::declared::at_mark_textures(o.frame, o.anchor.0) {
+            fe.gs.resolve_declared(&t.tex0s, t.own_sampler, t.env_tex, &t.regs, t.regs_before);
+        }
+        let c = fe.gs.take_commands();
+        fc.commands(src, &c, 0);
+    }
+}
+
 /// [`sor_gfx::Frontend::submit`], split by DMA chunk, with each piece's
 /// GS output put down to its source.
 fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
@@ -1056,6 +1071,15 @@ fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
                     }
                 }
             }
+            if fc.counting {
+                for c in p.chunks.iter().filter(|c| c.end > c.start) {
+                    let owned = fe.native.vif_owned(p, c.start);
+                    let src = fc.src_of(p, c.start);
+                    if let Some(s) = fc.site(src) {
+                        s.cap[owned as usize] += (c.end - c.start) as u64;
+                    }
+                }
+            }
             let native = &fe.native;
             // Exactly as the game's front end (`Frontend::submit_routed`):
             // items that name their textures skip VU1 (`feed_owned_free`).
@@ -1063,8 +1087,13 @@ fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
             let outs = fe.vif1.feed_owned_free(&p.data, &mut |at| native.vif_owned(p, at), &mut |at| native.vif_free(p, at));
             fc.census.ns[0] += t_vif.elapsed().as_nanos() as u64 * fc.counting as u64;
             let mut own: Option<((u64, u32), bool)> = None;
+            // Items the capture left out whole (`skip_owned`): marks only.
+            let mut skipped = fe.native.skipped(p).into_iter().peekable();
             for (at, out) in outs {
                 let src = fc.src_of(p, at);
+                while let Some((_, o)) = skipped.next_if(|s| s.0 <= at) {
+                    mark_skipped(fe, fc, src, o);
+                }
                 let owned = fe.native.vif_owner(p, at);
                 if let Some((o, true)) = owned {
                     fe.gs.mark_native(o.frame, o.anchor.0);
@@ -1159,9 +1188,22 @@ fn submit(fe: &mut sor_gfx::Frontend, p: &DmaPacket, fc: &mut FrameCtx) {
                 }
                 fc.commands(src, &c, path);
             }
+            for (at, o) in skipped {
+                let src = fc.src_of(p, at.saturating_sub(1));
+                mark_skipped(fe, fc, src, o);
+            }
         }
         Channel::Gif => {
             fe.stats.gif_packets += 1;
+            if fc.counting {
+                for c in p.chunks.iter().filter(|c| c.end > c.start) {
+                    let owned = fe.native.vif_owned(p, c.start);
+                    let src = fc.src_of(p, c.start);
+                    if let Some(s) = fc.site(src) {
+                        s.cap[2 + owned as usize] += (c.end - c.start) as u64;
+                    }
+                }
+            }
             for route in fe.native.route_gif(p) {
                 match route {
                     sor_gfx::native::Route::Mark(o) => {
@@ -1356,6 +1398,15 @@ impl Census {
                 x.vu1[2] as f64 / fr,
                 x.vu1[3] as f64 / fr
             );
+            site_line(&mut s, **id, x);
+        }
+        let mut v: Vec<(&Key, &Site)> = self.sites.iter().filter(|(_, x)| x.cap.iter().any(|&n| n > 0)).collect();
+        v.sort_by(|a, b| b.1.cap.iter().sum::<u64>().cmp(&a.1.cap.iter().sum::<u64>()).then(a.0.cmp(b.0)));
+        let total: [u64; 4] = self.sites.values().fold([0; 4], |t, x| [t[0] + x.cap[0], t[1] + x.cap[1], t[2] + x.cap[2], t[3] + x.cap[3]]);
+        let kb = |b: u64| b as f64 / fr / 1024.0;
+        let _ = writeln!(s, "\n== Bytes still captured and read, KB/frame: VIF1 {:.1} not owned, {:.1} owned; GIF {:.1} not owned, {:.1} owned; by writer ==", kb(total[0]), kb(total[1]), kb(total[2]), kb(total[3]));
+        for (id, x) in v.iter().take(n) {
+            let _ = writeln!(s, "  VIF1 {:6.1} not owned {:6.1} owned | GIF {:6.1} not owned {:6.1} owned", kb(x.cap[0]), kb(x.cap[1]), kb(x.cap[2]), kb(x.cap[3]));
             site_line(&mut s, **id, x);
         }
         let _ = writeln!(s, "\nWriter = innermost guest functions (up to 4) on the call stack when the packet's data line was last written; \"linked by\" = writer of the DMA tag that sent it. Box fill = sum of draw bounding boxes (an upper bound).");

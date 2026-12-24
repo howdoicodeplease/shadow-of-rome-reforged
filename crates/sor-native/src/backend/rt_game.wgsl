@@ -446,6 +446,23 @@ fn lies_flat(p: vec2<i32>, pd: f32) -> bool {
 // Coverage from which a pixel is taken to show its surface alone.
 const SOLID: f32 = 0.9;
 
+// The brightest stored light of the same surface within three pixels of `p`.
+fn light_beside(p: vec2<i32>, pd: f32) -> vec3<f32> {
+    let last = vec2<i32>(textureDimensions(pre_depth)) - vec2<i32>(1);
+    var best = vec3<f32>(0.0);
+    for (var k = 0; k < 24; k++) {
+        let o = vec2<i32>(k % 5 - 2, k / 5 - 2);
+        let q = clamp(p + o + o / 2, vec2<i32>(0), last);
+        let d = textureLoad(pre_depth, q, 0);
+        if d <= 0.0 || abs(d - pd) > pd * 0.02 + 4e-6 || textureLoad(pre_info, q, 0).x <= 0.75 {
+            continue;
+        }
+        let l = textureLoad(pre_light, q, 0).rgb * (255.0 / 128.0);
+        if luma(l) > luma(best) { best = l; }
+    }
+    return best;
+}
+
 // The bare surface at level pixel `p`: the game's picture (`base`) with its
 // stored light (`was`) divided out. Where that light changes sharply (the
 // rim of a painted shadow), the two passes can put the pixel on different
@@ -570,7 +587,7 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             discard;
         }
         let stored = textureLoad(pre_light, p, 0);
-        let was = stored.rgb * (255.0 / 128.0);
+        var was = stored.rgb * (255.0 / 128.0);
         var bare = base / max(was, vec3<f32>(0.02));
         let edge = level && stored.a <= SOLID && !lies_flat(p, pd);
         if edge {
@@ -581,6 +598,15 @@ fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             bare = s.rgb;
         } else if level {
             bare = bare_level(p, pd, base, was);
+            if max(bare.r, max(bare.g, bare.b)) > 1.0 {
+                // The rim of a dark stain on bright ground: the picture shows
+                // the ground, the prepass the stain and its darker light.
+                let ground = light_beside(p, pd);
+                if luma(ground) > luma(was) * 1.25 {
+                    was = ground;
+                    bare = base / max(was, vec3<f32>(0.02));
+                }
+            }
         }
         let most = max(bare.r, max(bare.g, bare.b));
         bare = pow(clamp(bare, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));

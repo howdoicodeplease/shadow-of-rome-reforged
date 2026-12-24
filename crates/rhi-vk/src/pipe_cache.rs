@@ -37,10 +37,10 @@ pub(crate) struct PipeCache {
 }
 
 fn file_for(p: &vk::PhysicalDeviceProperties) -> Option<PathBuf> {
-    if std::env::var("SOR_VK_PIPE_CACHE").as_deref() == Ok("0") {
+    if sor_fast::env::var("SOR_VK_PIPE_CACHE").as_deref() == Ok("0") {
         return None;
     }
-    let base = match std::env::var("SOR_SHADER_CACHE") {
+    let base = match sor_fast::env::var("SOR_SHADER_CACHE") {
         Ok(v) if v.eq_ignore_ascii_case("off") => return None,
         Ok(v) if !v.is_empty() => PathBuf::from(v),
         _ => std::env::current_exe().ok()?.parent()?.join("shader-cache"),

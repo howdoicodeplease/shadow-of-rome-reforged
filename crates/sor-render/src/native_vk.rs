@@ -11,7 +11,7 @@
 //! `GsBatchVk` consumes the views made here. It compiles with the wgpu path
 //! still present; the app does not use it yet.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_vk::ash::vk;
@@ -619,8 +619,8 @@ impl GsFrame {
         }
         let ctx = self.targets.ctx.clone();
         let mut passes_in = std::mem::take(&mut self.passes);
-        let mut copied: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        let mut copied_depth: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut copied: sor_fast::HashSet<u32> = sor_fast::HashSet::new();
+        let mut copied_depth: sor_fast::HashSet<u32> = sor_fast::HashSet::new();
         let mut ok = true;
         for (key, depth, draws) in passes_in.drain(..) {
             let t = self.targets.target_mut(key);

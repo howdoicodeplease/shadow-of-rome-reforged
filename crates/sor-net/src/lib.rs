@@ -15,6 +15,7 @@
 
 pub mod delta;
 pub mod input;
+pub mod live;
 pub mod lobby;
 pub mod lossy;
 pub mod relay;

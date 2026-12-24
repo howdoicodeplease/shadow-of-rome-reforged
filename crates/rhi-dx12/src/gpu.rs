@@ -208,6 +208,32 @@ impl Drop for Queue {
     }
 }
 
+/// A fence the CPU signals, for work that must not start before a moment
+/// ([`Queue::wait_for`]).
+#[derive(Clone)]
+pub struct Gate(ID3D12Fence);
+
+impl Gate {
+    pub fn new(ctx: &Context) -> Result<Gate> {
+        // SAFETY: plain creation on the live device.
+        unsafe { ctx.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ctx("CreateFence").map(Gate)
+    }
+
+    /// Lets everything go that waits for `value` or less.
+    pub fn open(&self, value: u64) {
+        // SAFETY: our own live fence.
+        let _ = unsafe { self.0.Signal(value) };
+    }
+}
+
+impl Queue {
+    /// Everything submitted from here on waits until the gate is opened to
+    /// `value`.
+    pub fn wait_for(&self, gate: &Gate, value: u64) -> Result<()> {
+        self.gpu_wait(&gate.0, value)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Resources
 // ---------------------------------------------------------------------------
@@ -319,6 +345,42 @@ impl Buffer {
             ptr = p as *mut u8;
         }
         Ok(Buffer { raw, size, heap, ptr, _mem: mem })
+    }
+
+    /// An upload buffer with a heap of its own, made without the lock on
+    /// the shared allocator: a thread can make one ahead while the others
+    /// go on allocating.
+    pub fn upload_apart(ctx: &Arc<Context>, size: u64, name: &'static str) -> Result<Self> {
+        let d = crate::resource::buffer_desc(size.max(4).div_ceil(256) * 256, D3D12_RESOURCE_FLAG_NONE);
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let mut raw: Option<ID3D12Resource> = None;
+        match ctx.device.cast::<ID3D12Device10>() {
+            // In the enhanced-barrier model, as `place` makes them.
+            Ok(d10) if ctx.info.enhanced_barriers => {
+                let d1 = D3D12_RESOURCE_DESC1 {
+                    Dimension: d.Dimension,
+                    Alignment: d.Alignment,
+                    Width: d.Width,
+                    Height: d.Height,
+                    DepthOrArraySize: d.DepthOrArraySize,
+                    MipLevels: d.MipLevels,
+                    Format: d.Format,
+                    SampleDesc: d.SampleDesc,
+                    Layout: d.Layout,
+                    Flags: d.Flags,
+                    SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                };
+                // SAFETY: plain creation with a valid description.
+                unsafe { d10.CreateCommittedResource3(&props, D3D12_HEAP_FLAG_NONE, &d1, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut raw) }.ctx(name)?;
+            }
+            // SAFETY: as above.
+            _ => unsafe { ctx.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut raw) }.ctx(name)?,
+        }
+        let raw = raw.ok_or_else(|| Error::Alloc(format!("{name}: no resource")))?;
+        let mut p = std::ptr::null_mut();
+        // SAFETY: an upload resource can stay mapped for life.
+        unsafe { raw.Map(0, None, Some(&mut p)) }.ctx("Map")?;
+        Ok(Buffer { raw, size, heap: BufferHeap::Upload, ptr: p as *mut u8, _mem: Memory { ctx: ctx.clone(), res: None } })
     }
 
     pub fn is_mapped(&self) -> bool {

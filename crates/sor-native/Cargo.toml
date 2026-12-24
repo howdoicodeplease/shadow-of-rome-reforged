@@ -19,6 +19,7 @@ gpu = ["dep:gpu"]
 rt = []
 
 [dependencies]
+sor-fast.workspace = true
 gpu = { package = "sor-gpu", path = "../sor-gpu", optional = true }
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 serde = { version = "1", features = ["derive", "rc"] }

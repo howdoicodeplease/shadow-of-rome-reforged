@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+sor-fast.workspace = true
 sor-native = { workspace = true, features = ["gpu", "rt"] }
 sor-gs = { path = "../sor-gs", default-features = false }
 gpu = { package = "sor-gpu", path = "../sor-gpu" }

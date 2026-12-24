@@ -21,7 +21,7 @@
 //!
 //! Nothing here runs in the game: the simulation stays bit-exact.
 
-use crate::items::Mat4;
+use crate::items::{Joints, Mat4};
 
 /// One placement of the camera (as `sor_machine::CameraTick`, which this
 /// crate does not depend on): eye, the point looked at, world up.
@@ -104,7 +104,22 @@ pub fn lerp_joints(prev: &[Mat4], cur: &[Mat4], t: f32) -> Vec<Mat4> {
     if prev.len() != cur.len() || t >= 1.0 {
         return cur.to_vec();
     }
-    prev.iter().zip(cur).map(|(a, b)| lerp_mat(a, b, t)).collect()
+    // As `lerp_mat`, over the numbers in a row (which the compiler does
+    // several at a time).
+    let mut o = cur.to_vec();
+    for (o, a) in o.as_flattened_mut().as_flattened_mut().iter_mut().zip(prev.as_flattened().as_flattened()) {
+        *o = a + (*o - a) * t;
+    }
+    o
+}
+
+/// [`lerp_joints`] of shared poses: one that did not change stays shared
+/// (every other tick's, for the far crowd).
+pub fn lerp_shared(prev: &Joints, cur: &Joints, t: f32) -> Joints {
+    if prev.id() == cur.id() || prev.len() != cur.len() || t >= 1.0 || prev[..] == cur[..] {
+        return cur.clone();
+    }
+    lerp_joints(prev, cur, t).into()
 }
 
 /// World to view for an eye at `v.pos` looking at `v.target` (rows: the

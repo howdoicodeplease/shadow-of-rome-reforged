@@ -468,7 +468,15 @@ fn vu1_stage(
                     }).sum();
                     gate.note(active, kept, std::mem::take(&mut vif1.kept_calls));
                     let mut own: Option<((u64, u32), bool)> = None;
+                    // Items left out of the capture whole: their marks
+                    // go where they were, before the data that follows.
+                    let mut skipped = routing.skipped(&p).into_iter().peekable();
                     for (at, out) in outs {
+                        while let Some((_, o)) = skipped.next_if(|s| s.0 <= at) {
+                            if routing.place(o) {
+                                items.push(Item::Mark(o.frame, o.anchor.0));
+                            }
+                        }
                         let owned = routing.vif_owner(&p, at);
                         let inside = matches!(&out, Output::Path2(g) if path2.advance(g));
                         if let Some((o, true)) = owned {
@@ -511,6 +519,11 @@ fn vu1_stage(
                             Output::Unsupported { hash, .. } => {
                                 *stats.unsupported_vu1.entry(hash).or_default() += 1;
                             }
+                        }
+                    }
+                    for (_, o) in skipped {
+                        if routing.place(o) {
+                            items.push(Item::Mark(o.frame, o.anchor.0));
                         }
                     }
                 }

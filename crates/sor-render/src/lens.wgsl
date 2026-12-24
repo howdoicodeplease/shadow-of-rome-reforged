@@ -60,7 +60,7 @@ fn fs_bright(i: VOut) -> @location(0) vec4<f32> {
     let t = 1.0 / u.rect.zw;
     for (var k = 0; k < 4; k++) {
         let o = vec2<f32>(f32(k & 1) - 0.5, f32(k >> 1u) - 0.5) * t;
-        c += to_lin(textureSampleLevel(src, lin, src_uv(clamp(i.uv + o, vec2<f32>(0.0), vec2<f32>(1.0))), 0.0).rgb);
+        c += to_lin(textureSampleLevel(src, lin, src_uv(clamp(i.uv + o, 0.5 * t, 1.0 - 0.5 * t)), 0.0).rgb);
     }
     c = min(c * 0.25, vec3<f32>(8.0));
     let l = luma(c);
@@ -93,8 +93,10 @@ fn fs_lens(i: VOut) -> @location(0) vec4<f32> {
     // the middle (none at the middle).
     if (u.lens.y > 0.0) {
         let off = d * dot(d, d) * 4.0 * u.lens.y;
-        let lo = vec2<f32>(0.0);
-        let hi = vec2<f32>(1.0);
+        // Half a pixel inside: what lies beyond the picture in its texture
+        // is left over from anything, and showed along the bottom edge.
+        let lo = 0.5 / u.rect.zw;
+        let hi = 1.0 - lo;
         c.r = textureSampleLevel(src, lin, src_uv(clamp(uv + off, lo, hi)), 0.0).r;
         c.b = textureSampleLevel(src, lin, src_uv(clamp(uv - off, lo, hi)), 0.0).b;
     }

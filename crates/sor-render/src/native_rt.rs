@@ -63,7 +63,7 @@ fn scene_lights(lights: &sor_native::lights::SceneLights, area: u16, read: bool)
 
 /// The dynamic lights mode: `SOR_DYNAMIC_LIGHTS`, else the setting.
 pub fn dynamic_lights_mode() -> u8 {
-    match std::env::var("SOR_DYNAMIC_LIGHTS").ok().as_deref().map(str::trim) {
+    match sor_fast::env::var("SOR_DYNAMIC_LIGHTS").ok().as_deref().map(str::trim) {
         Some("0" | "off") => 0,
         Some("1" | "on") => 1,
         Some("2" | "strong") => 2,
@@ -77,7 +77,7 @@ pub fn dynamic_lights_mode() -> u8 {
 /// Seconds for the fires' flicker (`SOR_DYN_TIME` pins it, for tests).
 fn dyn_time() -> f32 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    if let Some(t) = std::env::var("SOR_DYN_TIME").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
+    if let Some(t) = sor_fast::env::var("SOR_DYN_TIME").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
         return t;
     }
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() % 3600.0
@@ -92,8 +92,8 @@ fn dyn_time() -> f32 {
 pub const RT_EFFECT_MODES: [&str; 4] = ["auto", "off", "screen", "rays"];
 
 /// `SOR_REFLECTIONS` / `SOR_AO` (a name of [`RT_EFFECT_MODES`] or 0-3).
-fn env_effect(name: &str) -> Option<u8> {
-    let v = std::env::var(name).ok()?;
+fn env_effect(name: &'static str) -> Option<u8> {
+    let v = sor_fast::env::var(name).ok()?;
     let v = v.trim().to_ascii_lowercase();
     let v = match v.as_str() {
         "on" | "ray-traced" | "rt" => "rays",
@@ -118,7 +118,7 @@ pub(crate) fn quality(level: u8) -> RtQuality {
 
 /// `SOR_RT` over the setting, when set.
 fn env_level() -> Option<u8> {
-    let v = std::env::var("SOR_RT").ok()?;
+    let v = sor_fast::env::var("SOR_RT").ok()?;
     let v = v.trim().to_ascii_lowercase();
     RT_LEVELS
         .iter()
@@ -206,7 +206,7 @@ fn rt_context(device: &gpu::Device) -> Option<RtCtx> {
 
 /// `SOR_RT_DEVICE=0`: act as a GPU without ray tracing.
 fn no_rays() -> bool {
-    std::env::var("SOR_RT_DEVICE").is_ok_and(|v| v == "0")
+    sor_fast::env::var("SOR_RT_DEVICE").is_ok_and(|v| v == "0")
 }
 
 /// The Vulkan context, traced or not: the screen-space reflections and
@@ -284,7 +284,7 @@ impl Renderer {
     /// keeps the hybrid ray tracing or, with Ray tracing off, the original
     /// lighting.
     pub fn set_path_tracing(&mut self, on: bool, ray_reconstruction: bool) {
-        let ray_reconstruction = match std::env::var("SOR_RT_RR").as_deref() {
+        let ray_reconstruction = match sor_fast::env::var("SOR_RT_RR").as_deref() {
             Ok("1") | Ok("on") => true,
             Ok("0") | Ok("off") => false,
             _ => ray_reconstruction,
@@ -297,7 +297,7 @@ impl Renderer {
     /// Makes the tracer (when the device can) and gives it the preset.
     pub(crate) fn rt_apply(&mut self) {
         let level = env_level().unwrap_or(self.settings.ray_tracing);
-        let pt = match std::env::var("SOR_RT_PT").as_deref() {
+        let pt = match sor_fast::env::var("SOR_RT_PT").as_deref() {
             Ok("1") | Ok("on") => true,
             Ok("0") | Ok("off") => false,
             _ => self.scene.rt_frame.path_tracing,
@@ -326,7 +326,7 @@ impl Renderer {
                 }
                 return;
             };
-            let timers = std::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1");
+            let timers = sor_fast::env::var("SOR_RT_GPU_TIMES").is_ok_and(|v| v == "1");
             let made = match ctx {
                 RtCtx::Vk(ctx) => RtVk::new(ctx).map(|mut g| {
                     g.set_timers(timers);
@@ -348,7 +348,7 @@ impl Renderer {
             let rt = sor_native::rt::game::GameRt::new(gpu.dyn_gpu(), TARGET_FORMAT_RT);
             self.scene.rt = Some(Box::new(GameRt { gpu, rt, pt: PtDenoiser::new(), ran_frame: None }));
         }
-        let full = match std::env::var("SOR_RT_STYLE").as_deref() {
+        let full = match sor_fast::env::var("SOR_RT_STYLE").as_deref() {
             Ok("full") => true,
             Ok("faithful") => false,
             _ => self.scene.rt_full,
@@ -512,15 +512,8 @@ impl Renderer {
         if heavy && !self.scene.loads.open(frame) {
             return;
         }
-        let maps: Vec<sor_native::rt::game::PackMap> = r
-            .as_ref()
-            .map(|r| {
-                r.maps
-                    .iter()
-                    .map(|m| sor_native::rt::game::PackMap { kind: m.kind, width: m.width, height: m.height, texels: &m.texels })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let full: Vec<_> = r.as_ref().map(|r| r.maps.iter().map(|m| (m, m.rgba())).collect()).unwrap_or_default();
+        let maps: Vec<_> = full.iter().map(|(m, t)| sor_native::rt::game::PackMap { kind: m.kind, width: m.width, height: m.height, texels: t }).collect();
         if let Some(rt) = self.scene.rt.as_mut() {
             rt.add_texture_maps(id, &maps);
         }
@@ -642,8 +635,9 @@ impl Renderer {
 
     /// The display copy of a picture [`Self::rr_up_now`] left noisy: Ray
     /// Reconstruction cleans it and upscales it by `plan`. `now`: the
-    /// picture's time in ticks. `None`: not such a picture, or RR failed.
-    pub(crate) fn rr_up_resolve(&mut self, enc: &mut gpu::CommandEncoder, src: u32, between: bool, plan: &crate::upscale::Plan, k: [f32; 2], now: f64) -> Option<gpu::TextureView> {
+    /// picture's time in ticks. `linear`: its linear light as it is, for a
+    /// pass that turns it into the shown picture. `None`: not such a picture, or RR failed.
+    pub(crate) fn rr_up_resolve(&mut self, enc: &mut gpu::CommandEncoder, src: u32, between: bool, plan: &crate::upscale::Plan, k: [f32; 2], now: f64, linear: bool) -> Option<gpu::TextureView> {
         if !self.scene.rt.as_deref()?.pt.up_waits(between, plan.render) {
             return None;
         }
@@ -660,7 +654,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: gpu::TextureDimension::D2,
                 format: crate::TARGET_FORMAT,
-                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::STORAGE_BINDING | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
@@ -668,7 +662,7 @@ impl Renderer {
             self.taa.rr_out = Some((tex, view));
         }
         let (shown, shown_view) = self.taa.rr_out.clone()?;
-        let r = sor_native_rhi::rt_rr::UpResolve { between, render: plan.render, output: out, quality: rr_quality(self.taa.quality), mv_scale: [k[0] * f, k[1] * f], reset: self.taa.reset };
+        let r = sor_native_rhi::rt_rr::UpResolve { between, linear, render: plan.render, output: out, quality: rr_quality(self.taa.quality), mv_scale: [k[0] * f, k[1] * f], reset: self.taa.reset };
         let t = self.targets.get(&src)?;
         // Used by raw handle: alive until the commands finish.
         for i in [&t.tex, &motion, &shown] {
@@ -756,7 +750,7 @@ impl Renderer {
     }
 
     fn prewarm_when(&mut self, when: &str) {
-        if std::env::var("SOR_RT_PREWARM").is_ok_and(|v| v.trim() == "0") {
+        if sor_fast::env::var("SOR_RT_PREWARM").is_ok_and(|v| v.trim() == "0") {
             return;
         }
         let t0 = std::time::Instant::now();
@@ -770,7 +764,7 @@ impl Renderer {
             let started = match &mut host.gpu {
                 RtBe::Vk(g) => host.pt.start(g),
                 #[cfg(windows)]
-                RtBe::Dx(g) => std::env::var("SOR_RR_DX12").map_or(true, |v| v != "0") && host.pt.start(g),
+                RtBe::Dx(g) => sor_fast::env::var("SOR_RR_DX12").map_or(true, |v| v != "0") && host.pt.start(g),
             };
             if started {
                 did.push("ray reconstruction");
@@ -783,6 +777,41 @@ impl Renderer {
 
     /// Traces this frame's collected items and composites the result into
     /// the frame buffer most of them were drawn to.
+    /// An unseen game frame (`Renderer::unseen_light`): its ray tracing
+    /// items are dropped untraced, the settings stay.
+    pub(crate) fn rt_skip(&mut self) {
+        let frame = std::mem::take(&mut self.scene.rt_frame);
+        self.scene.rt_frame.path_tracing = frame.path_tracing;
+        self.scene.rt_frame.ray_reconstruction = frame.ray_reconstruction;
+        self.scene.rt_frame.effects = frame.effects;
+        self.replay.rt_skipped = true;
+        self.replay.rt_fresh = true;
+        // What only game frames renew, done as `candles_run`,
+        // `world_fx_run` and `atmos_run` would on a game frame (unseen-light-v2):
+        // - the lit candles (their wicks were noted for this frame; left
+        //   queued, the next picture drew them twice, a step apart);
+        self.candles_skip();
+        // - the arena's drifting sand moves on by a step;
+        self.sand_step();
+        // - the characters' dry boxes for wet ground (this frame's poses);
+        self.ground.char_boxes.clear();
+        // - depth of field, focus blur and mist fade with real frames only.
+        let cut = self.atmos.cut_at == Some(self.frame);
+        self.atmos.depth_fx.begin(true, cut);
+        // The crowd's poses come once: with fewer pictures than steps this
+        // frame may get none.
+        if let Some(rt) = self.scene.rt.as_mut() {
+            for f in self.native.values() {
+                rt.note_crowd_poses(&f.crowd_rt);
+            }
+        }
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
+            eprintln!("unseen light: {n} hidden game frames not traced");
+        }
+    }
+
     pub(crate) fn rt_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch) {
         let _prof = crate::prof::time(crate::prof::Part::RtRun);
         let frame = std::mem::take(&mut self.scene.rt_frame);
@@ -840,6 +869,12 @@ impl Renderer {
         let rt = self.scene.rt.as_mut().expect("enabled");
         rt.set_jitter(jitter);
         rt.set_between(self.replay.alpha);
+        // A game frame has fresh light of its own.
+        rt.set_light_due(std::mem::take(&mut self.replay.rt_fresh) && fresh_light_on());
+        rt.set_placed(self.replay.alpha.is_some() && self.replay.heading.is_some());
+        if self.replay.alpha.is_none() && std::mem::take(&mut self.replay.rt_skipped) {
+            rt.forget_game_skins();
+        }
         rt.set_area(Some(self.level_seen.changes()).filter(|n| *n > 0));
         rt.set_wetness(wet);
         rt.set_strand_hair(self.scene.hair);
@@ -915,7 +950,7 @@ impl Renderer {
             for k in [t.tex.keep_alive(), d._tex.keep_alive()] {
                 enc.keep_alive(k);
             }
-            let want_rr = want_rr && std::env::var("SOR_RR_DX12").map_or(true, |v| v != "0");
+            let want_rr = want_rr && sor_fast::env::var("SOR_RR_DX12").map_or(true, |v| v != "0");
             let (rt, pt) = (&mut host.rt, &mut host.pt);
             let fence = gpu.fence().clone();
             let mut value = None;
@@ -971,17 +1006,19 @@ impl Renderer {
         if ran {
             self.work[0] += 1;
         }
-        if std::env::var_os("SOR_RT_DEBUG").is_some() {
+        if sor_fast::env::var_os("SOR_RT_DEBUG").is_some() {
             eprintln!("rt_run frame {} replay {:?} key {key:#x} zkey {zkey:#x} size {size:?} rows {rows} ran {ran} pc_slot {:?}", self.frame, self.replay.alpha, self.pc.layout.map(|_| self.pc.slot));
         }
         let rt = self.scene.rt.as_mut().expect("enabled");
         rt.ran_frame = ran.then_some(self.frame);
-        if std::env::var_os("SOR_RENDER_STATS").is_some() && self.frame % 60 == 0 {
+        self.scene.start_due = ran;
+        if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() && self.frame % 60 == 0 {
             let s = rt.stats;
             eprintln!(
-                "ray tracing {:?}: {} model draws, {} level draws, {} triangles, {} instances ({} joined), {} BLAS builds ({} updates), {} lights, {} materials, cpu {:.2} ms",
+                "ray tracing {:?}: {} model draws ({} left out), {} level draws, {} triangles, {} instances ({} joined), {} BLAS builds ({} updates), {} lights, {} materials, cpu {:.2} ms, {} people whole, {} path tracing ways on",
                 rt.quality(),
                 s.model_draws,
+                s.unseen,
                 s.stage_draws,
                 s.triangles,
                 s.instances,
@@ -990,7 +1027,9 @@ impl Renderer {
                 s.blas_updates,
                 s.lights,
                 s.materials,
-                s.cpu_ms
+                s.cpu_ms,
+                s.whole,
+                s.ways
             );
             if rt.path_tracing() {
                 eprintln!("path tracing denoiser: {}", if rt.pt.active() { "DLSS Ray Reconstruction" } else { "own" });
@@ -1010,6 +1049,14 @@ impl Renderer {
             }
         }
     }
+}
+
+/// `SOR_FRESH_LIGHT`, on by default: the first picture of a step whose own
+/// frame went untraced (`Renderer::unseen_light`) traces new bounced light.
+/// `=0`: none does, and the bounced light is never renewed (game-step-test-v3).
+fn fresh_light_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_FRESH_LIGHT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Records the tracer into sor-gpu's Direct3D 12 list: `targets` (resting

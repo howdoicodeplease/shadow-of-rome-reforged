@@ -26,7 +26,7 @@
 //! alpha as `value / 128`; depth is `Depth32Float` holding `z / 2^bits`
 //! (`PostCtx::zbits`).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use sor_gs::draw::NativeCtx;
 use sor_gs::LocalMemory;
@@ -140,6 +140,18 @@ impl PostCtx<'_> {
     /// while drawing into the frame.
     pub fn frame_copy(&mut self) -> gpu::Texture {
         let t = self.scratch("post frame copy", 0, self.px, TARGET_FORMAT);
+        self.enc.copy_texture_to_texture(
+            self.color.as_image_copy(),
+            t.as_image_copy(),
+            gpu::Extent3d { width: self.px[0], height: self.px[1], depth_or_array_layers: 1 },
+        );
+        t
+    }
+
+    /// The frame as it is now, kept beside [`PostCtx::frame_copy`]'s copy
+    /// (which the effects overwrite), for [`apply_strength`].
+    fn keep_frame(&mut self, slot: u32) -> gpu::Texture {
+        let t = self.scratch("post strength", slot, self.px, TARGET_FORMAT);
         self.enc.copy_texture_to_texture(
             self.color.as_image_copy(),
             t.as_image_copy(),
@@ -331,6 +343,60 @@ pub(crate) fn run_pass(
     pass.draw(0..vertices, 0..1);
 }
 
+/// The picture with the effect (`after`), the one before it (`before`) and
+/// how strong the effect is wanted: 0 as before, 1 the effect as the game
+/// has it, 2 its change twice.
+const STRENGTH_FS: &str = r#"
+@group(0) @binding(0) var before: texture_2d<f32>;
+@group(0) @binding(1) var after: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> strength: vec4<f32>;
+
+@fragment
+fn fs_strength(i: FsOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(i.pos.xy);
+    let a = textureLoad(before, p, 0);
+    let b = textureLoad(after, p, 0);
+    // Under 100% it is between the two. Over it, light it adds is added
+    // again and what it darkens is darkened by the same share again (taken
+    // off twice, a strong grade would leave black).
+    let part = mix(a.rgb, b.rgb, strength.x);
+    let again = b.rgb * pow(clamp(b.rgb / max(a.rgb, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(strength.x - 1.0));
+    let over = select(part, again, b.rgb < a.rgb);
+    let top = max(vec3<f32>(1.0), max(a.rgb, b.rgb));
+    return vec4<f32>(clamp(select(part, over, strength.x > 1.0), vec3<f32>(0.0), top), b.a);
+}
+"#;
+
+/// F1 > Effects > Strength for an effect just drawn over `before`.
+fn apply_strength(c: &mut PostCtx, before: &gpu::Texture, strength: f32) {
+    let after = c.keep_frame(1);
+    let buf = c.device.create_buffer(&gpu::BufferDescriptor {
+        label: Some("post strength"),
+        size: 16,
+        usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    c.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&[strength, 0.0, 0.0, 0.0f32]));
+    let pipe = c.pipeline("post strength", |device| {
+        let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
+            label: Some("post strength"),
+            source: gpu::ShaderSource::Wgsl(format!("{FULLSCREEN_VS}\n{STRENGTH_FS}").into()),
+        });
+        fullscreen_pipeline(device, "post strength", &module, "fs_strength", TARGET_FORMAT, None)
+    });
+    let (va, vb) = (before.create_view(&Default::default()), after.create_view(&Default::default()));
+    let bind = c.device.create_bind_group(&gpu::BindGroupDescriptor {
+        label: Some("post strength"),
+        layout: &pipe.get_bind_group_layout(0),
+        entries: &[
+            gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(&va) },
+            gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&vb) },
+            gpu::BindGroupEntry { binding: 2, resource: buf.as_entire_binding() },
+        ],
+    });
+    run_pass(c.enc, "post strength", c.color_view, false, &pipe, &bind, 3);
+}
+
 impl Renderer {
     /// Draws a native post effect (or nothing, for an effect taken over to
     /// be left out).
@@ -417,6 +483,9 @@ impl Renderer {
             dirty: None,
             targets: &self.targets,
         };
+        // The strength set for it (1: as the game has it, nothing more to do).
+        let strength = crate::effects::game_strength(id, self.settings.effects, &self.settings.effect_strength);
+        let before = (strength != 1.0).then(|| pc.keep_frame(0));
         let drawn = if crate::post_glow::IDS & (1 << id) != 0 {
             crate::post_glow::draw(&mut pc)
         } else if crate::post_color::IDS & (1 << id) != 0 {
@@ -430,6 +499,9 @@ impl Renderer {
         } else {
             false
         };
+        if let Some(before) = before.filter(|_| drawn) {
+            apply_strength(&mut pc, &before, strength);
+        }
         if let (Some(r), Some(t)) = (pc.dirty, self.targets.get_mut(&key)) {
             if r[0] < r[2] && r[1] < r[3] {
                 t.dirty = if t.unclamped {
@@ -475,6 +547,7 @@ mod shader_tests {
             ("glare cover", format!("{vs}\n{g0}")),
             ("glare shape", format!("{g1}")),
             ("scatter", crate::post_glow::scatter::SHADER.to_string()),
+            ("strength", format!("{vs}\n{}", super::STRENGTH_FS)),
         ];
         for (name, src) in srcs {
             let m = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&src)));

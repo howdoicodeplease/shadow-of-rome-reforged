@@ -34,6 +34,7 @@ use winit::window::{CursorGrabMode, CustomCursor, Window, WindowId};
 use crate::display::{Display, Mode};
 use crate::input::{btn, Controls, Input};
 use crate::gamepad::{Gamepads, PadKind};
+use crate::live_input::{Live, Options as ShapeOptions, Raw, Shaper, ORBIT_PER_COUNT};
 use crate::menus::MenuMouse;
 use crate::settings_menu::{Ctx, Effects, SettingsMenu, OPEN_KEY};
 
@@ -41,27 +42,16 @@ use crate::settings_menu::{Ctx, Effects, SettingsMenu, OPEN_KEY};
 #[path = "game_modern.rs"]
 mod modern_game;
 
-/// Native mouse look: camera turn per mouse count at sensitivity 1
-/// (0.15 degrees, in the game's 4096-a-turn angle units).
-const YAW_PER_COUNT: f32 = 0.15 * 4096.0 / 360.0;
-/// The camera's pitch range at full right-stick tilt, in angle units
-/// (`classCAMERA_CTRL` camera types: up 0x154, down 640).
-const PITCH_UP: f32 = 340.0;
-const PITCH_DOWN: f32 = 640.0;
-/// Orbit camera: radians per mouse count at sensitivity 1 (0.15 degrees),
-/// and the right stick's top turn speed (radians a tick at 60 a second).
-const ORBIT_PER_COUNT: f32 = 0.15 * std::f32::consts::PI / 180.0;
-const ORBIT_STICK_YAW: f32 = 3.4 / 60.0;
-const ORBIT_STICK_PITCH: f32 = 2.0 / 60.0;
-/// Controller stick smoothing for the camera, per tick (the mouse is not
-/// smoothed).
-const STICK_EASE: f32 = 0.3;
-/// Lock-on: a sideways mouse move this fast (counts a tick, after
-/// sensitivity) switches target; the flick held on the right stick, and
-/// the rest after it, in ticks.
-const LOCK_FLICK: f32 = 45.0;
-const FLICK_TICKS: u8 = 8;
-const FLICK_REST: u8 = 12;
+/// The newest input for pictures drawn between two game steps.
+#[path = "game_live.rs"]
+mod live_game;
+
+/// Pictures at their own moment between the game's steps.
+#[path = "game_step.rs"]
+mod game_step;
+#[path = "game_marks.rs"]
+mod game_marks;
+
 /// Lock-on marker: height above the target's hips, in game units.
 const MARKER_LIFT: f32 = 10.0;
 /// Lock-on marker life: how long the life just lost stays pale (seconds),
@@ -88,6 +78,7 @@ pub struct GameArgs {
 }
 
 struct Gpu {
+    _settle: SettleGpu,
     window: Arc<Window>,
     surface: gpu::Surface,
     config: gpu::SurfaceConfiguration,
@@ -102,8 +93,8 @@ struct Gpu {
     /// Finished pictures from the render thread; `true` = kept for
     /// in-between frames (see `inbetween`).
     /// (picture, replayable, hand-over, when the render thread finished it).
-    pictures: Receiver<(Option<gpu::Texture>, bool, Instant, Instant)>,
-    picture_tx: Sender<(Option<gpu::Texture>, bool, Instant, Instant)>,
+    pictures: Receiver<(Option<gpu::Texture>, bool, Instant)>,
+    picture_tx: Sender<(Option<gpu::Texture>, bool, Instant)>,
     /// Game frames handed to the render thread and not finished ("Keep
     /// game speed" drops a frame's drawing when too many are).
     frame_gate: sor_render::thread::FrameGate,
@@ -144,10 +135,14 @@ struct Gpu {
     /// Co-op name tags: one layer each, and what each last showed (text,
     /// colour bits, size).
     tag_ui: Vec<crate::ui::UiPass>,
-    tag_key: Vec<Option<(String, [u32; 4], u32, u32)>>,
+    tag_key: Vec<Option<(String, [u32; 4], Option<crate::coop_tags::Noticing>, u32, u32)>>,
     /// Local co-op: player 2's life bar, and what it last showed where.
     coop_ui: crate::ui::UiPass,
     coop_at: Option<(u32, u32, u32, u32, crate::coop_hud::P2Bar)>,
+    drop_ui: crate::ui::UiPass,
+    /// What the drop prompt's pass holds (what to press, height) and where.
+    drop_key: Option<(crate::drop_prompt::Press, u32)>,
+    drop_at: Option<(u32, u32)>,
     /// The mini map (`minimap`), what it last showed and where.
     minimap_ui: crate::ui::UiPass,
     /// The map last asked of the painter (key, place), and whether a
@@ -246,9 +241,15 @@ struct Game {
     /// Rain or snow for the renderer (the arena mix's weather in wave runs).
     weather_now: sor_render::precip::WeatherNow,
     mixer: crate::pad::haptics::Mixer,
-    /// Native mouse look: yaw not yet turned (angle units), held pitch.
-    yaw_acc: f32,
-    pitch: f32,
+    /// Lock-on and crouch toggles, target flick, camera stick and mouse:
+    /// what goes on from tick to tick (`live_input`), and what pictures
+    /// between ticks have seen of the controller.
+    shaper: Shaper,
+    live: Live,
+    game_step: game_step::GameStep,
+    marks: game_marks::Marks,
+    /// Whether the last step has the wreath and the tags on at all.
+    marks_on: (bool, bool),
     /// The device used last, for on-screen button names: `None` is
     /// keyboard and mouse.
     device: Option<PadKind>,
@@ -435,21 +436,6 @@ struct Game {
     snap_writing: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// A short message in the corner ("Saved", "Loaded", why not).
     toast: Option<(String, Instant)>,
-    /// Lock-on toggle: latched on, R1 held last tick, ticks without a
-    /// target; switch-target flick: ticks left, direction, rest.
-    lock_latch: bool,
-    lock_r1: bool,
-    /// The lock-on toggle button (`pad_lock_toggle`) held last tick.
-    lock_tap: bool,
-    lock_lost: u16,
-    /// Crouch toggle: latched on, L2 held last tick.
-    crouch_latch: bool,
-    crouch_l2: bool,
-    flick: u8,
-    flick_dir: i8,
-    flick_rest: u8,
-    /// Smoothed controller right stick for the camera.
-    stick_s: (f32, f32),
     /// Where the lock-on marker goes on the picture (0..1), if shown.
     marker: Option<(f32, f32)>,
     /// The marker's target and its life (0..1), when it has one.
@@ -464,6 +450,8 @@ struct Game {
     split_on: bool,
     /// Player 2's life bar (local co-op), when player 2 is in the game.
     p2_bar: Option<crate::coop_hud::P2Bar>,
+    /// What drops the thing in Octavianus's hand, while he holds one.
+    drop_prompt: Option<(crate::drop_prompt::Hand, crate::drop_prompt::Press)>,
     /// The mini map's view (F1 > Game > Mini map), when shown.
     minimap: Option<sor_machine::minimap::View>,
     /// The stage's collision for the mini map's layout, read again only
@@ -505,7 +493,12 @@ struct Game {
     load_warm: crate::load_warm::LoadWarm,
     /// Even frame pacing (`crate::even_pace`): game pictures shown on the
     /// game's clock.
-    pace: crate::even_pace::EvenPace<gpu::Texture>,
+    pace: crate::even_pace::EvenPace,
+    /// The moment on the game's clock of the picture numbered `.0`
+    /// (`picture_gen`), for the pacing.
+    moment: (u64, Option<Instant>),
+    /// When pictures came on screen, from the thread that waits for the GPU.
+    shown_rx: (std::sync::mpsc::Sender<ShownAt>, std::sync::mpsc::Receiver<ShownAt>),
     /// When the tick being run was due on the game's clock (even pacing).
     tick_slot: Option<Instant>,
     /// Input latency (picture log): when the newest key, mouse or pad
@@ -650,6 +643,10 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         sor_machine::parry::install(m, sor_machine::parry::global().clone());
         // Guard sight (F1 > Game > Story): does nothing while Original.
         sor_machine::guard_sight::install(m, sor_machine::guard_sight::global().clone());
+        // Guards notice the player gradually: does nothing while Instantly.
+        sor_machine::guard_notice::install(m, sor_machine::guard_notice::global().clone());
+        // The alarm spreads by shouting: does nothing while All at once.
+        sor_machine::guard_alarm::install(m, sor_machine::guard_alarm::global().clone());
         // VR physical sword and grab-and-throw: idle unless the VR thread
         // feeds hands with the F1 options on.
         sor_machine::vr_physical::install(m, sor_machine::vr_physical::global().clone());
@@ -737,8 +734,6 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         ground_steps,
         weather_now: Default::default(),
         mixer: crate::pad::haptics::Mixer::new(),
-        yaw_acc: 0.0,
-        pitch: 0.0,
         device: None,
         frames: 0,
         ticks: 0,
@@ -824,16 +819,11 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         options_test: std::env::var("SOR_OPTIONS_TEST").ok().map(|_| OptionsTest { phase: 0, at: 0, buttons: 0, since: Instant::now(), saw_game: false, on_row: false, downs: 0, last: 0 }),
         snap_writing: None,
         toast: None,
-        lock_latch: false,
-        lock_r1: false,
-        lock_tap: false,
-        lock_lost: 0,
-        crouch_latch: false,
-        crouch_l2: false,
-        flick: 0,
-        flick_dir: 1,
-        flick_rest: 0,
-        stick_s: (0.0, 0.0),
+        shaper: Shaper::default(),
+        live: Live::default(),
+        game_step: Default::default(),
+        marks: Default::default(),
+        marks_on: (false, false),
         marker: None,
         marker_life: None,
         marker_ghost: (0, 0.0, 0.0, 0.0),
@@ -841,6 +831,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         tags: Vec::new(),
         split_on: false,
         p2_bar: None,
+        drop_prompt: None,
         minimap: None,
         minimap_level: None,
         crowd: None,
@@ -858,7 +849,9 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
         pacer: Default::default(),
         inbetween: Default::default(),
         load_warm: Default::default(),
-        pace: crate::even_pace::EvenPace::new(),
+        pace: Default::default(),
+        moment: (0, None),
+        shown_rx: std::sync::mpsc::channel(),
         tick_slot: None,
         last_input: None,
         tick_started: None,
@@ -876,6 +869,7 @@ pub fn run(mut args: GameArgs) -> Result<(), String> {
     }
     crate::bootlog::mark("opening the window");
     let el = EventLoop::new().map_err(|e| e.to_string())?;
+    game_step::set_loop(el.create_proxy());
     el.run_app(&mut g).map_err(|e| e.to_string())?;
     g.report();
     let secs = g.started.elapsed().as_secs_f64();
@@ -1043,6 +1037,7 @@ impl Game {
         let loading_label_ui = crate::ui::UiPass::new(&device, config.format);
         let marker_ui = crate::ui::UiPass::new(&device, config.format);
         let coop_ui = crate::ui::UiPass::new(&device, config.format);
+        let drop_ui = crate::ui::UiPass::new(&device, config.format);
         let tag_ui: Vec<crate::ui::UiPass> = (0..crate::coop_tags::MAX).map(|_| crate::ui::UiPass::new(&device, config.format)).collect();
         let minimap_ui = crate::ui::UiPass::new(&device, config.format);
         let crowd_ui = crate::ui::UiPass::new(&device, config.format);
@@ -1168,6 +1163,7 @@ impl Game {
         let (picture_tx, pictures) = channel();
         let (replay_tx, replays) = channel();
         self.gpu = Some(Gpu {
+            _settle: SettleGpu,
             window,
             surface,
             config,
@@ -1198,6 +1194,9 @@ impl Game {
             tag_ui,
             tag_key: vec![None; crate::coop_tags::MAX],
             coop_ui,
+            drop_ui,
+            drop_key: None,
+            drop_at: None,
             minimap_ui,
             minimap_key: None,
             minimap_ready: false,
@@ -1282,6 +1281,7 @@ impl Game {
             title_modern: d.title_modern,
             pause_modern: d.pause_modern,
             draw_distance: d.draw_distance,
+            people_detail: d.people_detail,
             circle_back: self.controls.circle_back,
             shake: d.modern.shake,
             sub_size: d.modern.sub_size,
@@ -1289,6 +1289,8 @@ impl Game {
             cull: self.cull_now,
             card_messages: d.saves.card_messages,
             guard_sight: d.guard_sight as u8,
+            guard_notice: d.guard_notice,
+            guard_alarm: d.guard_alarm,
         }
     }
 
@@ -1311,11 +1313,14 @@ impl Game {
         d.title_modern = s.title_modern;
         d.pause_modern = s.pause_modern;
         d.draw_distance = s.draw_distance;
+        d.people_detail = s.people_detail;
         d.modern.shake = s.shake;
         d.modern.sub_size = s.sub_size;
         d.modern.sub_back = s.sub_back;
         d.saves.card_messages = s.card_messages;
         d.guard_sight = sor_machine::guard_sight::Level::ALL[(s.guard_sight as usize).min(2)];
+        d.guard_notice = s.guard_notice;
+        d.guard_alarm = s.guard_alarm;
         self.controls.circle_back = s.circle_back;
         self.display.apply_octavian();
         self.display.modern.apply(&self.modern.shake);
@@ -1354,6 +1359,7 @@ impl Game {
     /// PC load list, more saves, the travel pop-up, the extra difficulty
     /// levels' overlay. `on` false puts this PC's own choices back.
     fn online_screens(&mut self, on: bool) {
+        sor_machine::vr_physical::global().set_online(on);
         if let Some(m) = self.boot.machine() {
             if on {
                 m.pc_save.browser = false;
@@ -1810,6 +1816,9 @@ impl Game {
             cm.online_seats(&cfg.names, &cfg.colour_ids, &cfg.chars, &cfg.gear);
         }
         self.online_screens(true);
+        if let Some(t) = &mut self.title {
+            t.before_frame(false);
+        }
         let game = match self.boot.net_snapshot() {
             Ok(g) => g,
             Err(e) => {
@@ -2192,6 +2201,12 @@ impl Game {
             } else {
                 self.gamepads.state()
             };
+            // A button tapped between two ticks (seen by the pictures in
+            // between) reaches the game once. Changes nothing without them.
+            let state = state.map(|mut s| {
+                s.buttons = if menu { self.live.taps.reset(s.buttons) } else { self.live.taps.take(s.buttons) };
+                s
+            });
             // The game's own Options settings (shown on the PC pages), its
             // menu buttons (New / Old) and who is being played.
             crate::game_options::before_frame(m);
@@ -2577,59 +2592,37 @@ impl Game {
             // runs, whatever F1 > Controller > Camera says for the screen.
             let vr_eyes = self.vr.as_ref().is_some_and(|v| v.running());
             let orbit_camera = self.controls.orbit_camera || vr_eyes;
-            // Lock-on is the game's R1 (hold). The toggle option latches it.
             m.lock_watch = self.controls.lockon_marker || self.controls.lockon_toggle || orbit_camera;
             let lock = m.lock_out;
-            let r1 = pad.buttons & btn::R1 != 0;
-            // A separate toggle button (Action preset: R3) beside a held
-            // lock-on button.
-            let tap_held = !menu && self.controls.pad_lock_toggle.is_some_and(|b| self.gamepads.held(b));
-            let tap = tap_held && !self.lock_tap;
-            self.lock_tap = tap_held;
-            let hybrid = !self.controls.lockon_toggle && self.controls.pad_lock_toggle.is_some();
-            if (self.controls.lockon_toggle || hybrid) && !menu {
-                let press = r1 && !self.lock_r1;
-                if tap || press && !hybrid {
-                    self.lock_latch = !self.lock_latch;
-                    self.lock_lost = 0;
-                } else if press {
-                    // Holding the lock-on button takes over from the latch.
-                    self.lock_latch = false;
-                }
-                // Let go by itself once there is nothing left to lock on to.
-                if self.lock_latch && lock.is_none() {
-                    self.lock_lost += 1;
-                    if self.lock_lost > 90 {
-                        self.lock_latch = false;
-                    }
-                } else {
-                    self.lock_lost = 0;
-                }
-                if !hybrid {
-                    pad.buttons &= !btn::R1;
-                }
-                if self.lock_latch {
-                    pad.buttons |= btn::R1;
-                }
-            } else {
-                self.lock_latch = false;
-            }
-            self.lock_r1 = r1;
-            // Crouch is the game's L2 (hold). The toggle option latches it
-            // the same way: press to crouch, press again to stand.
-            let l2 = pad.buttons & btn::L2 != 0;
-            if self.controls.crouch_toggle && !menu {
-                if l2 && !self.crouch_l2 {
-                    self.crouch_latch = !self.crouch_latch;
-                }
-                pad.buttons &= !btn::L2;
-                if self.crouch_latch {
-                    pad.buttons |= btn::L2;
-                }
-            } else {
-                self.crouch_latch = false;
-            }
-            self.crouch_l2 = l2;
+            let locked = !menu && lock.is_some_and(|l| l.held);
+            self.look_locked = locked;
+            // Gyro aim (DualSense / DualShock 4), in camera degrees; not
+            // in menus or while locked on (the lock-on camera frames the
+            // target itself).
+            let gyro = self.gamepads.gyro_look(menu || locked);
+            let gyro = self.live.take_gyro(gyro, menu || locked);
+            // Lock-on and crouch toggles, the switch-target flick and the
+            // camera's turning: `live_input`, shared with the pictures
+            // drawn between ticks.
+            let raw = Raw {
+                pad,
+                look,
+                gyro,
+                switch: self.controls.take_switch(),
+                lock_tap: self.controls.pad_lock_toggle.is_some_and(|b| self.gamepads.held(b)),
+                snap: if orbit_camera { std::mem::take(&mut self.vr_snap) } else { 0.0 },
+                lock,
+                menu,
+                captured: self.controls.captured,
+                own_mouse: self.device.is_none(),
+            };
+            let shaped = self.shaper.step(&ShapeOptions::of(&self.controls, orbit_camera), &raw);
+            pad = shaped.pad;
+            m.crowd_latched = shaped.latched;
+            m.first_person = orbit_camera && (self.controls.first_person || vr_eyes);
+            m.camera_shared = false;
+            m.orbit = shaped.orbit;
+            m.cam_mouse = shaped.cam_mouse;
             // The travel map in the hub: hold Select (the game's map
             // button) or press the travel map key. Select is held back
             // while it might become a hold; a tap reaches the game when it
@@ -2664,98 +2657,6 @@ impl Game {
             if travel_key && hub_on {
                 self.hub_open = true;
             }
-            // Held by a latch, not by the player: the crowd meter still
-            // drains (sor-machine AUDIENCE_MOVE).
-            m.crowd_latched = if self.lock_latch && !r1 { sor_machine::PAD_R1 } else { 0 }
-                | if self.crouch_latch && !l2 { sor_machine::PAD_L2 } else { 0 };
-            // Switch target: while locked on, a short right-stick flick,
-            // which is how the game picks another target that way. The
-            // switch input flicks right; a fast sideways mouse move flicks
-            // its way.
-            let locked = !menu && lock.is_some_and(|l| l.held);
-            self.look_locked = locked;
-            let switch = self.controls.take_switch();
-            if locked && self.flick == 0 && self.flick_rest == 0 {
-                let mx = if self.controls.captured { look.0 } else { 0.0 };
-                if switch {
-                    (self.flick, self.flick_dir) = (FLICK_TICKS, 1);
-                } else if mx.abs() > LOCK_FLICK {
-                    (self.flick, self.flick_dir) = (FLICK_TICKS, if mx > 0.0 { 1 } else { -1 });
-                }
-            }
-            if self.flick > 0 {
-                self.flick -= 1;
-                pad.sticks[0] = if self.flick_dir > 0 { 0xff } else { 0x00 };
-                pad.sticks[1] = 0x80;
-                if self.flick == 0 {
-                    self.flick_rest = FLICK_REST;
-                }
-            } else if self.flick_rest > 0 {
-                self.flick_rest -= 1;
-            }
-            // Orbit camera: the mouse turns it by angle, 1:1; the right
-            // stick (controller or keys) by speed, eased in and out.
-            // Gyro aim (DualSense / DualShock 4), in camera degrees; not
-            // in menus or while locked on (the lock-on camera frames the
-            // target itself).
-            let gyro = self.gamepads.gyro_look(menu || locked);
-            m.first_person = orbit_camera && (self.controls.first_person || vr_eyes);
-            m.camera_shared = false;
-            m.orbit = if orbit_camera {
-                let mouse = self.controls.captured && !menu;
-                let (mx, my) = if mouse { look } else { (0.0, 0.0) };
-                // Gyro joins the mouse, in the same counts (0.15 degrees).
-                let (mx, my) = (mx + gyro.0 / 0.15, my + gyro.1 / 0.15);
-                let stick = |s: u8| {
-                    let v = (s as f32 - 128.0) / 127.0;
-                    let v = v.clamp(-1.0, 1.0);
-                    v * v.abs()
-                };
-                let raw = if menu || self.flick > 0 { (0.0, 0.0) } else { (stick(pad.sticks[0]), stick(pad.sticks[1])) };
-                self.stick_s.0 += (raw.0 - self.stick_s.0) * STICK_EASE;
-                self.stick_s.1 += (raw.1 - self.stick_s.1) * STICK_EASE;
-                if raw.0 == 0.0 && self.stick_s.0.abs() < 0.01 {
-                    self.stick_s.0 = 0.0;
-                }
-                if raw.1 == 0.0 && self.stick_s.1.abs() < 0.01 {
-                    self.stick_s.1 = 0.0;
-                }
-                let (sx, sy) = self.stick_s;
-                Some(sor_machine::OrbitIn {
-                    yaw: mx * ORBIT_PER_COUNT + std::mem::take(&mut self.vr_snap),
-                    pitch: -my * ORBIT_PER_COUNT,
-                    stick_yaw: sx * ORBIT_STICK_YAW,
-                    stick_pitch: -sy * ORBIT_STICK_PITCH,
-                })
-            } else {
-                None
-            };
-            // Plain mouse look also runs with the orbit on: it turns the
-            // game's camera whenever the orbit hands back (cutscene
-            // cameras, places the orbit cannot take).
-            let native = (self.controls.orbit_camera || self.controls.native_camera)
-                && self.controls.captured
-                && self.device.is_none()
-                && !menu;
-            m.cam_mouse = if native {
-                self.yaw_acc += look.0 * YAW_PER_COUNT;
-                let step = self.yaw_acc.trunc();
-                self.yaw_acc -= step;
-                // Pitch is held as an angle (up positive). The game tilts
-                // up to 0x154 units for full stick up and 640 for full down,
-                // so the angle is turned into the stick value that gives it.
-                self.pitch = (self.pitch - look.1 * YAW_PER_COUNT).clamp(-PITCH_DOWN, PITCH_UP);
-                let ry = if self.pitch >= 0.0 {
-                    -self.pitch * 128.0 / PITCH_UP
-                } else {
-                    -self.pitch * 128.0 / PITCH_DOWN
-                };
-                Some(sor_machine::CamMouse { yaw: step as i32, pitch: ry.round() as i16 })
-            } else {
-                self.yaw_acc = 0.0;
-                self.pitch = 0.0;
-                None
-            };
             // Analog pressure (off by default: the game never reads it).
             if let Some(p) = self.gamepads.pressure(pad.buttons) {
                 pad.pressure = Some(p);
@@ -2771,6 +2672,12 @@ impl Game {
                         pad.sticks = [0x80; 4];
                         // (Held Start also skips a movie, as offline.)
                         m.skip_event = b & btn::START != 0;
+                    } else if t.past_quit() && self.online.as_ref().is_some_and(|o| o.host) && sor_machine::transition::at_title(m) {
+                        // On past the opening movie and Press Start.
+                        pad.sticks = [0x80; 4];
+                        let tick_no = t.since.elapsed().as_millis() / 16;
+                        pad.buttons = if tick_no % 60 < 4 { btn::START } else { 0 };
+                        m.skip_event = pad.buttons != 0;
                     }
                 }
                 net_input = Some(sor_net::NetInput { ask, ..sor_net::NetInput::pad(&pad).with_host(m) });
@@ -2866,7 +2773,7 @@ impl Game {
                 if let Some(a) = assign {
                     for (k, d) in a.iter().enumerate().skip(1) {
                         let input = match d {
-                            Some(crate::gamepad::Device::Pad(p)) => crate::input::pad_from_state(self.gamepads.state_of(*p).unwrap_or_default()),
+                            Some(crate::gamepad::Device::Pad(_)) => crate::input::pad_from_state(self.live.seat_taps[k].step(self.gamepads.seat_state(k).unwrap_or_default(), menu)),
                             Some(crate::gamepad::Device::Keyboard) => kb_pad.unwrap_or_else(|| crate::input::pad_from_state(Default::default())),
                             None => continue,
                         };
@@ -2876,7 +2783,7 @@ impl Game {
                         m.plat.pads.unplug_tap();
                     }
                 } else if seated {
-                    let s2 = self.gamepads.state2().unwrap_or_default();
+                    let s2 = self.live.seat_taps[1].step(self.gamepads.seat_state(1).unwrap_or_default(), menu);
                     m.plat.pads.set_player_input(1, crate::input::pad_from_state(s2));
                 } else if m.plat.pads.tap.iter().any(|p| p.input.0.connected) {
                     m.plat.pads.unplug_tap();
@@ -2919,6 +2826,7 @@ impl Game {
         }
         let mut outs = if online {
             let input = net_input.unwrap_or_default();
+            self.game_step_watch();
             let (boot, o) = (&mut self.boot, self.online.as_mut().expect("online"));
             let r = self.timing.time(Part::Sim, || o.step(boot, input));
             self.sound_out.set_discard(false);
@@ -3025,7 +2933,10 @@ impl Game {
                 // A message window over the title (a choice): the game's
                 // own title next frame, so the message shows.
                 t.set_enabled(self.display.title_modern);
-                t.before_frame(self.menus.choice_up(tick));
+                // (Online every PC must draw the same title, and this PC's
+                // menu watch is not the same everywhere; the group is back
+                // in the lobby before the title can ask anything.)
+                t.before_frame(!online && self.menus.choice_up(tick));
             }
             if let Some(p) = &mut self.pause_screen {
                 p.update(tick);
@@ -3053,13 +2964,28 @@ impl Game {
             // picture while it is held through an area change or restart.
             let in_play = sor_machine::transition::travel(m).in_area && !self.travel.hiding();
             self.p2_bar = if in_play && self.coop.is_some() && !self.menus.active(tick) { crate::coop_hud::read(m, revives) } else { None };
+            // What drops the thing in Octavianus's hand (not over the
+            // cutscenes, which run with his hands full too).
+            let octavianus = self.controls.character() == 1 && !self.split_on;
+            self.drop_prompt = if in_play && octavianus && self.display.drop_prompt && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() && sor_machine::minimap::playing(m) {
+                let work = (0..4).fold(0u32, |v, i| v | (m.ram.rd(sor_machine::coop::PLAYER_SLOTS + i) as u32) << (8 * i));
+                crate::drop_prompt::held(&m.ram.main, work).and_then(|hand| Some((hand, crate::drop_prompt::press(&self.controls, self.device, hand)?)))
+            } else {
+                None
+            };
             // Co-op name tags over the players.
             let want = self.coop_menu.as_ref().map(|c| c.tags()).unwrap_or_default();
             // (Split screen: no tags, they follow the shared camera.)
             let marks = self.coop_menu.as_ref().map(|c| c.team_marks()).unwrap_or_default();
-            self.tags = if in_play && !(want.is_empty() && marks.is_empty()) && !self.split_on && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
+            // (Nobody is noticing anyone during the cutscenes.)
+            let notices = self.display.guard_notice && octavianus && sor_machine::minimap::playing(m);
+            self.tags = if in_play && !(want.is_empty() && marks.is_empty() && !notices) && !self.split_on && !self.menus.active(tick) && !self.settings.open && !sor_render::access::hud_hidden() {
                 let mut t = crate::coop_tags::read(m, &want);
                 t.extend(crate::coop_tags::read_marks(m, &marks));
+                if notices {
+                    // The guards noticing the player, and how far along.
+                    t.extend(crate::coop_tags::read_notices(m, 4 + marks.len()));
+                }
                 t
             } else {
                 Vec::new()
@@ -3098,6 +3024,18 @@ impl Game {
             } else {
                 None
             };
+            // For the pictures between this step and the next.
+            if self.display.live_step {
+                self.marks_on = (in_play && self.controls.lockon_marker && !self.menus.active(tick), !self.tags.is_empty());
+                let held = |work, point, hips| game_marks::Held { work, point, hips };
+                let wreath = m
+                    .lock_out
+                    .filter(|l| self.marks_on.0 && l.held)
+                    .map(|l| held(l.target, [l.pos[0], l.pos[1] + MARKER_LIFT, l.pos[2]], true));
+                let tags = self.tags.iter().map(|t| (t.clone(), held(t.work, t.point, false))).collect();
+                game_step::note(|| format!("marked,{},{:?},{:?}", tick + 1, self.marks_on, m.lock_out));
+                self.marks.step(tick + 1, game_marks::Marked { wreath, tags });
+            }
             self.marker_life = m
                 .lock_out
                 .and_then(|l| l.life.map(|(life, max)| (l.target, (life.max(0) as f32 / max as f32).clamp(0.0, 1.0))));
@@ -3131,6 +3069,7 @@ impl Game {
             let tris = self.native_tris.count(&nf);
             self.timing.add_triangles(tris, 0, true);
             self.fe.claim(claims, nf.frame.saturating_sub(8));
+            self.game_step.frame = (nf.frame, self.ticks + 1);
             if keep > 0 && native_after() {
                 // The frames handed over below are older than this one (the
                 // front end keeps it `keep` ticks) and never need it.
@@ -3187,6 +3126,7 @@ impl Game {
         });
         self.hide_fifo.push_back(self.travel.hiding() || cover_hold || restart);
         self.travel.ticked();
+        self.game_step_ran();
         // Local co-op split screen: a view per player (empty = one shared
         // picture). Never online: each PC shows its own picture there.
         let split = self.split_views();
@@ -3197,6 +3137,7 @@ impl Game {
             let expected = if i == last && native_later.is_some() { 2 } else { 1 };
             let input = if crate::picture_log::on() { self.input_fifo.pop_front() } else { None };
             let hide = self.hide_fifo.pop_front().unwrap_or(false);
+            let drawn_cam = self.game_step.frame_cam();
             // SOR_AREA_CHANGE=0: decided as the frame comes out.
             let hide = if crate::area_ahead::new_changes() { hide } else { self.travel.active || cover_hold };
             self.timing.add(Part::Vu1, fr.vu1_time);
@@ -3212,10 +3153,12 @@ impl Game {
                 // VR redraws the kept tick for each eye, so ticks are kept
                 // with VR on even without in-between frames.
                 let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
-                let keep = (self.display.inbetween && !fg_on) || self.vr.is_some() || !split.is_empty();
+                let keep = ((self.display.inbetween || self.display.live_step) && !fg_on) || self.vr.is_some() || !split.is_empty();
                 let split = split.clone();
                 let hold = hide || self.resume_hold > 0;
                 let queue = gpu.rt.pending_counter();
+                // Pictures at their own moment are on show: this one is only kept.
+                let unseen = self.vr.is_none() && self.game_step.showing();
                 // When this game frame was handed over: the next one comes
                 // about a game frame later (in-between frames must be done
                 // by then, see `inbetween`).
@@ -3266,8 +3209,11 @@ impl Game {
                         let slot = timer.as_ref().and_then(lock);
                         r.hold_picture = hold;
                         r.set_split(split);
+                        r.set_unseen(unseen);
                         if keep {
                             r.before_frame(&fr.commands);
+                        } else {
+                            r.no_replay_frame();
                         }
                         r.execute(&fr.commands, &fr.mem);
                         let executed = Instant::now();
@@ -3277,15 +3223,21 @@ impl Game {
                             // render thread draws it again between this
                             // picture and the next (see `inbetween`).
                             r.keep_frame(fr.commands, *fr.mem, fr.priv_regs);
+                            r.set_drawn_camera(drawn_cam);
                             // No in-between frames while the render thread
                             // is behind (a job waits behind this one).
                             let behind = queue.load(std::sync::atomic::Ordering::Acquire) > expected;
                             let replayable = r.can_replay() && !behind;
                             let kept = Instant::now();
-                            let pic = r.present_kept();
+                            let pic = if unseen {
+                                r.end_unseen();
+                                None
+                            } else {
+                                r.present_kept()
+                            };
                             job_lat(submitted, job_start, executed, kept);
                             crate::picture_log::game_job(submitted, job_start, executed, kept, Instant::now());
-                            let _ = tx.send((pic, replayable, submitted, Instant::now()));
+                            let _ = tx.send((pic, replayable, submitted));
                             wake_for_picture();
                         } else {
                             let kept = Instant::now();
@@ -3293,7 +3245,7 @@ impl Game {
                             r.give_back_mem(fr.mem);
                             job_lat(submitted, job_start, executed, kept);
                             crate::picture_log::game_job(submitted, job_start, executed, kept, Instant::now());
-                            let _ = tx.send((pic, false, submitted, Instant::now()));
+                            let _ = tx.send((pic, false, submitted));
                             wake_for_picture();
                         }
                         if let (Some(t), Some(s)) = (&timer, slot) {
@@ -3309,6 +3261,7 @@ impl Game {
         while self.hide_fifo.len() > keep {
             self.hide_fifo.pop_front();
         }
+        self.game_step.trim(keep);
         // This tick's meshes and textures go to the render thread behind the
         // finished frame, not in front of it: loading them (often 1-5 ms in
         // the arena, a different time each tick) made that frame's picture
@@ -4122,6 +4075,7 @@ impl Game {
     /// the other, so every picture came just after the game was done, waited
     /// for the next tick to be shown, and no in-between frame ever fitted.
     fn game_frame(&mut self) -> sor_machine::FrameOut {
+        self.game_step_begin();
         if !show_in_sim() || !self.pump_ok() {
             let boot = &mut self.boot;
             return self.timing.time(Part::Sim, || boot.frame());
@@ -4160,25 +4114,44 @@ impl Game {
     fn show_waiting(&mut self) {
         let now = Instant::now();
         let cap = self.frame_cap();
-        if !self.pacer.due(cap) || !self.gpu.as_ref().is_some_and(|g| g.surface.ready()) {
+        if self.vr.is_none() && self.game_step.showing() {
+            self.game_step_ask();
+        }
+        let slot = self.pacer.due(cap);
+        if !slot && !self.game_step.picture_due() || !self.gpu.as_ref().is_some_and(|g| g.surface.ready()) {
             return;
         }
         let gen = self.picture_gen;
         self.take_pictures();
-        self.release_paced(true);
         self.inbetween_frames(now);
         if self.picture_gen != gen {
-            self.pacer.drawn(cap, now);
+            // (A picture that came late for its redraw leaves the next
+            // redraw where it is.)
+            if slot {
+                self.pacer.drawn(cap, now);
+            }
             self.show_picture();
         }
     }
 
-    /// Takes the game's finished pictures from the render thread. With
-    /// even pacing a picture may wait for its time (`crate::even_pace`).
+    /// Before a redraw runs the game: a picture whose time has come
+    /// (`game_step`) goes on screen first, not after the game's step.
+    fn show_before(&mut self) {
+        if self.game_step.picture_due() && self.pump_ok() && self.gpu.as_ref().is_some_and(|g| g.surface.ready()) {
+            let gen = self.picture_gen;
+            self.game_step_frames(Instant::now());
+            if self.picture_gen != gen {
+                self.show_picture();
+            }
+        }
+    }
+
+    /// Takes the game's finished pictures from the render thread.
     fn take_pictures(&mut self) {
+        self.note_shown();
         let Some(gpu) = self.gpu.as_ref() else { return };
         let got: Vec<_> = gpu.pictures.try_iter().collect();
-        for (p, replayable, submitted, done) in got {
+        for (p, replayable, submitted) in got {
             let Some(p) = p else { continue };
             if self.clean_now {
                 self.clean_picture = Some(p.clone());
@@ -4187,19 +4160,19 @@ impl Game {
                 // The travel menu keeps the area's picture up.
                 continue;
             }
-            if self.pace_on() {
-                let now = Instant::now();
-                if let Some(due) = self.pace.arrive(now, submitted, done, replayable, self.inbetween.cost_ms()) {
-                    // An older picture still waiting is shown now.
-                    if let Some(old) = self.pace.hold(now, p, replayable, submitted, due) {
-                        self.use_game_picture(old.pic, old.replayable, old.submitted);
-                    }
-                    continue;
-                }
-            }
             self.use_game_picture(p, replayable, submitted);
         }
-        self.release_paced(false);
+    }
+
+    /// Pictures the GPU has finished since: when they came on screen goes to
+    /// the frame times, and how late they were to the even pacing.
+    fn note_shown(&mut self) {
+        while let Ok(s) = self.shown_rx.1.try_recv() {
+            self.timing.shown_at(s.due.map_or(s.done, |d| d.max(s.done)));
+            if let Some(m) = s.moment {
+                self.pace.done(m, s.done, s.due);
+            }
+        }
     }
 
     /// Even pacing is in play: on, with VSync off, no frame generation or
@@ -4216,31 +4189,20 @@ impl Game {
             && self.gpu.as_ref().is_some_and(|g| g.fg.is_none() && no_vsync(g.config.present_mode))
     }
 
-    /// Shows the picture even pacing holds once its time has come (at once
-    /// when pacing is no longer in play). `spin`: spin out the last stretch.
-    fn release_paced(&mut self, spin: bool) -> bool {
-        if self.pace.due().is_none() {
-            return false;
-        }
-        let force = !self.pace_on();
-        match self.pace.release(force, spin) {
-            Some(h) => {
-                self.use_game_picture(h.pic, h.replayable, h.submitted);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// A game frame's picture becomes the one shown.
     fn use_game_picture(&mut self, p: gpu::Texture, replayable: bool, submitted: Instant) {
         self.inbetween.real(Instant::now(), replayable, submitted, self.display.fps_cap);
         crate::picture_log::game_taken(submitted, self.inbetween.gen(), Instant::now());
+        if self.game_step.showing() {
+            // Pictures of a later moment are up (`game_step`).
+            return;
+        }
         // The game shows the frame before: this picture is alpha 0
         // of the newest frame's in-betweens.
         self.picture = Some(p);
         self.picture_gen += 1;
         self.picture_src = "tick";
+        self.moment = (self.picture_gen, self.pace.game(submitted));
         if let Some(gpu) = self.gpu.as_mut() {
             // In-betweens of the frame before that are still held: too late.
             gpu.held.clear();
@@ -4252,8 +4214,9 @@ impl Game {
     /// In-between frames: takes a finished one, and asks for the next when
     /// the render thread is idle (see `crate::inbetween`).
     fn inbetween_frames(&mut self, now: Instant) {
-        // Even pacing at a steady 60: no in-betweens (all or nothing).
-        let paced = self.pace_on() && !self.pace.between();
+        if self.game_step_frames(now) {
+            return;
+        }
         let Some(gpu) = self.gpu.as_mut() else { return };
         while let Ok((gen, took, p, at, alpha)) = gpu.replays.try_recv() {
             if self.inbetween.done(gen, took, now) && !self.travel_hold {
@@ -4276,6 +4239,8 @@ impl Game {
                 self.picture = Some(p);
                 self.picture_gen += 1;
                 self.picture_src = "between";
+                let period = self.clock.tick_duration();
+                self.moment = (self.picture_gen, self.pace.between(period.mul_f64(k.fract())));
                 gpu.shown_key = k;
                 self.timing.shown();
             }
@@ -4286,7 +4251,7 @@ impl Game {
         let vr = self.vr.as_ref().is_some_and(|v| v.running());
         // DLSS frame generation makes the in-between frames itself.
         let fg_on = gpu.fg.as_ref().is_some_and(|f| f.active);
-        let on = self.display.inbetween && !fg_on && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running && !self.load_warm.active() && !paced;
+        let on = self.display.inbetween && !fg_on && !vr && !self.settings.open && self.modern.photo.is_none() && self.boot.state == RunState::Running && !self.load_warm.active();
         // A load warm-up: the newest frame drawn again, never shown.
         if let Some(tx) = self.load_warm.want_replay(gpu.rt.pending() == 0, now) {
             gpu.rt.run(move |r| {
@@ -4505,10 +4470,16 @@ impl Game {
             // last one owed `alpha` of a tick ago, the ones before a tick apart).
             let period = self.clock.tick_duration();
             let back = period.mul_f32(step.alpha.clamp(0.0, 1.0));
+            if ran > 0 {
+                self.show_before();
+            }
             for k in 0..ran {
                 let behind = u32::try_from(ran).unwrap_or(u32::MAX).saturating_sub(1 + u32::try_from(k).unwrap_or(0));
                 self.tick_slot = now.checked_sub(back + period * behind);
                 self.tick();
+                if behind == 0 && self.vr.is_none() && self.game_step.showing() {
+                    self.game_step_ask();
+                }
                 if self.take_recap() || self.take_travel() {
                     break;
                 }
@@ -4547,7 +4518,6 @@ impl Game {
         }
         self.rprof.mark(RP_TICKS);
         self.take_pictures();
-        self.release_paced(true);
         self.rprof.mark(RP_PICTURES);
         self.inbetween_frames(Instant::now());
         self.rprof.mark(RP_INBETWEEN);
@@ -4566,6 +4536,8 @@ impl Game {
     /// Brings the overlays up to date and shows them over the newest
     /// picture (nothing when both are as last shown, see `present_pace`).
     fn show_picture(&mut self) {
+        self.marks_with_picture();
+        let even = self.pace_on();
         let Some(gpu) = self.gpu.as_mut() else { return };
         let tail0 = Instant::now();
         // The overlays below are brought up to date first (none of them
@@ -4629,7 +4601,7 @@ impl Game {
                     || self.marker_painted.elapsed().as_secs_f32() >= 1.0 / 62.0);
             // The worker's wreath, if it is still the size shown.
             if let Some(c) = wreath_done.take().filter(|c| c.w == size && gpu.marker_paint.is_some_and(|p| p.0 == size)) {
-                gpu.marker_ui.upload(&gpu.rt.device, &gpu.rt.queue, &c, at.0, at.1);
+                gpu.marker_ui.upload_bytes(&gpu.rt.device, &gpu.rt.queue, c.w, c.h, &c.bytes, at.0, at.1);
                 gpu.marker_at = Some(at);
             }
             // Only the life draining (same size and style): painted on
@@ -4674,15 +4646,23 @@ impl Game {
             let ky = 1.0 / fov;
             let x = r[0] + r[2] * (0.5 + (t.at.0 - 0.5) * kx);
             let y = r[1] + r[3] * (0.5 + (t.at.1 - 0.5) * ky);
-            let (tw, th) = crate::coop_tags::size(r[3]);
+            let (tw, th) = if t.notice.is_some() { crate::coop_tags::notice_size(r[3]) } else { crate::coop_tags::size(r[3]) };
             let k = t.player.min(crate::coop_tags::MAX - 1);
-            let key = (t.text.clone(), t.colour.map(f32::to_bits), tw, th);
+            let key = (t.text.clone(), t.colour.map(f32::to_bits), t.notice, tw, th);
             if gpu.tag_key[k].as_ref() != Some(&key) {
-                let canvas = crate::coop_tags::paint(&gpu.coop_fonts, tw, th, &t.text, t.colour);
+                let canvas = match t.notice {
+                    Some(n) => crate::coop_tags::paint_notice(&gpu.coop_fonts, tw, th, n),
+                    None => crate::coop_tags::paint(&gpu.coop_fonts, tw, th, &t.text, t.colour),
+                };
                 gpu.tag_ui[k].upload(&gpu.rt.device, &gpu.rt.queue, &canvas, 0, 0);
                 gpu.tag_key[k] = Some(key);
             }
-            gpu.tag_ui[k].place((x - tw as f32 / 2.0).max(0.0) as u32, (y - th as f32).max(0.0) as u32);
+            let (px, py) = if t.notice.is_some() {
+                crate::coop_tags::inside(r, tw as f32, th as f32, x, y)
+            } else {
+                ((x - tw as f32 / 2.0).max(0.0) as u32, (y - th as f32).max(0.0) as u32)
+            };
+            gpu.tag_ui[k].place(px, py);
             tags_shown[k] = true;
         }
         // Player 2's life bar (local co-op), top right of the picture.
@@ -4699,6 +4679,23 @@ impl Game {
                 gpu.coop_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
                 gpu.coop_at = Some(at);
             }
+        });
+        // The drop prompt, under Octavianus's item box; painted when the
+        // key, the device or the size changes.
+        gpu.drop_at = self.drop_prompt.as_ref().map(|(hand, press)| {
+            let (w, h) = (gpu.config.width, gpu.config.height);
+            let spread = if gpu.settings.fix_2d { gpu.settings.hud_aspect } else { f32::INFINITY };
+            let r = crate::coop_hud::hud_area(gpu.settings.picture_rect(w, h), spread);
+            let (dh, x, y) = crate::drop_prompt::layout(r, sor_render::access::hud_scale(), *hand);
+            if gpu.drop_key.as_ref().is_none_or(|k| k.0 != *press || k.1 != dh) {
+                let canvas = crate::drop_prompt::paint(&gpu.coop_fonts, dh, press);
+                gpu.drop_ui.upload(&gpu.rt.device, &gpu.rt.queue, &canvas, x, y);
+                gpu.drop_key = Some((press.clone(), dh));
+                // A new picture on it: never taken for the one last shown.
+                self.presented.shown = None;
+            }
+            gpu.drop_ui.place(x, y);
+            (x, y)
         });
         // HUD style Modern: the PC crowd meter, bottom right of the HUD
         // area, repainted while it moves or glows.
@@ -4727,7 +4724,7 @@ impl Game {
             // The worker's picture, if it is still the size and place
             // shown.
             if let Some(c) = crowd_done.take().filter(|c| c.w == cw && c.h == ch && gpu.crowd_key.is_some_and(|k| k.3 == cw && k.4 == x && k.5 == y)) {
-                gpu.crowd_ui.upload(&gpu.rt.device, &gpu.rt.queue, &c, x, y);
+                gpu.crowd_ui.upload_bytes(&gpu.rt.device, &gpu.rt.queue, c.w, c.h, &c.bytes, x, y);
             }
             // Animation (same size and place as shown): on the worker. A
             // new place or the first paint: here, at once.
@@ -4813,7 +4810,9 @@ impl Game {
             gpu.marker_at,
             gpu.marker_paint,
             gpu.coop_at,
+            gpu.drop_at,
             gpu.crowd_key,
+            (self.display.perf, self.display.frame_graph, self.timing.stats.serial),
         );
         if paced {
             let plain = !self.settings.open
@@ -4830,8 +4829,9 @@ impl Game {
                 && self.modern.photo.is_none()
                 && self.toast.is_none()
                 && self.online.is_none()
-                && self.display.perf == crate::perf_overlay::Level::Off
-                && !self.display.frame_graph
+                // The performance overlay only changes with a new picture (its
+                // graph) or new numbers (twice a second, in `shown_now`).
+                && (perf_pace() || (self.display.perf == crate::perf_overlay::Level::Off && !self.display.frame_graph))
                 && !self.debug.enabled
                 && !tags_shown.contains(&true)
                 && !minimap_new;
@@ -4872,6 +4872,7 @@ impl Game {
             format: Some(gpu.config.format),
             ..Default::default()
         });
+        let new_picture = self.presented.gen != self.picture_gen;
         self.presented = Presented { gen: self.picture_gen, shown: Some(shown_now), at: Instant::now() };
         let tail_acq = Instant::now();
         let picture = &self.picture;
@@ -4954,6 +4955,11 @@ impl Game {
         let lobby_shown = self.lobby_shown;
         let dbg = &self.debug;
         let _busy = crate::bootlog::open().then(|| crate::bootlog::Busy::new("drawing and showing the picture"));
+        // Its moment on the game's clock, and with even pacing when it is to
+        // be seen: the GPU holds it back until then, nothing here waits.
+        let moment = self.moment.1.filter(|_| new_picture && self.moment.0 == self.picture_gen);
+        let due = moment.filter(|_| paced && even).and_then(|m| self.pace.due(m, sor_render::gpu_frame_ms()));
+        let finished = std::cell::Cell::new(None);
         let tail_prep = Instant::now();
         let tail_sub = std::cell::Cell::new(tail_prep);
         let tail_pres = std::cell::Cell::new(tail_prep);
@@ -5008,6 +5014,10 @@ impl Game {
             if p2_shown.is_some() {
                 let size = (gpu.config.width, gpu.config.height);
                 gpu.coop_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
+            }
+            if gpu.drop_at.is_some() {
+                let size = (gpu.config.width, gpu.config.height);
+                gpu.drop_ui.draw(&gpu.rt.queue, &mut enc, &view, size, 0.0);
             }
             for (k, shown) in tags_shown.iter().enumerate() {
                 if *shown {
@@ -5112,11 +5122,20 @@ impl Game {
             mark(Mark::SubmitEnd);
             mark(Mark::PresentStart);
             tail_pres.set(Instant::now());
-            frame.present();
+            finished.set(Some(frame.present_at(due)));
             mark(Mark::PresentEnd);
         });
         let tail_end = Instant::now();
-        crate::picture_log::presented(tail_acq, tail_sub.get(), tail_pres.get(), tail_end);
+        if let Some(at) = finished.get() {
+            crate::picture_log::presented(at.0, tail_acq, tail_sub.get(), tail_pres.get(), tail_end);
+            if new_picture {
+                let tx = self.shown_rx.0.clone();
+                gpu.rt.queue.when_done(at, move |done| {
+                    crate::picture_log::finished(at.0, done, due);
+                    let _ = tx.send(ShownAt { moment, done, due });
+                });
+            }
+        }
         let t = &mut self.rprof.tail;
         let mut prev = tail0;
         for (i, at) in [tail_ovl, tail_acq, tail_prep, tail_sub.get(), tail_pres.get(), tail_end].into_iter().enumerate() {
@@ -5579,6 +5598,12 @@ impl ApplicationHandler for Game {
         self.settings_test_step(el);
         self.play_test_step(el);
         self.rprof.sums[RP_WAITHOOK] += hook.elapsed();
+        // Pictures from beside the game are asked for, and late ones shown,
+        // between redraws too: at a low cap the next redraw is too late.
+        if self.game_step.beside() && !self.pacer.due(self.frame_cap()) && self.pump_ok() {
+            self.show_waiting();
+        }
+        let look = self.game_step.look_at();
         let Some(gpu) = &self.gpu else { return };
         // The frame cap: sleep (still taking input) until close to the
         // next frame's time; the pacer spins the last stretch.
@@ -5589,8 +5614,7 @@ impl ApplicationHandler for Game {
                 gpu.window.request_redraw();
             }
             Err(at) => {
-                // A paced picture due before then: wake for it.
-                let at = self.pace.due().map_or(at, |d| at.min(d.checked_sub(crate::even_pace::SPIN).unwrap_or(d)));
+                let at = look.map_or(at, |t| at.min(t));
                 self.rprof.waited(at);
                 el.set_control_flow(ControlFlow::WaitUntil(at));
             }
@@ -5690,6 +5714,15 @@ fn present_pace() -> bool {
     *ON.get_or_init(|| std::env::var("SOR_PRESENT_PACE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `SOR_PERF_PACE` (on by default): the performance overlay does not make
+/// the window show a picture again. 0: with it on, every redraw presents
+/// (~350 repeats a second in the arena, each one a pass over the whole
+/// window, and new pictures waited behind them), as before.
+fn perf_pace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_PERF_PACE").map_or(true, |v| v.trim() != "0"))
+}
+
 /// `SOR_BETWEEN_GUARD` (on by default): a free-timing in-between starts
 /// only when the next game picture can still come on time after it, and
 /// in-betweens pause for 2 s when game pictures keep coming late after them
@@ -5734,7 +5767,10 @@ type OverlaysShown = (
     Option<(u32, u32, u32)>,
     Option<(u32, u8, u16, u16)>,
     Option<(u32, u32, u32, u32, crate::coop_hud::P2Bar)>,
+    Option<(u32, u32)>,
     Option<(i32, i64, u8, u32, u32, u32)>,
+    // The performance overlay: how much, its graph, which numbers.
+    (crate::perf_overlay::Level, bool, u64),
 );
 
 /// The last present: picture generation, overlays, when.
@@ -5742,6 +5778,24 @@ struct Presented {
     gen: u64,
     shown: Option<OverlaysShown>,
     at: Instant,
+}
+
+/// A picture the GPU has finished (`Game::note_shown`).
+struct ShownAt {
+    /// Its moment on the game's clock, where known.
+    moment: Option<Instant>,
+    done: Instant,
+    /// When even pacing shows it.
+    due: Option<Instant>,
+}
+
+/// Dropped first: nothing may still wait for the device's work when it goes.
+struct SettleGpu;
+
+impl Drop for SettleGpu {
+    fn drop(&mut self) {
+        gpu::settle_done();
+    }
 }
 
 /// A present mode that never waits for the screen's refresh.
@@ -6090,7 +6144,7 @@ impl Game {
                     println!("perf test: {l}");
                 }
                 println!("perf test: {}", self.inbetween.line());
-        println!("perf test: {}", self.pace.line());
+                println!("perf test: {}", self.pace.line());
                 println!("perf test: {}", sor_render::gpu_profile_text());
                 if let Some(r) = self.timing.record.as_ref() {
                     for l in r.summary() {
@@ -6189,6 +6243,18 @@ impl Game {
             }
             2 => {
                 let print = t.last_print.elapsed().as_secs_f64() >= 5.0;
+                // What the guards know, whenever it changes.
+                if let Some(m) = self.boot.machine() {
+                    static LAST: std::sync::Mutex<(usize, usize, u8)> = std::sync::Mutex::new((0, 0, 0));
+                    let ram = &m.ram.main;
+                    let n = sor_machine::guard_notice::global().notices(ram);
+                    let now = (n.len(), n.iter().filter(|n| n.sure).count(), ram[0x4e_7cf4] /* classENEMY_MAN, the area's */);
+                    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                    if *last != now {
+                        *last = now;
+                        println!("online test: {waited:.1} s: guards noticing {}, sure {}, alarm level {}", now.0, now.1, now.2);
+                    }
+                }
                 // Back in the lobby after `SOR_ONLINE_TEST_QUIT`: again.
                 if t.since.elapsed().as_secs_f64() > 1.0 && self.online.as_ref().is_some_and(|o| o.host && !o.lobby.starting && matches!(o.phase, crate::online::Phase::Lobby) && o.seated() >= crate::online_test::players_wanted()) {
                     println!("online test: {waited:.0} s: back in the lobby: begin again");
@@ -6201,6 +6267,7 @@ impl Game {
                     let d = &mut self.display;
                     d.instant_fades = !d.instant_fades;
                     d.draw_distance = if d.draw_distance == 1 { 4 } else { 1 };
+                    d.people_detail = !d.people_detail;
                     d.blood_pools = if d.blood_pools == 512 { 64 } else { 512 };
                     self.cull_now = (2.0, 1.5);
                     self.cull.set(2.0, 1.5);

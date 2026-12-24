@@ -80,7 +80,7 @@ impl RrFrameInfo {
         self.view_to_clip = c.view_to_clip;
         // The frame was traced moved by the scene's jitter; RR takes it
         // with DLSS's sign (SOR_RR_JITTER=- flips it, =0 drops it).
-        self.jitter = match std::env::var("SOR_RR_JITTER").as_deref().map(str::trim) {
+        self.jitter = match sor_fast::env::var("SOR_RR_JITTER").as_deref().map(str::trim) {
             Ok("0") => [0.0; 2],
             Ok("-") => [-c.jitter[0], -c.jitter[1]],
             _ => c.jitter,
@@ -163,6 +163,13 @@ impl RrJob {
 /// RR features kept at once (one per render and output size in use).
 const RR_SIZES: usize = 2;
 
+/// Whether the feature of the size used before may go: unused for a minute
+/// of pictures, and a load is on screen (freeing it waits for the graphics
+/// card, and so would making it again if the new area wanted it).
+fn spare_over(kept: usize, calls: u64, switched: u64) -> bool {
+    kept > 1 && switched + 3600 < calls && sor_native::warm::warming()
+}
+
 /// NGX on the renderer's device and one RR feature at the path tracer's
 /// size.
 pub struct PtRrVk {
@@ -174,6 +181,9 @@ pub struct PtRrVk {
     features: Vec<RayReconstructionVk>,
     /// Features made so far (logged).
     made: u32,
+    /// Pictures cleaned so far, and at the last change of size.
+    calls: u64,
+    switched: u64,
     sdk: RrSdkVk,
     _ctx: Arc<Context>,
 }
@@ -208,7 +218,7 @@ impl PtRrVk {
         // the extensions were checked above; `_ctx` keeps the device alive
         // until the SDK (dropped first) is gone.
         let sdk = unsafe { RrSdkVk::new(&handles, sor_upscale::DEFAULT_PROJECT_ID, &app_data) }?;
-        Ok(PtRrVk { features: Vec::new(), made: 0, sdk, _ctx: ctx.clone() })
+        Ok(PtRrVk { features: Vec::new(), made: 0, calls: 0, switched: 0, sdk, _ctx: ctx.clone() })
     }
 
     /// Whether a feature from `render` to `output` pixels exists.
@@ -230,10 +240,15 @@ impl PtRrVk {
         // every image in GENERAL.
         let cb = rt.external_commands(&inputs);
         let mut reset = frame.reset;
+        self.calls += 1;
         if let Some(i) = self.features.iter().position(|f| f.render_size() == size && f.output_size() == out) {
+            if i + 1 < self.features.len() {
+                self.switched = self.calls;
+            }
             let f = self.features.remove(i);
             self.features.push(f);
         } else {
+            self.switched = self.calls;
             if self.features.len() >= RR_SIZES {
                 // Drop first: it waits for the device, then frees the old one.
                 self.features.remove(0);
@@ -251,6 +266,9 @@ impl PtRrVk {
             }
             self.features.push(f);
             reset = true;
+        }
+        if spare_over(self.features.len(), self.calls, self.switched) {
+            self.features.remove(0);
         }
         let image = |i: g::Image| {
             let (image, view, format, size) = rt.raw_image(i);
@@ -291,6 +309,8 @@ impl PtRrVk {
 pub struct PtRrDx12 {
     features: Vec<RayReconstructionDx12>,
     made: u32,
+    calls: u64,
+    switched: u64,
     sdk: RrSdkDx12,
     _ctx: Arc<rhi_dx12::Context>,
 }
@@ -305,7 +325,7 @@ impl PtRrDx12 {
         }
         let app_data: PathBuf = std::env::temp_dir().join("sor-ngx");
         let sdk = RrSdkDx12::new(&ctx.device, sor_upscale::DEFAULT_PROJECT_ID, &app_data)?;
-        Ok(PtRrDx12 { features: Vec::new(), made: 0, sdk, _ctx: ctx.clone() })
+        Ok(PtRrDx12 { features: Vec::new(), made: 0, calls: 0, switched: 0, sdk, _ctx: ctx.clone() })
     }
 
     /// Whether a feature from `render` to `output` pixels exists.
@@ -321,10 +341,15 @@ impl PtRrDx12 {
         }
         let list = rt.external_commands(&job.reads(), &[job.result]);
         let mut reset = frame.reset;
+        self.calls += 1;
         if let Some(i) = self.features.iter().position(|f| f.render_size() == size && f.output_size() == out) {
+            if i + 1 < self.features.len() {
+                self.switched = self.calls;
+            }
             let f = self.features.remove(i);
             self.features.push(f);
         } else {
+            self.switched = self.calls;
             if self.features.len() >= RR_SIZES {
                 let old = self.features.remove(0);
                 rt.drop_when_done(Box::new(old));
@@ -341,6 +366,10 @@ impl PtRrDx12 {
             }
             self.features.push(f);
             reset = true;
+        }
+        if spare_over(self.features.len(), self.calls, self.switched) {
+            let old = self.features.remove(0);
+            rt.drop_when_done(Box::new(old));
         }
         let raw = |i: g::Image| rt.raw_image(i);
         let (color, diffuse, specular, normals, depth, motion, output) = (
@@ -487,6 +516,9 @@ pub fn rr_fake() -> bool {
 pub struct UpResolve {
     /// The picture is an in-between one.
     pub between: bool,
+    /// RR writes into the shown picture itself: linear light, for the host
+    /// to turn into display values.
+    pub linear: bool,
     pub render: [u32; 2],
     pub output: [u32; 2],
     pub quality: RrQuality,
@@ -626,7 +658,7 @@ impl PtDenoiser {
     /// size), and back into `picture`. `motion` is as large as `picture`.
     /// On `Err` RR stays off from now on and `shown` holds nothing.
     pub fn up_resolve<G: RrHost>(&mut self, gpu: &mut G, picture: g::Image, motion: g::Image, shown: g::Image, r: &UpResolve) -> Result<(), String> {
-        let i = self.up.colour(gpu, r.between, picture, r.render, r.output).ok_or("no traced picture waits")?;
+        let i = self.up.colour(gpu, r.between, picture, r.render, r.output, r.linear.then_some(shown)).ok_or("no traced picture waits")?;
         let now = Instant::now();
         let mut info = RrFrameInfo { reset: r.reset, ..Default::default() };
         info.frame_time_ms = self.up_last.replace(now).map_or(0.0, |t| now.duration_since(t).as_secs_f32() * 1000.0);
@@ -646,7 +678,7 @@ impl PtDenoiser {
             return Err(e);
         }
         gpu.timer("pt_rr_show");
-        self.up.finish(gpu, &i, shown, picture);
+        self.up.finish(gpu, &i, (!r.linear).then_some(shown), picture);
         gpu.end_timer();
         Ok(())
     }

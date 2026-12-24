@@ -25,7 +25,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         // One core left is the game's: nothing to spread.
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        std::env::var("SOR_RECORD_BESIDE").map_or(cores > 2, |v| v.trim() != "0")
+        sor_fast::env::var("SOR_RECORD_BESIDE").map_or(cores > 2, |v| v.trim() != "0")
     })
 }
 
@@ -114,6 +114,21 @@ impl<T> Lent<T> {
 
     pub(crate) fn is_none(&self) -> bool {
         !self.is_some()
+    }
+
+    /// Whether it is here now, taking it back if the helper is done
+    /// (never waits).
+    pub(crate) fn is_back(&self) -> bool {
+        if let Some(rx) = self.away.take() {
+            match rx.try_recv() {
+                Ok(v) => assert!(self.here.set(v).is_ok(), "lent twice"),
+                Err(_) => {
+                    self.away.set(Some(rx));
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -236,6 +251,15 @@ mod tests {
             }
         }
         assert_eq!(l.as_mut().cloned(), Some((1..200).collect::<Vec<u32>>()));
+        assert!(l.is_back());
+        let (go, wait) = sync_channel::<()>(1);
+        l.lend(move |_| wait.recv().unwrap());
+        assert!(!l.is_back() && l.is_away());
+        go.send(()).unwrap();
+        while !l.is_back() {
+            std::thread::yield_now();
+        }
+        assert!(!l.is_away() && l.as_ref().is_some());
         l.set(None);
         assert!(l.is_none());
     }

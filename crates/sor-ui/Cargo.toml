@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+sor-fast.workspace = true
 gpu = { package = "sor-gpu", path = "../sor-gpu" }
 bytemuck = { version = "1", features = ["derive"] }
 

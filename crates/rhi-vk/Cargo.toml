@@ -10,6 +10,7 @@ publish = false
 # `unsafe` (Vulkan calls). Every unsafe block says why it is sound.
 
 [dependencies]
+sor-fast.workspace = true
 ash = "0.38"
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 naga = { version = "31", features = ["wgsl-in", "spv-out"] }

@@ -12,7 +12,7 @@
 //! two joints only (the upper body leans, the head turns), so a square of
 //! hundreds costs a few matrices a person.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use crate::crowd::{hash, ident, mul, rot, translate, unit, Texture};
 use crate::items::{Mat4, MeshKey, ModelMesh, StageMesh, StageVertex};

@@ -38,16 +38,13 @@ fn log() -> bool {
 fn touch(colour: Option<&PathBuf>, extra: &[PathBuf], buf: &mut Vec<u8>) -> usize {
     use std::io::Read;
     let beside = colour.map(|c| super::material_map_files(c)).unwrap_or_default();
-    let all = colour.into_iter().chain(beside.iter().map(|(_, p)| p)).chain(extra);
+    let extra = extra.iter().filter(|p| !super::map_kind(p).is_some_and(super::unread));
+    let all = colour.into_iter().chain(beside.iter().filter(|m| !super::unread(m.0)).map(|(_, p)| p)).chain(extra);
     all.filter(|p| {
         buf.clear();
         std::fs::File::open(p).and_then(|mut f| f.read_to_end(buf)).is_ok()
     })
     .count()
-}
-
-fn bytes(r: &Replacement) -> usize {
-    4 * (r.texels.len() + r.maps.iter().map(|m| m.texels.len()).sum::<usize>())
 }
 
 #[derive(Default)]
@@ -63,8 +60,9 @@ struct State {
     skip: HashSet<u64>,
     /// Counts [`Ahead::clear`]s: results of an older one are dropped.
     gen: u64,
-    /// Bytes read and not taken yet.
+    /// Bytes read and not taken yet, and the most of them.
     held: usize,
+    cap: usize,
     /// No longer wanted: freed on the thread (hundreds of MB at times).
     old: Vec<Arc<Replacement>>,
     /// What is left of the lists, freed there too.
@@ -125,21 +123,21 @@ pub(super) struct Ahead {
 
 impl Ahead {
     pub(super) fn new(cap: usize) -> Option<Ahead> {
-        let shared = Arc::new(Shared { state: Mutex::default(), wake: Condvar::new(), wake_touch: Condvar::new() });
+        let shared = Arc::new(Shared { state: Mutex::new(State { cap, ..State::default() }), wake: Condvar::new(), wake_touch: Condvar::new() });
         let (tx, rx) = channel();
         let s = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("texture packs ahead".into())
             .spawn(move || loop {
                 let mut st = s.lock();
-                while !st.stop && st.old.is_empty() && st.rest.is_empty() && (st.jobs.is_empty() || st.held >= cap) {
+                while !st.stop && st.old.is_empty() && st.rest.is_empty() && (st.jobs.is_empty() || st.held >= st.cap) {
                     st = s.wake.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
                 if st.stop {
                     break;
                 }
                 let old = (std::mem::take(&mut st.old), std::mem::take(&mut st.rest));
-                let job = if st.held < cap { st.jobs.pop_front() } else { None };
+                let job = if st.held < st.cap { st.jobs.pop_front() } else { None };
                 let gen = st.gen;
                 let job = job.filter(|j| !st.skip.contains(&j.id));
                 drop(st);
@@ -150,7 +148,7 @@ impl Ahead {
                     if st.gen != gen {
                         continue;
                     }
-                    st.held += bytes(&r);
+                    st.held += r.bytes();
                     drop(st);
                     if tx.send((gen, plan.id, r)).is_err() {
                         break;
@@ -179,12 +177,23 @@ impl Ahead {
         st.touched = 0;
         st.since = Some(Instant::now());
         st.skip.clear();
-        st.held = st.held.saturating_sub(gone.iter().map(|r| bytes(r)).sum());
+        st.held = st.held.saturating_sub(gone.iter().map(|r| r.bytes()).sum());
         st.old.extend(gone);
         st.rest.push(rest);
         drop(st);
         self.shared.wake.notify_one();
         self.shared.wake_touch.notify_all();
+    }
+
+    /// The most memory it may hold from now on.
+    pub(super) fn set_cap(&self, cap: usize) {
+        self.shared.lock().cap = cap;
+        self.shared.wake.notify_one();
+    }
+
+    /// Bytes read and not taken yet.
+    pub(super) fn held(&self) -> usize {
+        self.shared.lock().held
     }
 
     /// The area itself has asked for `id`.
@@ -197,7 +206,7 @@ impl Ahead {
         self.finished();
         let r = self.done.remove(&id)?;
         let mut st = self.shared.lock();
-        st.held = st.held.saturating_sub(bytes(&r));
+        st.held = st.held.saturating_sub(r.bytes());
         drop(st);
         self.shared.wake.notify_one();
         Some(r)
@@ -226,7 +235,7 @@ impl Ahead {
             // Read twice (a new list came while it was being read).
             if let Some(twice) = self.done.insert(id, r) {
                 let mut st = self.shared.lock();
-                st.held = st.held.saturating_sub(bytes(&twice));
+                st.held = st.held.saturating_sub(twice.bytes());
             }
         }
     }

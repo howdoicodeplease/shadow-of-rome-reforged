@@ -172,6 +172,40 @@ fn pt_light_count() -> u32 {
     return min(pt.counts.x, arrayLength(&pt_lights));
 }
 
+// The lists of `rt::light_grid`, behind the lights: which of them reach the
+// cell `x` is in. Where there is none, every light is on the list.
+const PT_GRID = vec3<f32>(16.0, 4.0, 16.0);
+const PT_GRID_HELD: u32 = 48u;
+
+struct PtLightList {
+    // The cell's first record; how many numbers to read at most.
+    at: u32,
+    most: u32,
+    listed: bool,
+}
+
+fn pt_lights_near(x: vec3<f32>) -> PtLightList {
+    if !pt_flag2(PT2_LIGHT_GRID) {
+        return PtLightList(0u, pt_light_count(), false);
+    }
+    let size = max(frame.room_hi.xyz - frame.room_lo.xyz, vec3<f32>(1.0));
+    let c = vec3<u32>(clamp(floor((x - frame.room_lo.xyz) / size * PT_GRID), vec3<f32>(0.0), PT_GRID - 1.0));
+    return PtLightList(pt_light_count() + 2u * (c.x + 16u * (c.y + 4u * c.z)), PT_GRID_HELD, true);
+}
+
+// The number of the list's light `k`, at least `lights` (the count) past
+// its end. Light 0, the sun, is on no list: it has a ray of its own.
+fn pt_list_light(list: PtLightList, k: u32) -> u32 {
+    if !list.listed {
+        return k;
+    }
+    let word = k / 3u;
+    let record = pt_lights[list.at + word / 8u];
+    let four = select(record.pos_dir, record.color, (word & 4u) != 0u);
+    let i = (u32(four[word & 3u]) >> (8u * (k % 3u))) & 255u;
+    return select(i, 0xffffffffu, i == 0u);
+}
+
 fn pt_light_at(i: u32, x: vec3<f32>) -> PtLightSample {
     let light = pt_lights[i];
     var s: PtLightSample;
@@ -212,7 +246,8 @@ fn pt_di_target(s: PtSurf, i: u32) -> f32 {
     }
     let ls = pt_light_at(i, s.pos);
     let c = dot(s.n, ls.l);
-    if c <= 0.0 {
+    // Behind the surface, or out of the light's reach: no shine to work out.
+    if c <= 0.0 || all(ls.li <= vec3<f32>(0.0)) {
         return 0.0;
     }
     let f = s.diff * c + pt_spec_brdf(s.n, s.v, ls.l, s.f0, s.rough);
@@ -257,13 +292,26 @@ fn pt_nee(pos: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     if count == 0u {
         return vec3<f32>(0.0);
     }
+    // The light picked, and one over the chance it had (`up / down`). Both
+    // ways to pick end at the one shadow ray below: a compiled shader holds
+    // a copy of the ray code for every place that calls it, and pixels in
+    // different copies wait for each other.
+    var pick = 0u;
+    var up = 0.0;
+    var down = 1.0;
     if rt_room() {
         // Real lights: the pick follows what each would give unshadowed
         // (most windows are nowhere near).
         var sum = 0.0;
-        var pick = 0u;
         var pw = 0.0;
-        for (var k = 0u; k < min(count, 32u); k += 1u) {
+        let list = pt_lights_near(pos);
+        // The sun first, then the list (all of them where there is none).
+        let first = select(0u, 1u, list.listed);
+        for (var j = 0u; j < list.most + first; j += 1u) {
+            let k = select(pt_list_light(list, j - min(j, first)), 0u, j < first);
+            if k >= count {
+                break;
+            }
             let g = pt_light_at(k, pos);
             let w = rt_luma(g.li) * max(dot(n, g.l), 0.0);
             sum += w;
@@ -275,31 +323,28 @@ fn pt_nee(pos: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
         if pw <= 0.0 {
             return vec3<f32>(0.0);
         }
-        let g = pt_light_at(pick, pos);
-        if !pt_visible(pos, n, g) {
-            return vec3<f32>(0.0);
-        }
-        return albedo * g.li * (max(dot(n, g.l), 0.0) * sum / pw);
-    }
-    // Half the samples go to the directional lights and half to the point
-    // lights when there are both (each set picked uniformly).
-    let dirs = min(pt.counts3.x, count);
-    let points = count - dirs;
-    var i = 0u;
-    var inv_pdf = f32(count);
-    if dirs > 0u && points > 0u {
-        let u = pt_rand();
-        if u < 0.5 {
-            i = min(u32(u * 2.0 * f32(dirs)), dirs - 1u);
-            inv_pdf = 2.0 * f32(dirs);
-        } else {
-            i = dirs + min(u32((u - 0.5) * 2.0 * f32(points)), points - 1u);
-            inv_pdf = 2.0 * f32(points);
-        }
+        up = sum;
+        down = pw;
     } else {
-        i = min(u32(pt_rand() * f32(count)), count - 1u);
+        // Half the samples go to the directional lights and half to the
+        // point lights when there are both (each set picked uniformly).
+        let dirs = min(pt.counts3.x, count);
+        let points = count - dirs;
+        up = f32(count);
+        if dirs > 0u && points > 0u {
+            let u = pt_rand();
+            if u < 0.5 {
+                pick = min(u32(u * 2.0 * f32(dirs)), dirs - 1u);
+                up = 2.0 * f32(dirs);
+            } else {
+                pick = dirs + min(u32((u - 0.5) * 2.0 * f32(points)), points - 1u);
+                up = 2.0 * f32(points);
+            }
+        } else {
+            pick = min(u32(pt_rand() * f32(count)), count - 1u);
+        }
     }
-    let ls = pt_light_at(i, pos);
+    let ls = pt_light_at(pick, pos);
     let c = dot(n, ls.l);
     if c <= 0.0 || rt_luma(ls.li) <= 0.0 {
         return vec3<f32>(0.0);
@@ -307,7 +352,7 @@ fn pt_nee(pos: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     if !pt_visible(pos, n, ls) {
         return vec3<f32>(0.0);
     }
-    return albedo * ls.li * (c * inv_pdf);
+    return albedo * ls.li * (c * up / down);
 }
 
 // The baked-light fill at a hit on level geometry.
@@ -380,47 +425,40 @@ fn pt_shade_hit(h: Surface, dist: f32) -> vec3<f32> {
     }
     let albedo = pt_hit_albedo(h);
     var lo = h.emissive + pt_nee(h.position, h.normal, albedo) + pt_hit_fill(h);
-    if sharc {
-        // One more bounce, whose hit takes the cache's radiance (light from
-        // every further bounce) where trained, else its own light sample.
-        let bias = ray_bias(h.position);
-        let o = h.position + h.normal * bias;
-        let dir = rt_cosine_dir(h.normal, pt_rand2());
-        let hit = trace(o, dir, pt.misc.w, MASK_ALL, false);
-        var train = true;
-        if hit.kind != RAY_QUERY_INTERSECTION_NONE {
-            let h2 = surface_at(hit, o, dir);
-            var c = vec3<f32>(0.0);
-            if pt_cacheable(h2) && sharc_query(h2.position, h2.normal, length(h2.position - o), 1.0, &c) {
-                let a = select(min(albedo, vec3<f32>(SHARC_BOUNCE_ALBEDO)), albedo, pt_flag(PT_SHARC_OLD));
-                lo += a * c;
-            } else {
-                lo += albedo * pt_shade_hit_local(h2);
-                // Light off a character would outlive it in the cell.
-                train = pt_cacheable(h2);
-            }
-        } else {
-            lo += albedo * pt_miss(o, dir, false);
+    if !sharc && pt.counts2.y < 2u {
+        if rt_room() {
+            return lo + albedo * frame.room_ambient.rgb;
         }
-        if train {
-            sharc_update(h.position, h.normal, pt_clamp_luma(lo, pt.misc.x));
-        }
-        return lo;
+        return lo + albedo * pt.sky.rgb * 0.5;
     }
-    if pt.counts2.y >= 2u {
-        let bias = ray_bias(h.position);
-        let o = h.position + h.normal * bias;
-        let dir = rt_cosine_dir(h.normal, pt_rand2());
-        let hit = trace(o, dir, pt.misc.w, MASK_ALL, false);
-        if hit.kind != RAY_QUERY_INTERSECTION_NONE {
-            lo += albedo * pt_shade_hit_local(surface_at(hit, o, dir));
-        } else {
-            lo += albedo * pt_miss(o, dir, false);
+    // One more bounce. With the cache its hit takes the cache's radiance
+    // (light from every further bounce) where trained, else its own light
+    // sample. The level (cached) and people (not) share the one ray here.
+    let bias = ray_bias(h.position);
+    let o = h.position + h.normal * bias;
+    let dir = rt_cosine_dir(h.normal, pt_rand2());
+    let hit = trace(o, dir, pt.misc.w, MASK_ALL, false);
+    var train = sharc;
+    if hit.kind != RAY_QUERY_INTERSECTION_NONE {
+        let h2 = surface_at(hit, o, dir);
+        var c = vec3<f32>(0.0);
+        var cached = false;
+        if sharc && pt_cacheable(h2) {
+            cached = sharc_query(h2.position, h2.normal, length(h2.position - o), 1.0, &c);
         }
-    } else if rt_room() {
-        lo += albedo * frame.room_ambient.rgb;
+        if cached {
+            let a = select(min(albedo, vec3<f32>(SHARC_BOUNCE_ALBEDO)), albedo, pt_flag(PT_SHARC_OLD));
+            lo += a * c;
+        } else {
+            lo += albedo * pt_shade_hit_local(h2);
+            // Light off a character would outlive it in the cell.
+            train = sharc && pt_cacheable(h2);
+        }
     } else {
-        lo += albedo * pt.sky.rgb * 0.5;
+        lo += albedo * pt_miss(o, dir, false);
+    }
+    if train {
+        sharc_update(h.position, h.normal, pt_clamp_luma(lo, pt.misc.x));
     }
     return lo;
 }

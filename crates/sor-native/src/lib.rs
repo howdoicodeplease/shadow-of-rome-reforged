@@ -22,9 +22,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod mean4;
 pub mod areafx;
 #[cfg(feature = "gpu")]
 pub mod backend;
+pub mod env;
 pub mod frame;
 pub mod fx;
 pub mod hair;
@@ -33,6 +35,8 @@ pub mod hooks;
 pub mod interp;
 pub mod items;
 pub mod lights;
+pub mod live_fx;
+pub mod live_hud;
 pub mod ownership;
 pub mod cloth;
 pub mod crowd;
@@ -45,6 +49,8 @@ pub mod smoke;
 pub mod declared;
 pub mod parallax;
 pub mod relief;
+pub mod sky;
+pub mod sky_bake;
 pub mod seams;
 pub mod pbr;
 pub mod pool;
@@ -58,6 +64,7 @@ pub mod textab;
 pub mod upscale;
 pub mod warm;
 pub mod water;
+pub mod weld;
 
 /// Whether the slow-frame lines (`SOR_PERF_SLOW_MS`) are only kept for a bug
 /// report, not printed: the app sets `SOR_SLOW_KEEP=1` when the player did

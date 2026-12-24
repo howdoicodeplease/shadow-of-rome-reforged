@@ -180,7 +180,7 @@ impl Cloth {
         assert_eq!(rest.len(), freedom.len());
         assert_eq!(indices.len() % 3, 0);
         let mut constraints = Vec::new();
-        let mut edges: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+        let mut edges: sor_fast::HashMap<(u32, u32), u32> = sor_fast::HashMap::new();
         for tri in indices.chunks_exact(3) {
             for k in 0..3 {
                 let (a, b, c) = (tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]);
@@ -200,7 +200,7 @@ impl Cloth {
             }
         }
         // Weld duplicates with zero-length links.
-        let mut seen: std::collections::HashMap<[u32; 3], u32> = std::collections::HashMap::new();
+        let mut seen: sor_fast::HashMap<[u32; 3], u32> = sor_fast::HashMap::new();
         for (i, p) in rest.iter().enumerate() {
             let key = p.map(f32::to_bits);
             match seen.get(&key) {
@@ -534,7 +534,7 @@ pub struct ClothRule {
 /// whose part was not drawn for a while are dropped.
 #[derive(Debug, Default)]
 pub struct ClothSet {
-    pieces: std::collections::HashMap<PartKey, (Cloth, u32)>,
+    pieces: sor_fast::HashMap<PartKey, (Cloth, u32)>,
     frame: u32,
 }
 
@@ -602,8 +602,8 @@ impl ClothSet {
         }
         let frame = self.frame;
         let entry = match self.pieces.entry(part) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
+            sor_fast::hash_map::Entry::Occupied(e) => e.into_mut(),
+            sor_fast::hash_map::Entry::Vacant(e) => {
                 let pinned: Vec<u32> = (0..mesh.vertices.len() as u32)
                     .filter(|&i| {
                         let v = &mesh.vertices[i as usize];

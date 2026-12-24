@@ -30,7 +30,7 @@
 //! `SOR_HDR=off|hdr10|scrgb` (headless tests), `SOR_FOG_TUNE=k=v,..`
 //! (density, base, falloff, sky, scatter, shafts).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use sor_native::items::{Camera, ModelLights};
 use sor_native_rhi::fs::{FsBinding, FsPass, FsShader};
@@ -185,7 +185,7 @@ pub(crate) fn pass(
 
 /// `SOR_LENS_TUNE=threshold=0.5`: lens debug values.
 fn tune_lens(name: &str) -> Option<f32> {
-    let v = std::env::var("SOR_LENS_TUNE").ok()?;
+    let v = sor_fast::env::var("SOR_LENS_TUNE").ok()?;
     v.split(',').find_map(|kv| {
         let (k, x) = kv.split_once('=')?;
         (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
@@ -193,7 +193,7 @@ fn tune_lens(name: &str) -> Option<f32> {
 }
 
 fn tune(name: &str) -> Option<f32> {
-    let v = std::env::var("SOR_FOG_TUNE").ok()?;
+    let v = sor_fast::env::var("SOR_FOG_TUNE").ok()?;
     v.split(',').find_map(|kv| {
         let (k, x) = kv.split_once('=')?;
         (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
@@ -212,6 +212,7 @@ struct ToneU {
     hud: [f32; 4],
     sig: [f32; 4],
     at: [f32; 4],
+    from: [f32; 4],
 }
 
 /// Everything after the upscaler drawn in one pass ([`Tonemap::show`]).
@@ -219,6 +220,8 @@ pub(crate) struct Show<'a> {
     /// The upscaled picture, and the sharpening it still needs (0 none).
     pub src: &'a gpu::Texture,
     pub sharpen: f32,
+    /// It is Ray Reconstruction's linear light (`rr_up_resolve`).
+    pub linear: bool,
     /// The part of it shown, texels (x, y, w, h).
     pub rect: [f32; 4],
     /// Apply the tone curve (3D is on screen and a curve is set).
@@ -227,6 +230,8 @@ pub(crate) struct Show<'a> {
     /// (scale, offset).
     pub hud: &'a gpu::TextureView,
     pub hud_map: [f32; 4],
+    /// The layer's floor and ceiling, when it needs them (`sor_ui`).
+    pub bounds: Option<(&'a gpu::TextureView, &'a gpu::TextureView)>,
     /// `Renderer::present_hdr_uniforms`.
     pub signal: [f32; 4],
     pub dst: &'a gpu::TextureView,
@@ -257,8 +262,15 @@ pub(crate) struct Tonemap {
     /// the direction looked in ([`walked`]).
     camera: Option<Camera>,
     stood: Option<([f32; 3], [f32; 3])>,
+    /// The picture being shown is an in-between one (`replay`).
+    pub(crate) between: bool,
+    /// Auto exposure was on for the last picture.
+    was_auto: bool,
+    /// `fs_show_bounds` has drawn once: its pipeline is there.
+    pub(crate) bounds_ready: bool,
     out: Option<gpu::Texture>,
     out_view: Option<gpu::TextureView>,
+    out_idle: crate::upscale::Idle,
     last: Option<std::time::Instant>,
     layouts: Layouts,
     warned: bool,
@@ -282,8 +294,12 @@ impl Default for Tonemap {
             fresh: true,
             camera: None,
             stood: None,
+            between: false,
+            was_auto: false,
+            bounds_ready: false,
             out: None,
             out_view: None,
+            out_idle: Default::default(),
             last: None,
             layouts: Layouts::default(),
             warned: false,
@@ -326,14 +342,14 @@ fn walked(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> f32 {
 impl Tonemap {
     /// The curve in use (`SOR_TONEMAP` over the setting).
     pub(crate) fn curve(&self) -> u8 {
-        match std::env::var("SOR_TONEMAP").ok().as_deref().map(str::trim) {
+        match sor_fast::env::var("SOR_TONEMAP").ok().as_deref().map(str::trim) {
             Some(v) => TONE_MAPPING.iter().position(|&n| n == v).map(|i| i as u8).unwrap_or(self.curve),
             None => self.curve,
         }
     }
 
     fn auto(&self) -> bool {
-        match std::env::var("SOR_AUTO_EXPOSURE").as_deref() {
+        match sor_fast::env::var("SOR_AUTO_EXPOSURE").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
             _ => self.auto_exposure,
@@ -343,7 +359,7 @@ impl Tonemap {
     /// The HDR signal in use (`SOR_HDR` over the presenter's).
     pub(crate) fn hdr(&self) -> HdrDisplay {
         let mut h = self.hdr;
-        if let Some(m) = std::env::var("SOR_HDR").ok().and_then(|v| HdrOut::parse(&v)) {
+        if let Some(m) = sor_fast::env::var("SOR_HDR").ok().and_then(|v| HdrOut::parse(&v)) {
             h.mode = m;
         }
         h
@@ -428,7 +444,7 @@ impl Tonemap {
     /// the uniforms for the curve and the 1x1 exposure to use (`None`:
     /// nothing to do, or not possible). `sharpen`: sharpening `src` still
     /// needs, measured as if it had it.
-    fn measure(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, src: &gpu::Texture, rect: [f32; 4], sharpen: f32) -> Option<(ToneU, gpu::TextureView)> {
+    fn measure(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, src: &gpu::Texture, rect: [f32; 4], sharpen: f32, linear: bool) -> Option<(ToneU, gpu::TextureView)> {
         let curve = self.curve();
         let hdr = self.hdr();
         if curve == 0 && hdr.mode == HdrOut::Off {
@@ -438,6 +454,18 @@ impl Tonemap {
             return None;
         }
         self.sized(device);
+        // Auto exposure off: the exposure is 0 for good once one pass has
+        // written it. An in-between picture keeps the one of the game
+        // picture just before it: the next eases over the whole time since.
+        // `SOR_EXPOSE_ALL=1`: every picture measured (the old way).
+        let auto = self.auto();
+        self.fresh |= std::mem::replace(&mut self.was_auto, auto) != auto && !auto;
+        let recent = self.last.is_some_and(|t| t.elapsed().as_millis() < 40);
+        let keep = !self.fresh && (!auto || self.between && recent) && !std::env::var("SOR_EXPOSE_ALL").is_ok_and(|v| v == "1");
+        if keep {
+            self.camera = None;
+            return Some((self.uniforms(&hdr, curve, rect, sharpen, linear), view(&self.expo[self.cur])));
+        }
         let now = std::time::Instant::now();
         let dt = self.last.map(|t| (now - t).as_secs_f32()).unwrap_or(0.0).clamp(0.0, 0.25);
         self.last = Some(now);
@@ -458,23 +486,9 @@ impl Tonemap {
             }
             ((1.0 - (-dt * 0.04 - moved / 800.0).exp()).min(fast), moved > 600.0)
         };
-        let paper_scale = hdr.peak_nits / hdr.paper_nits.max(1.0);
-        let u = ToneU {
-            rect,
-            mode: [
-                curve.max(1) as f32,
-                if self.auto() { 0.5 } else { 0.0 },
-                (hdr.mode != HdrOut::Off) as u32 as f32,
-                paper_scale.max(1.0),
-            ],
-            // AgX is soft and pale on its own: a little more colour and
-            // contrast (tuned on arena shots); ACES as it is.
-            look: [0.0, 0.5, step, if curve == 2 { 1.0 } else { 1.25 }],
-            misc: [self.fresh as u32 as f32, if curve == 2 { 1.0 } else { 1.12 }, fast, if cut { -1.0 } else { dt }],
-            // w: how far up the exposure may go (EV): not at all at night.
-            at: [0.0, 0.0, sharpen, if sor_native::rt::relight::night() { 0.0 } else { 1.0 }],
-            ..Default::default()
-        };
+        let mut u = self.uniforms(&hdr, curve, rect, sharpen, linear);
+        u.look[2] = step;
+        u.misc = [self.fresh as u32 as f32, u.misc[1], fast, if cut { -1.0 } else { dt }];
         let ub = bytemuck::bytes_of(&u);
         let src_view = view(src);
         let views: Vec<gpu::TextureView> = self.chain.iter().map(view).collect();
@@ -507,12 +521,48 @@ impl Tonemap {
         Some((u, ev[self.cur].clone()))
     }
 
+    /// The passes' uniforms, but for the exposure's step (`measure`).
+    fn uniforms(&self, hdr: &HdrDisplay, curve: u8, rect: [f32; 4], sharpen: f32, linear: bool) -> ToneU {
+        let paper_scale = hdr.peak_nits / hdr.paper_nits.max(1.0);
+        ToneU {
+            rect,
+            mode: [
+                curve.max(1) as f32,
+                if self.auto() { 0.5 } else { 0.0 },
+                (hdr.mode != HdrOut::Off) as u32 as f32,
+                paper_scale.max(1.0),
+            ],
+            // AgX is soft and pale on its own: a little more colour and
+            // contrast (tuned on arena shots); ACES as it is.
+            look: [0.0, 0.5, 0.0, if curve == 2 { 1.0 } else { 1.25 }],
+            misc: [0.0, if curve == 2 { 1.0 } else { 1.12 }, 0.0, 0.0],
+            // w: how far up the exposure may go (EV): not at all at night.
+            at: [0.0, 0.0, sharpen, if sor_native::rt::relight::night() { 0.0 } else { 1.0 }],
+            from: [linear as u32 as f32, 0.0, 0.0, 0.0],
+            ..Default::default()
+        }
+    }
+
+    /// Ray Reconstruction's linear `src` as display values into `dst`.
+    pub(crate) fn display(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, hook: Hook, src: &gpu::TextureView, dst: &gpu::TextureView, size: [u32; 2]) -> bool {
+        let u = ToneU { from: [1.0, 0.0, 0.0, 0.0], ..Default::default() };
+        pass(device, &mut self.layouts, enc, hook, FsShader::Tonemap, "fs_display", (dst, size, None), bytemuck::bytes_of(&u), &[(1, src)], false)
+    }
+
     fn failed(&mut self) {
         if !self.warned {
             eprintln!("sor-render: tone mapping needs the native full-screen passes (Vulkan or Direct3D 12); it stays off");
             self.warned = true;
         }
         self.fresh = true;
+    }
+
+    /// Frees the tone mapped picture once unused for a while.
+    pub(crate) fn drop_idle(&mut self) {
+        if self.out_idle.over() {
+            self.out = None;
+            self.out_view = None;
+        }
     }
 
     pub(crate) fn run(
@@ -523,8 +573,9 @@ impl Tonemap {
         src: &gpu::Texture,
         rect: [f32; 4],
     ) -> Option<&gpu::TextureView> {
-        let (u, ev) = self.measure(device, enc, &mut *hook, src, rect, 0.0)?;
+        let (u, ev) = self.measure(device, enc, &mut *hook, src, rect, 0.0, false)?;
         let (w, h) = (src.width(), src.height());
+        self.out_idle.used();
         if self.out.as_ref().is_none_or(|t| t.width() != w || t.height() != h) {
             let t = image(device, "tonemap out", w, h, FORMAT);
             self.out_view = Some(view(&t));
@@ -547,7 +598,7 @@ impl Tonemap {
             return false;
         }
         let (mut u, ev) = if s.tone {
-            match self.measure(device, enc, &mut *hook, s.src, s.rect, s.sharpen) {
+            match self.measure(device, enc, &mut *hook, s.src, s.rect, s.sharpen, s.linear) {
                 Some(m) => m,
                 None => return false,
             }
@@ -555,29 +606,35 @@ impl Tonemap {
             self.last = None;
             self.camera = None;
             self.sized(device);
-            (ToneU { misc: [0.0, 1.0, 0.0, 0.0], ..Default::default() }, view(&self.expo[self.cur]))
+            (ToneU { misc: [0.0, 1.0, 0.0, 0.0], from: [s.linear as u32 as f32, 0.0, 0.0, 0.0], ..Default::default() }, view(&self.expo[self.cur]))
         };
         u.hud = s.hud_map;
         u.sig = s.signal;
         u.at = [(s.rect[0] - s.viewport[0]).round(), (s.rect[1] - s.viewport[1]).round(), s.sharpen, s.tone as u32 as f32];
         let src = view(s.src);
-        let textures = [(1, &src), (3, &ev), (4, s.hud)];
-        let layout = self.layouts.get(device, &textures.map(|t| t.0));
-        let entries = textures.map(|(b, v)| gpu::BindGroupEntry { binding: b, resource: gpu::BindingResource::TextureView(v) });
+        let mut textures = vec![(1, &src), (3, &ev), (4, s.hud)];
+        if let Some((floor, ceiling)) = s.bounds {
+            textures.extend([(5, floor), (6, ceiling)]);
+        }
+        let ids: Vec<u32> = textures.iter().map(|t| t.0).collect();
+        let layout = self.layouts.get(device, &ids);
+        let entries: Vec<gpu::BindGroupEntry> = textures.iter().map(|&(b, v)| gpu::BindGroupEntry { binding: b, resource: gpu::BindingResource::TextureView(v) }).collect();
         let bind = device.create_bind_group(&gpu::BindGroupDescriptor { label: Some("show hand-over"), layout, entries: &entries });
+        let mut bindings: Vec<(u32, FsBinding)> = textures.iter().map(|&(b, v)| (b, FsBinding::Texture(v))).collect();
+        bindings.insert(1, (2, FsBinding::LinearClamp));
         crate::post::hand_over(enc, s.dst, true, &bind);
         hook(
             enc,
             &FsPass {
                 shader: FsShader::Tonemap,
-                entry: "fs_show",
+                entry: if s.bounds.is_some() { "fs_show_bounds" } else { "fs_show" },
                 blend: None,
                 format: s.format,
                 dst: s.dst,
                 size: s.size,
                 viewport: Some(s.viewport),
                 uniforms: bytemuck::bytes_of(&u),
-                bindings: vec![(1, FsBinding::Texture(&src)), (2, FsBinding::LinearClamp), (3, FsBinding::Texture(&ev)), (4, FsBinding::Texture(s.hud))],
+                bindings,
             },
         )
     }
@@ -757,7 +814,7 @@ impl Atmos {
 
 /// `SOR_BLUR_TUNE=shutter=0.5,radius=0.03`: motion blur debug values.
 fn tune_blur(name: &str) -> Option<f32> {
-    let v = std::env::var("SOR_BLUR_TUNE").ok()?;
+    let v = sor_fast::env::var("SOR_BLUR_TUNE").ok()?;
     v.split(',').find_map(|kv| {
         let (k, x) = kv.split_once('=')?;
         (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
@@ -811,7 +868,7 @@ struct LensU {
 impl Atmos {
     /// Lens levels (`SOR_LENS=glare,ca,vignette` over the settings, each 0-2).
     pub(crate) fn lens(&self) -> [u8; 3] {
-        match std::env::var("SOR_LENS") {
+        match sor_fast::env::var("SOR_LENS") {
             Ok(v) => {
                 let mut out = self.lens;
                 for (i, p) in v.split(',').take(3).enumerate() {
@@ -827,14 +884,14 @@ impl Atmos {
 
     /// Motion blur level (`SOR_MOTION_BLUR` over the setting).
     pub(crate) fn blur(&self) -> u8 {
-        match std::env::var("SOR_MOTION_BLUR").ok().as_deref().map(str::trim) {
+        match sor_fast::env::var("SOR_MOTION_BLUR").ok().as_deref().map(str::trim) {
             Some(v) => MOTION_BLUR.iter().position(|&n| n == v).map(|i| i as u8).unwrap_or(self.blur),
             None => self.blur,
         }
     }
 
     pub(crate) fn level(&self) -> u8 {
-        match std::env::var("SOR_FOG").ok().as_deref().map(str::trim) {
+        match sor_fast::env::var("SOR_FOG").ok().as_deref().map(str::trim) {
             Some(v) => FOG_LEVELS.iter().position(|&n| n == v).map(|i| i as u8).unwrap_or(self.level),
             None => self.level,
         }
@@ -1117,12 +1174,12 @@ impl Renderer {
             }
         }
 
-        uni.sun_uv[3] = match std::env::var("SOR_FOG_VIEW").as_deref() {
+        uni.sun_uv[3] = match sor_fast::env::var("SOR_FOG_VIEW").as_deref() {
             Ok("dist") => 1.0,
             Ok("haze") => 2.0,
             _ => 0.0,
         };
-        if std::env::var("SOR_FOG_LOG").is_ok_and(|v| v == "all" || (v == "1" && self.frame % 60 == 0)) {
+        if sor_fast::env::var("SOR_FOG_LOG").is_ok_and(|v| v == "all" || (v == "1" && self.frame % 60 == 0)) {
             eprintln!(
                 "atmos: frame {} buffer {key:#x} {w}x{h} eye {eye:?} up {up} forward {forward:?} sun {:?} sun_col {:?} sun_uv {:?} density {density} base {base}",
                 self.frame, uni.sun, uni.sun_col, uni.sun_uv

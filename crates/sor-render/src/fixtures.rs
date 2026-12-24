@@ -84,7 +84,7 @@ pub(crate) struct Fixtures {
 }
 
 pub(crate) fn fixtures_on() -> bool {
-    match std::env::var("SOR_FIXTURE_LIGHTS").ok().as_deref().map(str::trim) {
+    match sor_fast::env::var("SOR_FIXTURE_LIGHTS").ok().as_deref().map(str::trim) {
         Some("0" | "off") => false,
         Some("1" | "on") => true,
         _ => crate::native_rt::dynamic_lights_mode() > 0 || crate::embers::embers_on(),
@@ -181,7 +181,7 @@ impl Renderer {
     pub(crate) fn fixtures_end_frame(&mut self) {
         let samples = std::mem::take(&mut self.fixtures.samples);
         let camera = self.fixtures.camera.take().or_else(|| self.ember_camera());
-        if std::env::var("SOR_FIXTURE_LOG").is_ok_and(|v| v == "1") {
+        if sor_fast::env::var("SOR_FIXTURE_LOG").is_ok_and(|v| v == "1") {
             eprintln!("fixtures: frame {} samples {} camera {}", self.frame, samples.len(), camera.is_some());
         }
         if !fixtures_on() {
@@ -191,7 +191,7 @@ impl Renderer {
         let eye = camera.and_then(|c| crate::photo::eye_of(&c.ws));
         self.fixtures.update(samples, eye);
         let f = &self.fixtures;
-        if std::env::var("SOR_FIXTURE_LOG").is_ok_and(|v| v == "1") {
+        if sor_fast::env::var("SOR_FIXTURE_LOG").is_ok_and(|v| v == "1") {
             for x in &f.list {
                 eprintln!("fixture {:#x} pos {:?} colour {:?} strength {:.2} unseen {} fade {:.2}", x.id, x.pos, x.color, x.strength, x.unseen, x.fade);
             }
@@ -205,7 +205,7 @@ impl Renderer {
             return;
         }
         // Test switch: only the fixtures (drops the game's point lights).
-        if std::env::var("SOR_FIXTURE_ONLY").is_ok_and(|v| v == "1") {
+        if sor_fast::env::var("SOR_FIXTURE_ONLY").is_ok_and(|v| v == "1") {
             lights.points.clear();
         }
         for x in &self.fixtures.list {

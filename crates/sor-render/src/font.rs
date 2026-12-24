@@ -32,7 +32,7 @@ pub(crate) mod hud;
 pub(crate) mod textpic;
 pub(crate) use hud::upscale_bilinear;
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
@@ -93,6 +93,8 @@ pub struct HiRes {
     pub width: u32,
     pub height: u32,
     pub texels: Vec<u32>,
+    /// Its smaller levels (`sheets`).
+    pub levels: crate::sheets::Levels,
 }
 
 /// `SOR_TEXT_ART_SYNC=1`: sheets are made, and sent to the GPU, in the
@@ -111,7 +113,7 @@ pub(crate) enum Made<T> {
     Making(Receiver<Option<Arc<T>>>),
 }
 
-impl<T: Send + Sync + 'static> Made<T> {
+impl<T: crate::sheets::Made2d + Send + Sync + 'static> Made<T> {
     /// `SOR_TEXT_ART_SYNC=1`: made in place, as before.
     pub(crate) fn start(make: impl FnOnce() -> Option<T> + Send + 'static) -> Self {
         if made_in_place() {
@@ -121,8 +123,8 @@ impl<T: Send + Sync + 'static> Made<T> {
         let (tx, rx) = channel();
         let spawned = std::thread::Builder::new().name("text art".into()).spawn(move || {
             let t0 = std::time::Instant::now();
-            let r = make().map(Arc::new);
-            if std::env::var_os("SOR_PERF_SLOW_MS").is_some() && !sor_native::slow_quiet() {
+            let r = make().map(crate::sheets::shared);
+            if sor_fast::env::var_os("SOR_PERF_SLOW_MS").is_some() && !sor_native::slow_quiet() {
                 eprintln!("text art: made in the background in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
             }
             let _ = tx.send(r);
@@ -191,7 +193,7 @@ impl FontSwap {
             title: None,
             cache: HashMap::new(),
             pics: HashMap::new(),
-            debug: std::env::var_os("SOR_FONT_DEBUG").is_some(),
+            debug: sor_fast::env::var_os("SOR_FONT_DEBUG").is_some(),
         }
     }
 
@@ -221,7 +223,7 @@ impl FontSwap {
                 let (t, title) = (t.clone(), self.title.clone());
                 Made::start(move || {
                     let r = if words { words::WordSwap::new().build(&t, title.as_deref()) } else { hud::HudSwap::new().build(&t) };
-                    if let (Some(h), Some(dir)) = (&r, std::env::var_os("SOR_FONT_DUMP")) {
+                    if let (Some(h), Some(dir)) = (&r, sor_fast::env::var_os("SOR_FONT_DUMP")) {
                         // Raw RGBA8 of the copy, for checking it by eye.
                         let raw: Vec<u8> = h.texels.iter().flat_map(|v| v.to_le_bytes()).collect();
                         let name = format!("hires_{:x}_{}x{}.rgba", t.tex0.tbp0(), h.width, h.height);
@@ -273,7 +275,7 @@ impl FontSwap {
         let (base, is_wide) = match (wide, packs) {
             (Some(w), _) => (Some(w.clone()), true),
             (None, Some(p)) => {
-                let r = p.replace(t);
+                let r = p.replace_ui(t);
                 if r.is_none() && p.pending(t.id) {
                     // Still being read: ask again next picture.
                     return None;
@@ -546,6 +548,7 @@ impl FontSwap {
             width: w,
             height: h,
             texels,
+            levels: Default::default(),
         })
     }
 }
@@ -693,6 +696,42 @@ fn sheet_quads(c: &Command) -> Option<(u64, Vec<Quad>)> {
         })
         .collect();
     Some((t.tex0.0, quads))
+}
+
+/// How far `ui.wgsl` softens the dark copies of an outlined character, in
+/// texels (its `SOFT`).
+const SOFT: f32 = 1.0;
+
+/// A dark copy's quad (six vertices, texel coordinates) for the softened
+/// read: wider by its reach, so the edge does not end at the character's
+/// cell, with the cell itself in `q` and `fog` (free here: texel coordinates
+/// and no fog) as first texel * 64 + size, so nothing of the next character
+/// on the sheet is read.
+pub(crate) fn widen_soft(q: &mut [crate::GpuVertex]) {
+    let mut cell = [0.0; 2];
+    for (i, cell) in cell.iter_mut().enumerate() {
+        let (mut p, mut t) = ([f32::MAX, f32::MIN], [f32::MAX, f32::MIN]);
+        for v in q.iter() {
+            p = [p[0].min(v.pos[i]), p[1].max(v.pos[i])];
+            t = [t[0].min(v.stq[i]), t[1].max(v.stq[i])];
+        }
+        let (first, size) = (t[0].floor(), (t[1].ceil() - t[0].floor()).min(63.0));
+        *cell = first.max(0.0) * 64.0 + size;
+        if t[1] - t[0] < 0.5 || p[1] - p[0] < 1e-3 {
+            continue;
+        }
+        let k = (p[1] - p[0]) / (t[1] - t[0]);
+        for v in q.iter_mut() {
+            let out = if v.pos[i] > (p[0] + p[1]) * 0.5 { SOFT } else { -SOFT };
+            let along = if v.stq[i] > (t[0] + t[1]) * 0.5 { SOFT } else { -SOFT };
+            v.pos[i] += out * k;
+            v.stq[i] += along;
+        }
+    }
+    for v in q {
+        v.stq[2] = cell[0];
+        v.fog = cell[1];
+    }
 }
 
 /// Grows coverage by `r` pixels each way (a max filter, horizontal then

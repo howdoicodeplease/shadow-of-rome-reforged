@@ -18,9 +18,9 @@
 //!
 //! `SOR_TEX_PREP_SYNC=1`: everything on the render thread, as before.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use sor_gs::tex::{Replacement, Texture};
 use sor_native::rt::game::{PreparedMaps, PreparedTexture};
@@ -58,6 +58,15 @@ pub(crate) struct Source {
 impl Source {
     pub(crate) fn new(rep: Option<&Arc<Replacement>>) -> Self {
         Source { rep: rep.cloned() }
+    }
+
+    /// Whether `seen` was noted for this source.
+    fn was(&self, seen: &Option<Weak<Replacement>>) -> bool {
+        match (&self.rep, seen) {
+            (Some(a), Some(b)) => std::ptr::eq(Arc::as_ptr(a), b.as_ptr()),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     fn same(&self, other: &Source) -> bool {
@@ -99,6 +108,14 @@ pub(crate) enum Done {
 type Msg = (Kind, u64, Source, Job);
 type Answer = (Kind, u64, Source, Done);
 
+/// Ray tracing's copies of a texture, its albedo layer too: it is drawn as
+/// soon as it is ready.
+fn traced(w: u32, h: u32, rgba: &[u8]) -> Option<PreparedTexture> {
+    let mut p = sor_native::rt::game::prepare_texture(w, h, rgba)?;
+    p.make_layer(false);
+    Some(p)
+}
+
 /// Does one job (any thread).
 pub(crate) fn run(kind: Kind, src: &Source, job: Job) -> Done {
     let rep = src.rep.as_deref();
@@ -108,18 +125,18 @@ pub(crate) fn run(kind: Kind, src: &Source, job: Job) -> Done {
             let bytes: &[u8] = bytemuck::cast_slice(&r.texels);
             Done::Colour {
                 rhi: mips.map(|m| sor_native_rhi::prepare_rgba(sor_texcomp::Layer::Colour, r.width, r.height, bytes, m)),
-                rt: if rt { sor_native::rt::game::prepare_texture(r.width, r.height, bytes) } else { None },
+                rt: if rt { traced(r.width, r.height, bytes) } else { None },
             }
         }
         (_, Job::RtMaps) => {
-            let maps: Vec<sor_native::rt::game::PackMap> = rep
-                .map(|r| r.maps.iter().map(|m| sor_native::rt::game::PackMap { kind: m.kind, width: m.width, height: m.height, texels: &m.texels }).collect())
-                .unwrap_or_default();
+            let full: Vec<_> = rep.map(|r| r.maps.iter().map(|m| (m, m.rgba())).collect()).unwrap_or_default();
+            let maps: Vec<_> = full.iter().map(|(m, t)| sor_native::rt::game::PackMap { kind: m.kind, width: m.width, height: m.height, texels: t }).collect();
             Done::RtMaps(sor_native::rt::game::prepare_maps(&maps))
         }
         (_, Job::Material) => {
             let Some(r) = rep else { return Done::Material(None) };
-            let maps: Vec<(&str, u32, u32, &[u32])> = r.maps.iter().map(|m| (m.kind, m.width, m.height, m.texels.as_slice())).collect();
+            let full: Vec<_> = r.maps.iter().map(|m| (m.kind, m.width, m.height, m.rgba())).collect();
+            let maps: Vec<(&str, u32, u32, &[u32])> = full.iter().map(|m| (m.0, m.1, m.2, &*m.3)).collect();
             Done::Material(sor_native_rhi::material_layers(&maps).map(|(w, h, normal, rmas)| {
                 (
                     sor_native_rhi::prepare_rgba(sor_texcomp::Layer::Normal, w, h, &normal, true),
@@ -133,7 +150,7 @@ pub(crate) fn run(kind: Kind, src: &Source, job: Job) -> Done {
             let rhi = mips.filter(|_| tex.from_pack()).map(|m| sor_native_rhi::prepare_rgba(sor_texcomp::Layer::Colour, tex.w(), tex.h(), bytes, m));
             let rt = rt.then(|| {
                 let plain: Vec<u32> = tex.texels().iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
-                sor_native::rt::game::prepare_texture(tex.w(), tex.h(), bytemuck::cast_slice(&plain))
+                traced(tex.w(), tex.h(), bytemuck::cast_slice(&plain))
             });
             Done::Parallax(Some(ParallaxDone { tex: Arc::new(tex), rhi, rt: rt.flatten() }))
         }
@@ -149,8 +166,8 @@ pub(crate) struct TexPrep {
     /// Answers waiting to be taken: source, result, frame it arrived.
     ready: HashMap<(Kind, u64), (Source, Done, u64)>,
     /// Asked and found to give nothing (no maps usable): not asked again
-    /// for the same source.
-    nothing: HashMap<(Kind, u64), Source>,
+    /// for the same source (which this does not keep alive).
+    nothing: HashMap<(Kind, u64), Option<Weak<Replacement>>>,
     started: bool,
     /// Tests: jobs run in `ask`.
     inline: bool,
@@ -224,7 +241,7 @@ impl TexPrep {
     /// (the caller does the work itself).
     pub(crate) fn ask(&mut self, kind: Kind, id: u64, src: &Source, job: Job, frame: u64) -> bool {
         let k = (kind, id);
-        if self.asked.get(&k).is_some_and(|s| s.same(src)) || self.is_ready(kind, id, src) || self.nothing.get(&k).is_some_and(|s| s.same(src)) {
+        if self.asked.get(&k).is_some_and(|s| s.same(src)) || self.is_ready(kind, id, src) || self.nothing.get(&k).is_some_and(|s| src.was(s)) {
             return true;
         }
         if self.inline {
@@ -255,7 +272,7 @@ impl TexPrep {
 
     /// `src` gives nothing for this kind: not asked again.
     pub(crate) fn note_nothing(&mut self, kind: Kind, id: u64, src: &Source) {
-        self.nothing.insert((kind, id), src.clone());
+        self.nothing.insert((kind, id), src.rep.as_ref().map(Arc::downgrade));
     }
 
     /// Ids still being worked on (stats).
@@ -264,7 +281,7 @@ impl TexPrep {
     }
 
     #[cfg(test)]
-    fn keys(&self) -> std::collections::HashSet<(Kind, u64)> {
+    fn keys(&self) -> sor_fast::HashSet<(Kind, u64)> {
         self.ready.keys().copied().collect()
     }
 }
@@ -275,7 +292,7 @@ mod tests {
 
     fn rep(id: u64, w: u32, h: u32, maps: bool) -> Arc<Replacement> {
         let texels: Vec<u32> = (0..w * h).map(|i| 0x8000_0000 | (i.wrapping_mul(2_654_435_761) & 0x00ff_ffff)).collect();
-        let mk = |kind: &'static str| sor_gs::tex::MaterialMap { kind, width: w, height: h, texels: (0..w * h).map(|i| 0xff00_0000 | (i * 7 % 255)).collect() };
+        let mk = |kind: &'static str| sor_gs::tex::MaterialMap::new(kind, w, h, (0..w * h).map(|i| 0xff00_0000 | (i * 7 % 255)).collect());
         Arc::new(Replacement { id, width: w, height: h, texels, maps: if maps { vec![mk("normal"), mk("roughness"), mk("ao")] } else { Vec::new() } })
     }
 

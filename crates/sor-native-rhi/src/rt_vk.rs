@@ -50,7 +50,8 @@
 //! `rhi_vk::cmd::begin_rendering` (the WGSL is compiled without coordinate
 //! adjustment, so clip space stays wgpu's).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use sor_fast::HashMap;
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -94,6 +95,7 @@ fn vk_vertex_format(f: g::VertexFormat) -> vk::Format {
 fn vk_compare(c: g::Compare) -> vk::CompareOp {
     match c {
         g::Compare::Always => vk::CompareOp::ALWAYS,
+        g::Compare::Equal => vk::CompareOp::EQUAL,
         g::Compare::Greater => vk::CompareOp::GREATER,
         g::Compare::GreaterEqual => vk::CompareOp::GREATER_OR_EQUAL,
         g::Compare::Less => vk::CompareOp::LESS,
@@ -432,7 +434,7 @@ pub struct RtVk {
     pipelines: Vec<PipeRes>,
     built: Arc<BuiltMemo>,
     /// Pipelines `warm_pipelines` has handed to its threads.
-    warm_asked: std::collections::HashSet<u64>,
+    warm_asked: sor_fast::HashSet<u64>,
     scratch: Option<Scratch>,
     /// Opacity micromaps (cut-out BLASes), and their functions when the
     /// device has them.
@@ -445,10 +447,12 @@ pub struct RtVk {
     next_serial: u64,
     retired: VecDeque<Retired>,
     staging_free: Vec<VkBuffer>,
+    /// How many of them nobody needed lately (see `collect`).
+    staging_spare: Spare,
     /// While the open batch ends in a barrier then `write_buffer` copies:
     /// the buffers those wrote. A copy into another one needs no barrier
     /// of its own.
-    copies: Option<std::collections::HashSet<vk::Buffer>>,
+    copies: Option<sor_fast::HashSet<vk::Buffer>>,
     pools_free: Vec<vk::DescriptorPool>,
     queries_free: Vec<vk::QueryPool>,
     cmd_pool: vk::CommandPool,
@@ -468,6 +472,38 @@ pub struct RtVk {
 fn copy_runs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_VK_RING").as_deref() != Ok("0"))
+}
+
+/// Finds out how many chunks of a free list stay unused: the fewest that
+/// lay in it at any time in a while. They are freed one at a time.
+#[derive(Default)]
+struct Spare {
+    seen: u32,
+    fewest: usize,
+    drop: usize,
+}
+
+impl Spare {
+    /// Looks between two spare counts (about 5 s of play).
+    const EVERY: u32 = 600;
+
+    /// `free` chunks lie in the list now: whether one should go.
+    fn one_too_many(&mut self, free: usize) -> bool {
+        self.fewest = if self.seen == 0 { free } else { self.fewest.min(free) };
+        self.seen += 1;
+        if self.seen >= Self::EVERY {
+            self.seen = 0;
+            // One stays for a busier moment.
+            self.drop = self.fewest.saturating_sub(1);
+        }
+        let go = self.drop > 0 && free > 0;
+        if go {
+            self.drop -= 1;
+            // The one that goes was among the fewest.
+            self.fewest = self.fewest.saturating_sub(1);
+        }
+        go
+    }
 }
 
 impl RtVk {
@@ -518,6 +554,7 @@ impl RtVk {
             next_serial: 1,
             retired: VecDeque::new(),
             staging_free: Vec::new(),
+            staging_spare: Spare::default(),
             copies: None,
             pools_free: Vec::new(),
             queries_free: Vec::new(),
@@ -711,6 +748,10 @@ impl RtVk {
     /// Recycles what finished batches held.
     fn collect(&mut self) {
         let done = self.completed();
+        // A load fills up to 40 chunks, play needs two or three.
+        if self.staging_spare.one_too_many(self.staging_free.len()) {
+            self.staging_free.pop();
+        }
         while self.retired.front().is_some_and(|r| r.serial <= done) {
             let r = self.retired.pop_front().unwrap();
             for p in r.pools {
@@ -1141,6 +1182,30 @@ fn image_barrier(res: &ImgRes, from: vk::ImageLayout, to: vk::ImageLayout) -> vk
         .subresource_range(res.range())
 }
 
+impl RtVk {
+    /// The meshes of a joined BLAS as they are now, and their triangles.
+    fn joined_geometries(&self, res: &BlasRes, parts: &[g::BlasBuild]) -> (Vec<vk::AccelerationStructureGeometryKHR<'static>>, Vec<u32>) {
+        assert_eq!(res.joined.len(), parts.len(), "rt_vk: a joined BLAS is built from the meshes it was made for");
+        let geometries = res
+            .joined
+            .iter()
+            .zip(parts)
+            .map(|(d, b)| {
+                vrt::Triangles {
+                    vertex_address: vrt::buffer_address(&self.ctx, self.buffer(b.vertices).buf.raw) + b.first_vertex as u64 * b.vertex_stride as u64,
+                    vertex_stride: b.vertex_stride as u64,
+                    max_vertex: d.vertex_count.saturating_sub(1),
+                    index_address: vrt::buffer_address(&self.ctx, self.buffer(b.indices).buf.raw) + b.first_index as u64 * 4,
+                    triangles: d.index_count / 3,
+                    opaque: d.opaque,
+                }
+                .geometry()
+            })
+            .collect();
+        (geometries, res.joined.iter().map(|d| d.index_count / 3).collect())
+    }
+}
+
 impl RtGpu for RtVk {
     fn ray_tracing(&self) -> bool {
         self.rt.is_some()
@@ -1199,7 +1264,7 @@ impl RtGpu for RtVk {
         assert!(offset + data.len() as u64 <= self.buffer(buffer).buf.size, "rt_vk: write_buffer past the end");
         if !self.copies.as_mut().is_some_and(|c| c.insert(dst)) {
             self.barrier(&[]);
-            self.copies = copy_runs().then(|| std::collections::HashSet::from([dst]));
+            self.copies = copy_runs().then(|| sor_fast::HashSet::from([dst]));
         }
         let (src, at) = self.stage(data, 4);
         let cb = self.cb();
@@ -1209,6 +1274,25 @@ impl RtGpu for RtVk {
         rhi_vk::track::check(dst, "rt write_buffer dst");
         rhi_vk::track::check(src, "rt write_buffer staging");
         unsafe { self.ctx.device.cmd_copy_buffer(cb, src, dst, &region) };
+    }
+
+    fn copy_buffer(&mut self, src: g::Buffer, dst: g::Buffer, size: u64) -> bool {
+        if size == 0 {
+            return true;
+        }
+        let (s, d) = (&self.buffer(src).buf, &self.buffer(dst).buf);
+        assert!(size <= s.size && size <= d.size, "rt_vk: copy_buffer past the end");
+        let (s, d) = (s.raw, d.raw);
+        // The next command, a write_buffer too, starts with a barrier.
+        self.barrier(&[]);
+        let cb = self.cb();
+        let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size }];
+        rhi_vk::track::check(s, "rt copy_buffer src");
+        rhi_vk::track::check(d, "rt copy_buffer dst");
+        // SAFETY: `cb` is recording outside a render pass; both buffers are
+        // live, not the same one, and hold the region.
+        unsafe { self.ctx.device.cmd_copy_buffer(cb, s, d, &region) };
+        true
     }
 
     fn create_image_mips(&mut self, desc: &g::ImageDesc, mips: u32) -> g::Image {
@@ -1429,7 +1513,10 @@ impl RtGpu for RtVk {
 
     fn create_joined_blas(&mut self, parts: &[g::BlasDesc]) -> g::Blas {
         let rt = self.rt();
-        let flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
+        let mut flags = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
+        if parts[0].refit {
+            flags |= vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE;
+        }
         let geometries: Vec<_> = parts
             .iter()
             .map(|d| {
@@ -1442,30 +1529,13 @@ impl RtGpu for RtVk {
         let accel = rt
             .create(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL, sizes.acceleration_structure_size, "rt joined blas")
             .expect("rt_vk: BLAS");
-        self.blases.push(Some(BlasRes { accel, desc: parts[0], flags, scratch: sizes.build_scratch_size, joined: parts.to_vec() }));
+        self.blases.push(Some(BlasRes { accel, desc: parts[0], flags, scratch: sizes.build_scratch_size.max(sizes.update_scratch_size), joined: parts.to_vec() }));
         g::Blas(self.blases.len() as u32 - 1)
     }
 
     fn build_joined_blas(&mut self, blas: g::Blas, parts: &[g::BlasBuild]) {
         let res = self.blases.get(blas.0 as usize).and_then(|r| r.as_ref()).expect("rt_vk: build of a destroyed BLAS");
-        assert_eq!(res.joined.len(), parts.len(), "rt_vk: a joined BLAS is built from the meshes it was made for");
-        let geometries: Vec<_> = res
-            .joined
-            .iter()
-            .zip(parts)
-            .map(|(d, b)| {
-                vrt::Triangles {
-                    vertex_address: vrt::buffer_address(&self.ctx, self.buffer(b.vertices).buf.raw) + b.first_vertex as u64 * b.vertex_stride as u64,
-                    vertex_stride: b.vertex_stride as u64,
-                    max_vertex: d.vertex_count.saturating_sub(1),
-                    index_address: vrt::buffer_address(&self.ctx, self.buffer(b.indices).buf.raw) + b.first_index as u64 * 4,
-                    triangles: d.index_count / 3,
-                    opaque: d.opaque,
-                }
-                .geometry()
-            })
-            .collect();
-        let triangles: Vec<u32> = res.joined.iter().map(|d| d.index_count / 3).collect();
+        let (geometries, triangles) = self.joined_geometries(res, parts);
         let (dst, flags, need) = (res.accel.raw, res.flags, res.scratch.max(256));
         if !self.scratch.as_ref().is_some_and(|s| s.size >= need) {
             if let Some(old) = self.scratch.take() {
@@ -1590,8 +1660,15 @@ impl RtGpu for RtVk {
         // Micromap links of cut-out BLASes (boxed: the geometries point at
         // them until the builds are recorded).
         let mut attaches: Vec<Box<vk::AccelerationStructureTrianglesOpacityMicromapEXT<'static>>> = Vec::new();
-        for b in blas {
+        for parts in blas.chunk_by(|a, b| a.blas == b.blas) {
+            let b = &parts[0];
             let res = self.blases.get(b.blas.0 as usize).and_then(|r| r.as_ref()).expect("rt_vk: build of a destroyed BLAS");
+            if !res.joined.is_empty() {
+                let (geometries, triangles) = self.joined_geometries(res, parts);
+                pending.push((res.accel.raw, res.flags, geometries, triangles, scratch_total, b.update));
+                scratch_total = vrt::align_up(scratch_total + res.scratch, align);
+                continue;
+            }
             let vaddr = vrt::buffer_address(&self.ctx, self.buffer(b.vertices).buf.raw) + b.first_vertex as u64 * b.vertex_stride as u64;
             let iaddr = vrt::buffer_address(&self.ctx, self.buffer(b.indices).buf.raw) + b.first_index as u64 * 4;
             let mut geometry = vrt::Triangles {
@@ -1610,7 +1687,7 @@ impl RtGpu for RtVk {
                 geometry.geometry.triangles.p_next = (&*a as *const vk::AccelerationStructureTrianglesOpacityMicromapEXT).cast::<c_void>();
                 attaches.push(a);
             }
-            pending.push((res.accel.raw, res.flags, geometry, res.desc.index_count / 3, scratch_total, b.update));
+            pending.push((res.accel.raw, res.flags, vec![geometry], vec![res.desc.index_count / 3], scratch_total, b.update));
             scratch_total = vrt::align_up(scratch_total + res.scratch, align);
         }
         let need = scratch_total.max(tlas_scratch).max(256);
@@ -1635,12 +1712,12 @@ impl RtGpu for RtVk {
         let cb = self.cb();
         let builds: Vec<vrt::Build> = pending
             .into_iter()
-            .map(|(dst, flags, geometry, primitives, off, update)| vrt::Build {
+            .map(|(dst, flags, geometries, primitives, off, update)| vrt::Build {
                 ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
                 flags,
                 dst,
                 update,
-                geometry,
+                geometries,
                 primitives,
                 scratch: scratch + off,
             })
@@ -1654,26 +1731,34 @@ impl RtGpu for RtVk {
             flags: vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
             dst: tlas_raw,
             update: false,
-            geometry: vrt::instances_geometry(inst_addr),
-            primitives: vk_instances.len() as u32,
+            geometries: vec![vrt::instances_geometry(inst_addr)],
+            primitives: vec![vk_instances.len() as u32],
             scratch,
         }];
         self.rt().cmd_build(cb, &tlas_build);
     }
 
     fn dispatch(&mut self, pipeline: g::Pipeline, binds: &[g::Bind], groups: [u32; 3]) {
-        let pipe = self.pipelines[pipeline.0 as usize].info.clone();
-        assert_eq!(pipe.bind_point, vk::PipelineBindPoint::COMPUTE, "rt_vk: dispatch of raster pipeline {}", pipe.label);
+        self.dispatch_together(&[(pipeline, binds, groups)]);
+    }
+
+    fn dispatch_together(&mut self, all: &[(g::Pipeline, &[g::Bind], [u32; 3])]) {
         let mut images = Vec::new();
-        Self::images_of(binds, &mut images);
+        for (_, binds, _) in all {
+            Self::images_of(binds, &mut images);
+        }
         self.barrier(&images);
-        let cb = self.cb();
-        // SAFETY: `cb` is recording outside a render pass; the pipeline is live.
-        unsafe { self.ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.raw) };
-        let mut bound = vec![None; pipe.groups.len()];
-        self.bind_groups(&pipe, binds, &mut bound);
-        // SAFETY: pipeline and every set it uses are bound.
-        unsafe { self.ctx.device.cmd_dispatch(cb, groups[0], groups[1], groups[2]) };
+        for &(pipeline, binds, groups) in all {
+            let pipe = self.pipelines[pipeline.0 as usize].info.clone();
+            assert_eq!(pipe.bind_point, vk::PipelineBindPoint::COMPUTE, "rt_vk: dispatch of raster pipeline {}", pipe.label);
+            let cb = self.cb();
+            // SAFETY: `cb` is recording outside a render pass; the pipeline is live.
+            unsafe { self.ctx.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe.raw) };
+            let mut bound = vec![None; pipe.groups.len()];
+            self.bind_groups(&pipe, binds, &mut bound);
+            // SAFETY: pipeline and every set it uses are bound.
+            unsafe { self.ctx.device.cmd_dispatch(cb, groups[0], groups[1], groups[2]) };
+        }
     }
 
     fn render_steps(&mut self, colors: &[g::Attachment], depth: Option<g::DepthAttachment>, steps: &[(g::Pipeline, &[g::Draw])]) {
@@ -1776,6 +1861,23 @@ impl RtGpu for RtVk {
         // SAFETY: `cb` is recording outside a render pass; both images are
         // live and in GENERAL.
         unsafe { self.ctx.device.cmd_copy_image(cb, s.raw(), vk::ImageLayout::GENERAL, d.raw(), vk::ImageLayout::GENERAL, &region) };
+    }
+
+    fn copy_layers(&mut self, src: g::Image, dst: g::Image) {
+        self.barrier(&[src, dst]);
+        let cb = self.cb();
+        let (s, d) = (self.image(src), self.image(dst));
+        assert!(s.size == d.size && s.format == d.format && s.mips == d.mips && s.layers <= d.layers, "rt_vk: copy_layers between unlike images");
+        let regions: Vec<vk::ImageCopy> = (0..s.mips)
+            .map(|m| {
+                let sub = vk::ImageSubresourceLayers { aspect_mask: aspect_of(s.format), mip_level: m, base_array_layer: 0, layer_count: s.layers };
+                let [width, height] = s.size.map(|v| (v >> m).max(1));
+                vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width, height, depth: 1 })
+            })
+            .collect();
+        // SAFETY: `cb` is recording outside a render pass; both images are
+        // live, in GENERAL, and hold these levels and layers.
+        unsafe { self.ctx.device.cmd_copy_image(cb, s.raw(), vk::ImageLayout::GENERAL, d.raw(), vk::ImageLayout::GENERAL, &regions) };
     }
 
     fn timer(&mut self, name: &'static str) {
@@ -1887,7 +1989,7 @@ mod warm_tests {
             (sources::gi(), vec![(naga::ShaderStage::Compute, "gi_initial")]),
             (sources::gi(), vec![(naga::ShaderStage::Compute, "gi_spatial")]),
             (sources::denoise(), vec![(naga::ShaderStage::Compute, "dn_remod")]),
-            (sources::game(), vec![(naga::ShaderStage::Vertex, "vs_pt"), (naga::ShaderStage::Fragment, "fs_pt")]),
+            (sources::game(), vec![(naga::ShaderStage::Vertex, "vs_pt"), (naga::ShaderStage::Fragment, "fs_pt"), (naga::ShaderStage::Fragment, "fs_pt_depth")]),
         ] {
             let a = compiled(&src, &entries).unwrap();
             let b = compiled(&src, &entries).unwrap();
@@ -1895,5 +1997,23 @@ mod warm_tests {
             assert_eq!(a.words.len(), entries.len());
         }
         eprintln!("4 pt pipelines' SPIR-V in {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::Spare;
+
+    #[test]
+    fn unused_chunks_go_and_used_ones_stay() {
+        let mut s = Spare::default();
+        // 40 after a load, of which play takes 3 every time.
+        let mut free = 40usize;
+        for _ in 0..Spare::EVERY * 4 {
+            if s.one_too_many(free - 3) {
+                free -= 1;
+            }
+        }
+        assert_eq!(free, 4);
     }
 }

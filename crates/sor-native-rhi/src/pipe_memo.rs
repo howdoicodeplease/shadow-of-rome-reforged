@@ -26,7 +26,7 @@
 //! A caller that asks for a pipeline the worker is still making waits for that
 //! one result instead of making it a second time.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// 64-bit FNV-1a over several byte strings (each followed by a separator).
@@ -113,7 +113,7 @@ pub(crate) fn warm_failed() -> bool {
 /// Returns whether the thread started (false: no jobs, `SOR_PIPE_WARM=0` or
 /// no thread).
 pub(crate) fn spawn_warm(label: &'static str, jobs: Vec<(Arc<str>, WarmEntry)>, job: impl Fn(&str, WarmEntry) + Send + 'static) -> bool {
-    if jobs.is_empty() || std::env::var("SOR_PIPE_WARM").is_ok_and(|v| v == "0") {
+    if jobs.is_empty() || sor_fast::env::var("SOR_PIPE_WARM").is_ok_and(|v| v == "0") {
         return false;
     }
     let spawned = std::thread::Builder::new().name(format!("{label} warm")).spawn(move || {
@@ -142,7 +142,7 @@ pub(crate) fn spawn_warm(label: &'static str, jobs: Vec<(Arc<str>, WarmEntry)>, 
 /// (`SOR_SHADER_CACHE` = another base folder, or `off`), as sor-gpu's.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn cache_dir(api: &str) -> Option<std::path::PathBuf> {
-    let base = match std::env::var("SOR_SHADER_CACHE") {
+    let base = match sor_fast::env::var("SOR_SHADER_CACHE") {
         Ok(v) if v.eq_ignore_ascii_case("off") => return None,
         Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
         _ => std::env::current_exe().ok()?.parent()?.join("shader-cache"),

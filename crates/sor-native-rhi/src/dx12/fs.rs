@@ -1,12 +1,13 @@
 //! Full-screen passes on D3D12 ([`crate::fs`]): the post chain and the
-//! present pass, each recorded and executed on the shared queue right
-//! after the integration submits wgpu's work, its hand-over included (an
+//! present pass, each recorded into the caller's encoder (or, the old way,
+//! executed on the shared queue right after the integration submits its
+//! work), its hand-over included (an
 //! empty wgpu pass on the destination with the pass's bind group set, so
 //! the destination is in its render-target state and the textures read
 //! in wgpu's shader-read state). Nothing here changes a wgpu texture's
 //! state.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_dx12::cmd::{Targets, Use};
@@ -14,6 +15,7 @@ use rhi_dx12::pipeline::{self as p, Binding, DescriptorSet, Kind as BindKind, Pi
 use rhi_dx12::resource::{Extent, Sampler};
 use rhi_dx12::shader::{Shader, Stage};
 use rhi_dx12::windows::Win32::Graphics::Direct3D12::*;
+use rhi_dx12::windows::core::Interface;
 use rhi_dx12::windows::Win32::Graphics::Dxgi::Common::*;
 use rhi_dx12::Context;
 
@@ -145,10 +147,11 @@ impl Dx12Native {
         dxgi(f).is_some_and(|d| d != super::DEPTH_FORMAT)
     }
 
-    /// Records one full-screen pass and executes it on the shared queue
-    /// (call right after submitting wgpu's work, its hand-over included).
-    /// False: nothing was drawn (wgpu draws it).
-    pub fn encode_fs(&mut self, pass: &FsPass) -> bool {
+    /// Records one full-screen pass: into `enc`, after its hand-over, so
+    /// it goes to the queue with the rest of the frame; without one on a
+    /// list of our own, executed now (call right after submitting the work
+    /// before it). False: nothing was drawn (wgpu draws it).
+    pub fn encode_fs(&mut self, pass: &FsPass, enc: Option<&mut gpu::CommandEncoder>) -> bool {
         let ctx = self.ctx.clone();
         let Some(format) = dxgi(pass.format) else { return false };
         if self.fs.is_none() {
@@ -207,6 +210,31 @@ impl Dx12Native {
             }
         }
         self.flush_uploads();
+        if let Some(enc) = enc {
+            // Used by raw handle: alive until the commands finish.
+            enc.keep_alive(pass.dst.keep_alive());
+            for &(_, k) in &pass.bindings {
+                if let FsBinding::Texture(v) = k {
+                    enc.keep_alive(v.keep_alive());
+                }
+            }
+            let mut ok = true;
+            enc.record_dx12(|_, cmd| match cmd.list.cast::<ID3D12GraphicsCommandList>() {
+                Ok(cl) => self.record_fs(&cl, pass, rtv, &key, &set),
+                Err(e) => {
+                    eprintln!("native dx12: list: {e}");
+                    ok = false;
+                }
+            });
+            if ok {
+                let v = self.ext_next;
+                self.ext_next += 1;
+                enc.signal_dx12(self.ext_fence.clone(), v);
+                self.slots[self.cur].ext_wait = v;
+                self.prep.stats.fs_passes += 1;
+            }
+            return ok;
+        }
         let cl = match self.frames.begin() {
             Ok(cl) => cl.clone(),
             Err(e) => {
@@ -214,18 +242,31 @@ impl Dx12Native {
                 return false;
             }
         };
+        self.record_fs(&cl, pass, rtv, &key, &set);
+        if let Err(e) = self.frames.submit() {
+            eprintln!("native dx12: submit: {e}");
+        }
+        self.slots[self.cur].wait = self.frames.last_value();
+        self.prep.stats.fs_passes += 1;
+        true
+    }
+
+    /// The pass's commands, into `cl`.
+    fn record_fs(&self, cl: &ID3D12GraphicsCommandList, pass: &FsPass, rtv: D3D12_CPU_DESCRIPTOR_HANDLE, key: &FsKey, set: &DescriptorSet) {
+        let ctx = &self.ctx;
+        let dtex = pass.dst.texture();
         let [w, h] = pass.size;
         let colors = [(rtv, None)];
         // sor-gpu's textures rest in DIRECT_QUEUE_COMMON: move the target in
         // and back (wgpu left it as a render target).
         let moved = rhi_dx12::cmd::layouts_on().then(|| dtex.raw_dx12()).flatten();
         if let Some(r) = &moved {
-            rhi_dx12::cmd::transition_raw(&cl, r, Use::SAMPLED, Use::COLOR_TARGET);
+            rhi_dx12::cmd::transition_raw(cl, r, Use::SAMPLED, Use::COLOR_TARGET);
         }
-        rhi_dx12::cmd::begin_rendering(&ctx, &cl, &Targets { color: &colors, depth: None, extent: Extent { width: w, height: h } });
-        let pipe = &self.fs.as_deref().expect("made above").pipes[&key];
-        pipe.bind(&cl);
-        pipe.bind_set(&cl, 0, &set);
+        rhi_dx12::cmd::begin_rendering(ctx, cl, &Targets { color: &colors, depth: None, extent: Extent { width: w, height: h } });
+        let pipe = &self.fs.as_deref().expect("made above").pipes[key];
+        pipe.bind(cl);
+        pipe.bind_set(cl, 0, set);
         // SAFETY: recording with pipeline, table and target set. D3D12's
         // viewport is wgpu's (no flip).
         unsafe {
@@ -234,15 +275,9 @@ impl Dx12Native {
             }
             cl.DrawInstanced(3, 1, 0, 0);
         }
-        rhi_dx12::cmd::end_rendering(&ctx, &cl);
+        rhi_dx12::cmd::end_rendering(ctx, &cl);
         if let Some(r) = &moved {
-            rhi_dx12::cmd::transition_raw(&cl, r, Use::COLOR_TARGET, Use::SAMPLED);
+            rhi_dx12::cmd::transition_raw(cl, r, Use::COLOR_TARGET, Use::SAMPLED);
         }
-        if let Err(e) = self.frames.submit() {
-            eprintln!("native dx12: submit: {e}");
-        }
-        self.slots[self.cur].wait = self.frames.last_value();
-        self.prep.stats.fs_passes += 1;
-        true
     }
 }

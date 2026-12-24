@@ -110,6 +110,10 @@ where
     /// force instead (`None`: the delay is left alone).
     delay: Option<usize>,
     slow_input: bool,
+    /// This PC's inputs still to be played (see [`crate::live`]).
+    pub(crate) queued: crate::live::Queued,
+    /// The input delay now in force.
+    delay_now: usize,
     /// Frames to hold back (GGRS's time sync: this side is ahead).
     skip: u32,
     pub stats: NetStats,
@@ -138,7 +142,17 @@ where
     pub fn new(sess: P2PSession<Cfg<A>>, players: usize, keep: usize) -> Self {
         let keep = keep.max(sess.max_prediction() + 2);
         SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        NetGame { sess, rw: Rewind::new(keep), before_frame: None, disconnected: false, gone: Vec::new(), shaky: Vec::new(), quiet: Vec::new(), reached: Vec::new(), coop: None, empty: Vec::new(), players, delay: None, slow_input: false, skip: 0, stats: NetStats::default(), log: Vec::new(), sums: None, deep: None, used: None, played: Default::default(), kept: Default::default(), hashes: None }
+        NetGame { sess, rw: Rewind::new(keep), before_frame: None, disconnected: false, gone: Vec::new(), shaky: Vec::new(), quiet: Vec::new(), reached: Vec::new(), coop: None, empty: Vec::new(), players, delay: None, slow_input: false, queued: Default::default(), delay_now: 0, skip: 0, stats: NetStats::default(), log: Vec::new(), sums: None, deep: None, used: None, played: Default::default(), kept: Default::default(), hashes: None }
+    }
+
+    /// The input delay the session was made with (frames).
+    pub fn set_delay(&mut self, delay: usize) {
+        self.delay_now = delay;
+    }
+
+    /// The inputs of the newest frame played.
+    pub(crate) fn last_played(&self) -> Option<&Vec<Option<NetInput>>> {
+        self.played.last_key_value().map(|(_, i)| i)
     }
 
     pub fn running(&self) -> bool {
@@ -203,6 +217,7 @@ where
         }
         self.slow_input = on;
         let delay = if on { LOCKSTEP_DELAY.max(usual) } else { usual };
+        self.delay_now = delay;
         for h in self.sess.local_player_handles() {
             let _ = self.sess.set_input_delay(h, delay);
         }
@@ -228,6 +243,8 @@ where
         let me = self.sess.local_player_handles();
         self.sess = solo_session(self.players)?;
         self.delay = None;
+        self.delay_now = 0;
+        self.queued = Default::default();
         self.empty.extend(self.gone.iter().filter(|h| !me.contains(h)));
         self.empty.sort_unstable();
         self.empty.dedup();
@@ -360,6 +377,12 @@ where
             }
             Err(e) => return Err(format!("advance: {e}")),
         };
+        for (h, i) in local {
+            self.queued.sent(*h, cur, self.delay_now, *i);
+        }
+        for h in &self.empty {
+            self.queued.sent(*h, cur, self.delay_now, NetInput::away());
+        }
         let mut step = Step::default();
         let mut advances_left = reqs.iter().filter(|r| matches!(r, GgrsRequest::AdvanceFrame { .. })).count();
         let mut going_back = false;
@@ -630,6 +653,7 @@ pub fn udp_game(port: u16, players: usize, me: usize, hub: bool, peers: &Peers, 
     let sess = b.start_p2p_session(sock).map_err(|e| e.to_string())?;
     let mut g = NetGame::new(sess, players, 12);
     g.delay = Some(input_delay);
+    g.set_delay(input_delay);
     g.empty = (0..players).filter(|&k| k != me && hub && !peers.iter().any(|p| p.0 == k)).collect();
     Ok(g)
 }

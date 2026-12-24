@@ -110,6 +110,14 @@ impl Owners {
         Ok(())
     }
 
+    /// [`Owners::owner`] with the claimed range it is in (callers walking a
+    /// chain's tags in order look the next ones up in it first).
+    pub fn owner_range(&self, addr: u32) -> Option<(Range<u32>, Owner)> {
+        let i = self.ranges.partition_point(|(o, _)| o.start <= addr);
+        let (r, a) = self.ranges.get(i.checked_sub(1)?)?;
+        r.contains(&addr).then(|| (r.clone(), *a))
+    }
+
     pub fn owner(&self, addr: u32) -> Option<Owner> {
         let i = self.ranges.partition_point(|(o, _)| o.start <= addr);
         let (r, a) = self.ranges.get(i.checked_sub(1)?)?;

@@ -10,6 +10,7 @@ publish = false
 # Vulkan / D3D12 calls (unsafe). Every unsafe block says why it is sound.
 
 [dependencies]
+sor-fast.workspace = true
 sor-native = { workspace = true, features = ["gpu", "rt"] }
 rhi-vk = { path = "../rhi-vk" }
 # BC7 compression of texture-pack textures (F1 "Texture compression").

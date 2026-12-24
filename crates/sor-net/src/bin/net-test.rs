@@ -14,6 +14,8 @@
 //!   [--empty K] (a kept seat: the host plays slot K with an unplugged pad,
 //!   the others list it as the host's; offline: K unplugged)
 //!   [--quit-at F] (this side drops out at frame F: no goodbye)
+//!   [--live N] (N pictures between steps, each worked out by a trial: the
+//!   sums must not change; prints how the trials compare with the steps)
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -40,6 +42,95 @@ fn held(p: &[(i64, u16)], f: i64) -> u16 {
     p.iter().filter(|x| x.0 <= f && f < x.0 + 6).fold(0, |a, x| a | x.1)
 }
 
+/// `--live`: what the trials between steps said, against the steps.
+#[derive(Debug, Default)]
+struct LiveTest {
+    trials: u64,
+    refused: u64,
+    /// Game memory differed after a trial.
+    not_undone: u64,
+    steps: u64,
+    /// Steps played with other inputs than the trials had: this PC's own
+    /// player's (must be 0), someone else's (a guess).
+    own_wrong: u64,
+    other_wrong: u64,
+    /// After steps with the same inputs and no going back: models compared,
+    /// and those that ended somewhere else, cameras too.
+    models: u64,
+    off: u64,
+    camera_off: u64,
+    run_us: u64,
+    /// `SOR_LIVE_SAY`: each difference, printed.
+    say: bool,
+}
+
+type Said = (sor_machine::live::Poses, sor_machine::live::Poses, Vec<Option<NetInput>>);
+
+impl LiveTest {
+    fn trials<A>(&mut self, net: &NetGame<A>, boot: &mut Boot, n: u32) -> Option<Said>
+    where
+        A: Clone + PartialEq + Eq + std::hash::Hash + Send + Sync + std::fmt::Debug + 'static,
+    {
+        use sor_machine::live::Scope;
+        let mut out: Option<Said> = None;
+        for k in 0..n {
+            let scope = if k == 0 { Scope::Wide } else { Scope::Near };
+            let check = self.trials % 16 == 0;
+            let was = check.then(|| sor_machine::rewind::deep_hashes(boot)).map(|d| (d, state(boot)));
+            let r = net.live(boot, scope);
+            if check && was != Some((sor_machine::rewind::deep_hashes(boot), state(boot))) {
+                self.not_undone += 1;
+            }
+            let Some((p, st)) = r else {
+                self.refused += 1;
+                return None;
+            };
+            self.trials += 1;
+            self.run_us += st.run_us + st.undo_us;
+            match out.as_mut() {
+                None => out = Some((p.clone(), p, net.next_inputs()?)),
+                Some(o) => o.1 = p,
+            }
+        }
+        out
+    }
+
+    fn compare(&mut self, boot: &mut Boot, said: Said, played: Option<Vec<Option<NetInput>>>, back: bool, me: usize) {
+        self.steps += 1;
+        let Some(played) = played else { return };
+        let same = |k: usize| said.2.get(k) == played.get(k);
+        self.own_wrong += u64::from(!same(me));
+        let others = (0..played.len()).filter(|&k| k != me).all(same);
+        self.other_wrong += u64::from(!others);
+        if back || !others || !same(me) || !boot.live_ready() {
+            return;
+        }
+        let now = boot.drawn();
+        let far = |a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]| a.iter().flatten().zip(b.iter().flatten()).fold(0.0f32, |w, (x, y)| w.max((x - y).abs()));
+        for (which, p) in [("wide", &said.0), ("near", &said.1)] {
+            for (k, j) in &p.models {
+                self.models += 1;
+                self.off += u64::from(now.models.get(k) != Some(j));
+                if self.say && now.models.get(k) != Some(j) {
+                    let d = now.models.get(k).map(|n| n.iter().zip(j).fold(0.0f32, |w, (a, b)| w.max(far(a, b))));
+                    println!("SAY {} {which} model {k:#x} off {d:?}", boot.frames);
+                }
+            }
+            if self.say && (p.wc, p.ws) != (now.wc, now.ws) {
+                println!("SAY {} {which} camera off {}", boot.frames, far(&p.ws, &now.ws));
+            }
+            self.camera_off += u64::from((p.wc, p.ws) != (now.wc, now.ws));
+        }
+    }
+}
+
+/// Main memory's and the frame regions' contents, hashed.
+fn state(boot: &mut Boot) -> (u64, u64) {
+    let Some(m) = boot.machine() else { return (0, 0) };
+    let f = m.ram.frame_pages().iter().flat_map(|(a, p)| std::iter::once(u64::from(*a)).chain(p.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))))).fold(7u64, |h, v| (h ^ v).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29));
+    (sor_machine::rewind::ram_checksum(&m.ram.main), f)
+}
+
 fn main() {
     let mut it = std::env::args().skip(1);
     let (mut iso, mut partial, mut elf, mut snap) = (None::<PathBuf>, None::<(PathBuf, PathBuf)>, None::<PathBuf>, None::<PathBuf>);
@@ -57,6 +148,7 @@ fn main() {
     let mut mesh: Vec<(usize, SocketAddr)> = Vec::new();
     let mut empty: Vec<usize> = Vec::new();
     let mut quit_at = None::<i32>;
+    let mut live_n = 0u32;
     // --join: the missing players come in at the first frame (all sides).
     let mut join_now = false;
     let mut play = None::<PathBuf>;
@@ -107,6 +199,7 @@ fn main() {
             "--empty" => empty.push(v().parse().unwrap_or_else(|_| die("--empty K"))),
             "--quit-at" => quit_at = v().parse().ok(),
             "--join" => join_now = true,
+            "--live" => live_n = v().parse().unwrap_or(1),
             o => die(&format!("unknown argument {o}")),
         }
     }
@@ -324,6 +417,10 @@ fn main() {
         net.sums = Some(BTreeMap::new());
         net.deep = Some(BTreeMap::new());
         net.used = Some(BTreeMap::new());
+        net.set_delay(input_delay);
+        let mut lt = LiveTest { say: std::env::var_os("SOR_LIVE_SAY").is_some(), ..Default::default() };
+        boot.live_watch(live_n > 0);
+        boot.live_fx_watch(live_n > 0 && std::env::var_os("SOR_LIVE_FX").is_some());
         let tick = Duration::from_micros(16_667);
         let mut next = Instant::now();
         let mut idle = 0u32;
@@ -342,6 +439,7 @@ fn main() {
                 println!("{role}: dropping out at frame {cur}");
                 std::process::exit(0);
             }
+            let said = if live_n > 0 { lt.trials(&net, &mut boot, live_n) } else { None };
             let st = if cur < frames + 30 {
                 net.step(&mut boot, &[(me, input)]).unwrap_or_else(|e| die(&e))
             } else {
@@ -355,6 +453,10 @@ fn main() {
             if away != last_away {
                 println!("{role}: frame {cur}: away players {away:#x}");
                 last_away = away;
+            }
+            if let (Some(said), false) = (said, st.waiting) {
+                let played = net.used.as_ref().and_then(|u| u.get(&cur)).cloned();
+                lt.compare(&mut boot, said, played, st.resim > 0, me);
             }
             if st.waiting {
                 idle += 1;
@@ -382,6 +484,9 @@ fn main() {
         if let Some(u) = net.used.take() {
             let text: String = u.range(..frames).map(|(f, v)| format!("{f} {}\n", v.iter().map(|i| i.map_or("--".into(), |i| format!("{:04x}", i.buttons))).collect::<Vec<_>>().join(" "))).collect();
             std::fs::write(format!("/tmp/coop/w/used-{role}.txt"), text).ok();
+        }
+        if live_n > 0 {
+            println!("{role}: LIVE {lt:?}");
         }
         let s = net.stats;
         println!(

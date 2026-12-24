@@ -71,7 +71,7 @@ pub(crate) struct Volume {
 }
 
 fn tune(name: &str) -> Option<f32> {
-    let v = std::env::var("SOR_VOLUME_TUNE").ok()?;
+    let v = sor_fast::env::var("SOR_VOLUME_TUNE").ok()?;
     v.split(',').find_map(|kv| {
         let (k, x) = kv.split_once('=')?;
         (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
@@ -120,7 +120,7 @@ impl Renderer {
 
         // Ray-traced sun visibility along each view ray, when ray tracing ran.
         let mut rt = false;
-        if level > 0 && v.sun.is_some() && std::env::var("SOR_VOLUME_RT").map_or(true, |x| x != "0") {
+        if level > 0 && v.sun.is_some() && sor_fast::env::var("SOR_VOLUME_RT").map_or(true, |x| x != "0") {
             let (_, _, _, vis) = self.volume.sized.as_ref().expect("made above");
             let vis = vis.clone();
             let vis_view = photo::view(&vis);
@@ -162,7 +162,7 @@ impl Renderer {
         let falloff = tune("falloff").unwrap_or(900.0);
         let dist = tune("dist").unwrap_or(7000.0);
         u.fog = [density, base, falloff, dist];
-        let view = match std::env::var("SOR_VOLUME_VIEW").as_deref() {
+        let view = match sor_fast::env::var("SOR_VOLUME_VIEW").as_deref() {
             Ok("fog") => 1.0,
             Ok("clouds") => 2.0,
             Ok("outdoor") => 3.0,
@@ -185,7 +185,7 @@ impl Renderer {
 
         // Cloud shadows change slowly across the world: worked out at a
         // quarter size and filtered up (SOR_CLOUD_SHADOW_FULL=1: per pixel).
-        let cloud_low = fx.cloud_shadows && !std::env::var("SOR_CLOUD_SHADOW_FULL").is_ok_and(|x| x == "1");
+        let cloud_low = fx.cloud_shadows && !sor_fast::env::var("SOR_CLOUD_SHADOW_FULL").is_ok_and(|x| x == "1");
         let (qw, qh) = ((v.w / 4).max(1), (v.h / 4).max(1));
         if cloud_low && self.volume.cloud_map.as_ref().is_none_or(|c| c.0 != qw || c.1 != qh) {
             self.volume.cloud_map = Some((qw, qh, photo::image(&device, "cloud shadow map", qw, qh, photo::FORMAT)));

@@ -161,6 +161,21 @@ impl CallHook for WideCull {
         DRAW_CALLS.to_vec()
     }
 
+    /// A trial draws what the next step will: the same people in view.
+    fn trial(&self) -> bool {
+        true
+    }
+
+    fn trial_end(&mut self) {
+        // (Given up inside a draw call: its planes are undone already.)
+        self.saved.clear();
+    }
+
+    /// All it goes by is the shared view.
+    fn beside(&self) -> Option<Box<dyn CallHook>> {
+        Some(Box::new(WideCull { shared: self.shared.clone(), saved: Vec::new(), calls: 0 }))
+    }
+
     fn before(&mut self, cx: &mut HookCx<'_>, _call: &mut Call) {
         if self.shared.all() {
             // Planes nothing is outside of (normal 0, distance far inside).

@@ -2,7 +2,7 @@
 //! drawn as screen-space triangles with the GS blend the game set (raw
 //! `ALPHA`, fixed factors included).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use gpu::util::DeviceExt;
@@ -237,7 +237,7 @@ impl Backend {
             let all = if d.color_only() { 1 } else { 0 };
             // SOR_FX_RGB_ONLY=old: AFAIL = RGB_ONLY draws (blood splats)
             // wrote depth from every pixel, see-through ones too.
-            let new_rgb = std::env::var_os("SOR_FX_RGB_ONLY").is_none_or(|v| v != "old");
+            let new_rgb = sor_fast::env::var_os("SOR_FX_RGB_ONLY").is_none_or(|v| v != "old");
             let passes: &[(u8, Option<u8>, bool)] = match (d.alpha_rgb_only(), d.depth_on_pass()) {
                 // AFAIL = FB_ONLY with depth written: colour from every
                 // pixel, depth from the passing ones.

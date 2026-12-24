@@ -20,7 +20,7 @@
 //! The PS2 does the same with one bit per group in a scratch buffer at its
 //! own resolution; here the masks follow the render resolution.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use gpu::util::DeviceExt;
 

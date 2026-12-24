@@ -144,8 +144,9 @@ pub struct Build {
     /// Update `dst` in place (built before with `ALLOW_UPDATE` from the same
     /// triangles) instead of building it from scratch.
     pub update: bool,
-    pub geometry: vk::AccelerationStructureGeometryKHR<'static>,
-    pub primitives: u32,
+    pub geometries: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
+    /// Of each geometry.
+    pub primitives: Vec<u32>,
     /// Scratch address (aligned to `scratch_align`, with the build's
     /// `build_scratch_size` bytes free).
     pub scratch: vk::DeviceAddress,
@@ -297,13 +298,16 @@ impl Rt {
                     .mode(if b.update { vk::BuildAccelerationStructureModeKHR::UPDATE } else { vk::BuildAccelerationStructureModeKHR::BUILD })
                     .src_acceleration_structure(if b.update { b.dst } else { vk::AccelerationStructureKHR::null() })
                     .dst_acceleration_structure(b.dst)
-                    .geometries(std::slice::from_ref(&b.geometry))
+                    .geometries(&b.geometries)
                     .scratch_data(vk::DeviceOrHostAddressKHR { device_address: b.scratch })
             })
             .collect();
-        let ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = builds
+        let ranges: Vec<Vec<vk::AccelerationStructureBuildRangeInfoKHR>> = builds
             .iter()
-            .map(|b| [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(b.primitives)])
+            .map(|b| {
+                assert_eq!(b.geometries.len(), b.primitives.len());
+                b.primitives.iter().map(|&n| vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(n)).collect()
+            })
             .collect();
         let range_refs: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = ranges.iter().map(|r| &r[..]).collect();
         // SAFETY: `cb` is recording outside a render pass; every structure,

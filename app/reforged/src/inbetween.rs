@@ -106,6 +106,13 @@ pub struct Inbetween {
     free_plan: Option<u32>,
     free_asked: u32,
     free_roomy: u32,
+    /// Game frames since the number last changed, the number that did not hold
+    /// (0 = none) and how many game frames with room its next try waits for,
+    /// and the last 16 game frames' misses (a bit each).
+    free_held: u32,
+    free_bad: u32,
+    free_wait: u32,
+    free_miss: u16,
     /// Retry (`set_retry`): the game frame (`gen`) whose in-betweens the
     /// measured costs last refused, how many game frames in a row they did,
     /// how many must before the costs are measured again (0 = the first
@@ -190,13 +197,36 @@ const MARGIN: Duration = Duration::from_millis(1);
 /// The same for the GPU: a game frame plus its in-between frames must take
 /// less GPU time than a game frame lasts, by this much.
 const GPU_MARGIN_MS: f32 = 0.4;
-/// Most in-between pictures per game frame (300 fps): drawn ahead and held,
-/// so up to this many finished pictures wait at once (sor-render keeps 8).
-const MAX_PLAN: u32 = 4;
+/// Most in-between pictures per game frame (540 fps; `SOR_BETWEEN_MOST=4`:
+/// 300 fps, the old way). They are drawn ahead and held, but never more than
+/// `MOST_AHEAD` before their moment: each finished one that waits is a
+/// picture's worth of video memory (sor-render keeps 8).
+const MAX_PLAN: u32 = 8;
+const MOST_AHEAD: u32 = 4;
 /// Game frames in a row with room for more before more are drawn (fewer
 /// are drawn at once): the number shown per game frame stays steady, as an
 /// uneven one (60 then 120 then 60) looks like shaking.
 const RAISE_AFTER: u32 = 60;
+/// Free timing (`plan_free`): one more after this many game frames with room.
+/// A number lost again before it held for `RAISE_AFTER` waits twice as long
+/// for its next try, up to `RAISE_MOST` (the old wait); the numbers below it
+/// do not. So a hiccup costs a moment (it was a second for every picture lost:
+/// 7 to 1 took 6 s to come back), and one that does not fit is not tried over
+/// and over.
+const RAISE_FIRST: u32 = 8;
+const RAISE_MOST: u32 = 60;
+/// From this many a game frame on (240 fps), a game frame that got one fewer
+/// than planned leaves the number as it is: one gap of 8 ms is less to see
+/// than another spacing from there on. More than `MISSES` of the last 16
+/// game frames, and the number goes down.
+const MISS_FROM: u32 = 3;
+const MISSES: u32 = 3;
+
+/// `MAX_PLAN`, or the lower number set in `SOR_BETWEEN_MOST`.
+fn max_plan() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("SOR_BETWEEN_MOST").ok().and_then(|v| v.trim().parse().ok()).map_or(MAX_PLAN, |n: u32| n.clamp(1, MAX_PLAN)))
+}
 
 fn ema(old: Option<Duration>, new: Duration) -> Duration {
     match old {
@@ -316,29 +346,47 @@ impl Inbetween {
     }
 
     /// Free timing spacing: the number per game frame for the next one. A
-    /// game frame that got fewer than planned lowers it at once; more only
-    /// after `RAISE_AFTER` game frames in a row got all and had room (`fit`),
-    /// so the spacing stays steady.
+    /// game frame that got fewer than planned lowers it at once (from
+    /// `MISS_FROM` on, one fewer now and then does not); one more after
+    /// `RAISE_FIRST` game frames in a row with room (`fit`), later when the
+    /// last raise did not hold, so the spacing stays steady.
     fn plan_free(&mut self, fit: u32, replayable: bool) {
         let got = std::mem::take(&mut self.free_asked);
         if !replayable {
             return;
         }
-        match self.free_plan {
-            None => self.free_plan = Some(fit.max(1)),
-            Some(p) if got < p => {
-                self.free_plan = Some(got.max(1));
-                self.free_roomy = 0;
-            }
-            Some(p) if fit > p => {
-                self.free_roomy += 1;
-                if self.free_roomy >= RAISE_AFTER {
-                    self.free_plan = Some(p + 1);
-                    self.free_roomy = 0;
-                }
-            }
-            Some(_) => self.free_roomy = 0,
+        let Some(p) = self.free_plan else {
+            self.free_plan = Some(fit.max(1));
+            return;
+        };
+        self.free_held = self.free_held.saturating_add(1);
+        self.free_miss = self.free_miss << 1 | u16::from(got < p);
+        if self.free_held >= RAISE_AFTER && p >= self.free_bad {
+            self.free_bad = 0;
+            self.free_wait = RAISE_FIRST;
         }
+        let one_missed = p >= MISS_FROM && got + 1 == p && self.free_miss.count_ones() <= MISSES;
+        if got < p && !one_missed {
+            // (None at all: something else held them up, not the number.)
+            if got > 0 && self.free_held < RAISE_AFTER {
+                self.free_bad = p;
+                self.free_wait = (self.free_wait.max(RAISE_FIRST) * 2).min(RAISE_MOST);
+            }
+            self.free_plan = Some(got.max(1));
+        } else if fit > p {
+            self.free_roomy += 1;
+            let wait = if self.free_bad > 0 && p + 1 >= self.free_bad { self.free_wait } else { RAISE_FIRST };
+            if self.free_roomy < wait {
+                return;
+            }
+            self.free_plan = Some(p + 1);
+        } else {
+            self.free_roomy = 0;
+            return;
+        }
+        self.free_roomy = 0;
+        self.free_held = 0;
+        self.free_miss = 0;
     }
 
     /// Free timing: space the in-betweens evenly in the game frame (see the
@@ -414,7 +462,11 @@ impl Inbetween {
             if k > n {
                 return None;
             }
-            at = at.max(anchor + TICK.mul_f32(k as f32 / (n + 1) as f32));
+            let slot = TICK / (n + 1);
+            at = at.max(anchor + slot * k);
+            if at > now + cost + slot * MOST_AHEAD {
+                return None;
+            }
         }
         let alpha = at.saturating_duration_since(anchor).as_secs_f32() / TICK.as_secs_f32();
         // Within half a replay of the next game frame's moment its own
@@ -541,6 +593,7 @@ impl Inbetween {
     /// game frame is handed over, and the GPU `game + n * in-between` per
     /// game frame; no more than the cap allows.
     fn fit(&self, fps_cap: u32) -> u32 {
+        let most = max_plan();
         let cost = self.cost.unwrap_or(Duration::from_millis(4)).as_secs_f64().max(1e-4);
         let lat = self.latency.unwrap_or(TICK).as_secs_f64();
         let t = TICK.as_secs_f64();
@@ -548,10 +601,10 @@ impl Inbetween {
         let by_cpu = if budget <= 0.0 { 0 } else { (budget / cost).floor() as u32 };
         let by_gpu = match self.gpu {
             [Some(g), Some(b)] if b > 0.0 => ((t as f32 * 1000.0 - GPU_MARGIN_MS - g) / b).floor().max(0.0) as u32,
-            _ => MAX_PLAN,
+            _ => most,
         };
-        let by_cap = if fps_cap == 0 { MAX_PLAN } else { (fps_cap / 60).saturating_sub(1) };
-        by_cpu.min(by_gpu).min(by_cap).min(MAX_PLAN)
+        let by_cap = if fps_cap == 0 { most } else { (fps_cap / 60).saturating_sub(1) };
+        by_cpu.min(by_gpu).min(by_cap).min(most)
     }
 
     /// A request made with `gen` came back: whether to show its picture.
@@ -888,6 +941,72 @@ mod tests {
         for w in shown.windows(2) {
             assert!(w[1].1 >= w[0].1, "went back: {w:?}");
         }
+    }
+
+    /// Every number planned, game frame by game frame, when each frame gets
+    /// what `got` says of it.
+    fn plans(b: &mut Inbetween, frames: u32, got: impl Fn(u32, u32) -> u32) -> Vec<u32> {
+        (0..frames)
+            .map(|i| {
+                let p = b.free_plan.unwrap_or(0);
+                b.free_asked = got(i, p);
+                b.plan_free(8, true);
+                b.free_plan.expect("planned")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_hiccup_does_not_cost_seconds_of_pictures() {
+        let mut b = Inbetween { free_plan: Some(8), ..Default::default() };
+        plans(&mut b, 100, |_, p| p);
+        let p = plans(&mut b, 80, |i, p| if i == 5 { 2 } else { p });
+        assert_eq!(p[5], 2);
+        // Back within a second, one by one.
+        assert_eq!(p[5 + 6 * RAISE_FIRST as usize], 8, "{p:?}");
+    }
+
+    #[test]
+    fn a_number_that_keeps_failing_comes_back_slowly() {
+        let mut b = Inbetween { free_plan: Some(8), ..Default::default() };
+        plans(&mut b, 100, |_, p| p);
+        // From here on only four a game frame are ever drawn.
+        let p = plans(&mut b, 1200, |_, p| p.min(4));
+        let high = p[300..].iter().filter(|p| **p > 4).count();
+        assert!(high <= 60, "{high} of 900 planned too many: {p:?}");
+    }
+
+    #[test]
+    fn a_single_miss_leaves_a_high_number_alone() {
+        let mut b = Inbetween { free_plan: Some(6), ..Default::default() };
+        let p = plans(&mut b, 20, |i, p| if i == 0 { p - 1 } else { p.min(6) });
+        assert_eq!(p[0], 6);
+        // Two a game frame: a miss halves the rate, so it goes at once.
+        let mut b = Inbetween { free_plan: Some(2), ..Default::default() };
+        assert_eq!(plans(&mut b, 1, |_, p| p - 1), [1]);
+    }
+
+    #[test]
+    fn eight_a_game_frame_are_never_drawn_far_ahead() {
+        let mut b = Inbetween { free_plan: Some(8), ..Default::default() };
+        b.set_free(true);
+        b.set_space(true);
+        let t0 = Instant::now();
+        b.latency = Some(ms(1));
+        b.cost = Some(Duration::from_micros(300));
+        b.real(t0 + ms(1), true, t0, 0);
+        b.free_plan = Some(8);
+        let (mut now, mut n) = (t0 + ms(1), 0);
+        while now < t0 + TICK {
+            if let Some(Want::Replay(g, _, at)) = b.want_free(true, true, now, 0) {
+                assert!(at <= now + Duration::from_micros(300) + TICK / 9 * MOST_AHEAD);
+                now += Duration::from_micros(300);
+                b.done(g, Duration::from_micros(300), now);
+                n += 1;
+            }
+            now += Duration::from_micros(100);
+        }
+        assert_eq!(n, 8);
     }
 
     /// Free timing with spacing: like `run_free_with`, but each picture is

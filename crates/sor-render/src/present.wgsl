@@ -20,6 +20,10 @@ struct P {
     filt: vec4<f32>,
     // Photo look: saturation, contrast, brightness, vignette (1 1 0 0 = as is).
     look: vec4<f32>,
+    // The HUD layers' pixels per picture pixel (x, y) when they are drawn
+    // finer than the picture (z: 1 = shown one to one, 2 = in between;
+    // 0 = the picture's size, read with it).
+    hud: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var t1: texture_2d<f32>;
@@ -56,10 +60,14 @@ fn texel(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture
     let hi = max(lo, vec2<i32>(r.xy + r.zw) - 1);
     let d = vec2<i32>(textureDimensions(t)) - 1;
     let at = clamp(clamp(q, lo, hi), vec2<i32>(0), d);
-    let s = textureLoad(t, at, 0);
-    var l = textureLoad(u, min(at, vec2<i32>(textureDimensions(u)) - 1), 0);
-    var fl = textureLoad(m, min(at, vec2<i32>(textureDimensions(m)) - 1), 0);
-    var ce = textureLoad(mc, min(at, vec2<i32>(textureDimensions(mc)) - 1), 0);
+    return over(textureLoad(t, at, 0), textureLoad(u, min(at, vec2<i32>(textureDimensions(u)) - 1), 0), textureLoad(m, min(at, vec2<i32>(textureDimensions(m)) - 1), 0), textureLoad(mc, min(at, vec2<i32>(textureDimensions(mc)) - 1), 0), lin);
+}
+
+// The HUD layer `l0` with its floor and ceiling over the scene's `s`.
+fn over(s: vec4<f32>, l0: vec4<f32>, fl0: vec4<f32>, ce0: vec4<f32>, lin: f32) -> vec4<f32> {
+    var l = l0;
+    var fl = fl0;
+    var ce = ce0;
     if (p.filt.z > 0.5) {
         // Photo mode: no HUD.
         l = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -87,17 +95,45 @@ fn texel(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture
     return vec4<f32>(rgb, c.a);
 }
 
+// Bilinear read of `t` at texel position `p` (0 = the first texel's middle),
+// inside texels `lo` to `hi`.
+fn smooth_read(t: texture_2d<f32>, p: vec2<f32>, lo: vec2<i32>, hi: vec2<i32>) -> vec4<f32> {
+    let e = vec2<i32>(textureDimensions(t)) - 1;
+    let b = floor(p);
+    let f = p - b;
+    let q0 = clamp(clamp(vec2<i32>(b), lo, hi), vec2<i32>(0), e);
+    let q1 = clamp(clamp(vec2<i32>(b) + 1, lo, hi), vec2<i32>(0), e);
+    let a = mix(textureLoad(t, q0, 0), textureLoad(t, vec2<i32>(q1.x, q0.y), 0), f.x);
+    let c = mix(textureLoad(t, vec2<i32>(q0.x, q1.y), 0), textureLoad(t, q1, 0), f.x);
+    return mix(a, c, f.y);
+}
+
 // Bilinear read of the circuit's picture. When the output is the same size
 // as the picture every sample lands on a texel centre: one read, exact
 // (four with weights a rounding error away from 0 and 1 otherwise).
 fn fetch(t: texture_2d<f32>, u: texture_2d<f32>, m: texture_2d<f32>, mc: texture_2d<f32>, r: vec4<f32>, uv: vec2<f32>, lin: f32) -> vec4<f32> {
-    let p = r.xy + uv * r.zw - 0.5;
-    let near = round(p);
-    if (all(abs(p - near) < vec2<f32>(0.001))) {
+    let pos = r.xy + uv * r.zw - 0.5;
+    if (p.hud.z > 0.5) {
+        // The HUD layer finer than the picture: each read on its own.
+        let lo = vec2<i32>(r.xy);
+        let hi = max(lo, vec2<i32>(r.xy + r.zw) - 1);
+        let k = p.hud.xy;
+        let h = (pos + 0.5) * k - 0.5;
+        let hlo = vec2<i32>(vec2<f32>(lo) * k);
+        let hhi = max(hlo, vec2<i32>((r.xy + r.zw) * k) - 1);
+        let s = smooth_read(t, pos, lo, hi);
+        if (p.hud.z < 1.5) {
+            let at = clamp(vec2<i32>(floor(h + 0.5)), hlo, hhi);
+            return over(s, textureLoad(u, clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(u)) - 1), 0), textureLoad(m, clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(m)) - 1), 0), textureLoad(mc, clamp(at, vec2<i32>(0), vec2<i32>(textureDimensions(mc)) - 1), 0), lin);
+        }
+        return over(s, smooth_read(u, h, hlo, hhi), smooth_read(m, h, hlo, hhi), smooth_read(mc, h, hlo, hhi), lin);
+    }
+    let near = round(pos);
+    if (all(abs(pos - near) < vec2<f32>(0.001))) {
         return texel(t, u, m, mc, r, vec2<i32>(near), lin);
     }
-    let b = floor(p);
-    let f = p - b;
+    let b = floor(pos);
+    let f = pos - b;
     let q = vec2<i32>(b);
     let a = mix(texel(t, u, m, mc, r, q, lin), texel(t, u, m, mc, r, q + vec2<i32>(1, 0), lin), f.x);
     let c = mix(texel(t, u, m, mc, r, q + vec2<i32>(0, 1), lin), texel(t, u, m, mc, r, q + vec2<i32>(1, 1), lin), f.x);

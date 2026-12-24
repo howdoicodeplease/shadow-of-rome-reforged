@@ -17,7 +17,7 @@
 //!
 //! A child of `native_scene` (target preparation, textures).
 
-use std::collections::HashSet;
+use sor_fast::HashSet;
 use std::sync::Arc;
 
 use sor_gs::draw::{Draw, NativeCtx, NativeTex};
@@ -68,7 +68,7 @@ impl State {
     pub(crate) fn on(&mut self) -> bool {
         *self.on.get_or_insert_with(|| {
             Switches::from_env().get(System::Effects) == Mode::Native
-                && std::env::var("SOR_NATIVE_EFX").map_or(true, |v| v != "0")
+                && sor_fast::env::var("SOR_NATIVE_EFX").map_or(true, |v| v != "0")
         })
     }
 }
@@ -221,6 +221,64 @@ fn vertices(d: &Draw, size: [f32; 2]) -> Vec<FxVertex> {
         .collect()
 }
 
+fn uncross_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_TRAIL_CROSS").map_or(true, |v| v != "0"))
+}
+
+/// A slash trail is a strip of quads between the blade's base and its tip,
+/// one per step of the swing. Where the blade turns about a point along
+/// itself, both long sides of a quad cross there, and its two triangles then
+/// lie partly over the quads beside it: with a see-through trail every quad
+/// got a bright stripe, 7 pixels wide at 1080p. Such a quad is drawn as the
+/// two triangles that meet at the crossing, which cover it once.
+/// `SOR_TRAIL_CROSS=0`: as the game sends it.
+fn uncross(verts: &mut [FxVertex]) {
+    let mut i = 0;
+    while i + 6 <= verts.len() {
+        // Two triangles of a strip: a b c, b c d.
+        let [a, b, c, b2, c2, d] = verts[i..i + 6] else { return };
+        if b != b2 || c != c2 {
+            i += 3;
+            continue;
+        }
+        if let Some((ab, cd)) = crossing(a.xy, b.xy, c.xy, d.xy) {
+            let p = between(&between(&a, &b, ab), &between(&c, &d, cd), 0.5);
+            verts[i..i + 6].copy_from_slice(&[a, p, c, p, b, d]);
+        }
+        i += 6;
+    }
+}
+
+/// Where the lines a-b and c-d cross, as a share of the way along each;
+/// `None` when they don't between their ends.
+fn crossing(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> Option<(f32, f32)> {
+    let sub = |p: [f32; 2], q: [f32; 2]| [p[0] - q[0], p[1] - q[1]];
+    let cross = |p: [f32; 2], q: [f32; 2]| p[0] * q[1] - p[1] * q[0];
+    let (ab, cd, ac) = (sub(b, a), sub(d, c), sub(c, a));
+    let n = cross(ab, cd);
+    if n == 0.0 {
+        return None;
+    }
+    let (t, u) = (cross(ac, cd) / n, cross(ac, ab) / n);
+    let inside = |v: f32| v > 0.0 && v < 1.0;
+    (inside(t) && inside(u)).then_some((t, u))
+}
+
+/// The point a share `t` of the way from `a` to `b` on the screen (all of a
+/// vertex's values are linear there).
+fn between(a: &FxVertex, b: &FxVertex, t: f32) -> FxVertex {
+    let m = |a: f32, b: f32| a + (b - a) * t;
+    FxVertex {
+        xy: [m(a.xy[0], b.xy[0]), m(a.xy[1], b.xy[1])],
+        z: m(a.z, b.z),
+        q: m(a.q, b.q),
+        st: [m(a.st[0], b.st[0]), m(a.st[1], b.st[1])],
+        rgba: std::array::from_fn(|k| m(a.rgba[k] as f32, b.rgba[k] as f32).round() as u8),
+        fog: m(a.fog, b.fog),
+    }
+}
+
 /// `SOR_EFX_LOG=1`: one line per effect draw and texture cell (what it is,
 /// where and in which colours), to tell the game's effects apart.
 fn log_draw(frame: u64, i: usize, d: &Draw, verts: &[FxVertex], mem: &LocalMemory) {
@@ -296,7 +354,7 @@ impl Renderer {
             Ok(m) => m,
             Err(why) => {
                 self.efx.stats.gs += 1;
-                if std::env::var_os("SOR_NATIVE_FX_TRACE").is_some() {
+                if sor_fast::env::var_os("SOR_NATIVE_FX_TRACE").is_some() {
                     eprintln!("efx: draw {i} to GS: {why}");
                 }
                 self.efx_flush(enc, b, mem);
@@ -317,8 +375,11 @@ impl Renderer {
             self.efx_flush(enc, b, mem);
         }
         let size = d.texture.as_ref().map_or([1.0, 1.0], |t| [t.width as f32, t.height as f32]);
-        let verts = vertices(d, size);
-        if std::env::var_os("SOR_EFX_LOG").is_some() {
+        let mut verts = vertices(d, size);
+        if s.abe && uncross_on() {
+            uncross(&mut verts);
+        }
+        if sor_fast::env::var_os("SOR_EFX_LOG").is_some() {
             log_draw(self.frame, i, d, &verts, mem);
         }
         let smoke = self.smoke_draw(i, d, &verts, mem);
@@ -362,11 +423,11 @@ impl Renderer {
     pub(crate) fn efx_flush(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, mem: &LocalMemory) {
         let _prof = crate::prof::time(crate::prof::Part::Efx);
         let Some((ctx, _, sets)) = self.efx.pending.take() else { return };
-        if std::env::var_os("SOR_NATIVE_FX_TRACE").is_some() {
+        if sor_fast::env::var_os("SOR_NATIVE_FX_TRACE").is_some() {
             eprintln!("efx: {} native draws in one pass ({} so far, {} left to GS)", sets.iter().map(|s| s.draws.len()).sum::<usize>(), self.efx.stats.native, self.efx.stats.gs);
         }
         // SOR_NATIVE_HIDE_EFX=1: drop them (to see that they are drawn here).
-        if std::env::var_os("SOR_NATIVE_HIDE_EFX").is_some() {
+        if sor_fast::env::var_os("SOR_NATIVE_HIDE_EFX").is_some() {
             return;
         }
         // Drawn outside `draw`: the feedback copy's bookkeeping does not
@@ -393,6 +454,45 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(x: f32, y: f32) -> FxVertex {
+        FxVertex { xy: [x, y], q: 1.0, ..Default::default() }
+    }
+
+    /// How many of the triangles cover a point.
+    fn cover(v: &[FxVertex], p: [f32; 2]) -> usize {
+        v.chunks_exact(3)
+            .filter(|t| {
+                let s = |a: &FxVertex, b: &FxVertex| (b.xy[0] - a.xy[0]) * (p[1] - a.xy[1]) - (b.xy[1] - a.xy[1]) * (p[0] - a.xy[0]);
+                let e = [s(&t[0], &t[1]), s(&t[1], &t[2]), s(&t[2], &t[0])];
+                e.iter().all(|&v| v > 0.0) || e.iter().all(|&v| v < 0.0)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_trail_covers_each_place_once() {
+        // Base moving down, tip moving right: each side crosses the next.
+        let side = |k: f32| (at(100.0 - 0.1 * k, 6.0 * k), at(300.0 + 40.0 * k, 600.0 + 12.0 * k));
+        let mut v = Vec::new();
+        for k in 0..6 {
+            let ((a, b), (c, d)) = (side(k as f32), side(k as f32 + 1.0));
+            v.extend([a, b, c, b, c, d]);
+        }
+        let probe = |v: &[FxVertex]| (0..400).map(|x| cover(v, [150.0 + x as f32 + 0.25, 400.3])).max();
+        assert!(probe(&v) > Some(1));
+        uncross(&mut v);
+        assert_eq!(probe(&v), Some(1));
+        assert_eq!(v.len(), 36);
+    }
+
+    #[test]
+    fn quads_that_do_not_cross_stay() {
+        let mut v = vec![at(0.0, 0.0), at(0.0, 10.0), at(5.0, 0.0), at(0.0, 10.0), at(5.0, 0.0), at(5.0, 10.0)];
+        let was = v.clone();
+        uncross(&mut v);
+        assert_eq!(v, was);
+    }
 
     #[test]
     fn common_effect_blends_are_supported() {

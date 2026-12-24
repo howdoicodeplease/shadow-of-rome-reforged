@@ -17,7 +17,7 @@
 //! Nothing here is read by the game: holding it only moves its ticks later.
 
 use crate::items::MeshKey;
-use std::collections::HashSet;
+use sor_fast::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static WARMING: AtomicBool = AtomicBool::new(false);
@@ -77,8 +77,8 @@ impl LevelSeen {
         let now: HashSet<MeshKey> = keys.into_iter().inspect(|k| { first.get_or_insert(k.generation); }).collect();
         let Some(first) = first else { return };
         let few = |n: usize, of: usize| n * 4 < of;
-        let kept = self.last.iter().filter(|k| now.contains(k)).count();
-        let seen = now.iter().filter(|k| self.known.contains(k)).count();
+        let kept = self.last.iter().filter(|k| now.contains(*k)).count();
+        let seen = now.iter().filter(|k| self.known.contains(*k)).count();
         let new_area = if first_mesh_way() {
             self.changes == 0 || first != self.first
         } else {

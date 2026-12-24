@@ -177,6 +177,7 @@ impl Sdk {
                     return Err("DLSS is not available on this GPU or driver".into());
                 }
             }
+            set_i(params, name::FREE_MEM_ON_RELEASE, crate::free_on_release() as i32);
             return Ok(Arc::new(Mutex::new(Sdk { params, device: device.clone(), _disc: disc })));
         }
         let ctx = device.raw_vk().ok_or("DLSS needs Vulkan or Direct3D 12")?.clone();
@@ -208,6 +209,7 @@ impl Sdk {
                 return Err("DLSS is not available on this GPU or driver".into());
             }
         }
+        set_i(params, name::FREE_MEM_ON_RELEASE, crate::free_on_release() as i32);
         Ok(Arc::new(Mutex::new(Sdk { params, device: device.clone(), _disc: disc })))
     }
 }

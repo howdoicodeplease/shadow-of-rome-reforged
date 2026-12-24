@@ -14,7 +14,7 @@ use sor_native_rhi::gs::{GsBatch, GsDraw, GsPass, GsPipe};
 use crate::native_scene::{NativeScene, Rhi};
 use crate::{Batch, Bind, PipeKey, Recorded, Renderer, TexBind, Uniforms};
 
-fn bind_of<'a>(r: &'a Recorded, dummy: &'a Bind, textures: &'a std::collections::HashMap<u64, crate::CachedTex>) -> &'a Bind {
+fn bind_of<'a>(r: &'a Recorded, dummy: &'a Bind, textures: &'a sor_fast::HashMap<u64, crate::CachedTex>) -> &'a Bind {
     match &r.tex_bind {
         TexBind::None => dummy,
         TexBind::Cached(id) => textures.get(id).map_or(dummy, |t| &t.bind),
@@ -23,7 +23,7 @@ fn bind_of<'a>(r: &'a Recorded, dummy: &'a Bind, textures: &'a std::collections:
 }
 
 fn gs_wanted() -> bool {
-    std::env::var("SOR_NATIVE_RHI_GS").map_or(true, |v| v != "0")
+    sor_fast::env::var("SOR_NATIVE_RHI_GS").map_or(true, |v| v != "0")
 }
 
 impl Renderer {
@@ -104,7 +104,7 @@ impl Renderer {
         // the groups in one list that moves textures between groups itself
         // (`encode_gs_many`); each submission there costs CPU time.
         #[cfg(windows)]
-        let one_list = matches!(self.scene.rhi.as_ref(), Some(Rhi::Dx12(_))) && std::env::var("SOR_DX12_GS_SPLIT").map_or(true, |v| v != "1");
+        let one_list = matches!(self.scene.rhi.as_ref(), Some(Rhi::Dx12(_))) && sor_fast::env::var("SOR_DX12_GS_SPLIT").map_or(true, |v| v != "1");
         #[cfg(windows)]
         let mut pending: Vec<GsBatch> = Vec::new();
         for group in &groups {
@@ -121,9 +121,12 @@ impl Renderer {
                 } else {
                     &target.view
                 };
+                let up = if draws[i].ui { self.ui.up(fbp) } else { [1.0, 1.0] };
+                let (sx, sy) = (sx * up[0], sy * up[1]);
                 let depth_view = zbp.and_then(|z| self.depths.get(&z)).map(|d| &d.view);
                 let clear_depth = zbp.is_some_and(|z| self.fresh_depth.contains(&z) && !cleared.contains(&z));
-                let (tw, th) = (target.tex.width(), target.tex.height());
+                let size = crate::ui_layer::scaled(target.tex.size(), up);
+                let (tw, th) = (size.width, size.height);
                 let fx = |v: u32| ((v as f32 * sx).round() as u32).min(tw);
                 let fy = |v: u32| ((v as f32 * sy).round() as u32).min(th);
                 let mut out = Vec::with_capacity(j - i);
@@ -222,13 +225,21 @@ impl Renderer {
             }
         }
         #[cfg(windows)]
-        if !pending.is_empty() {
+        if !pending.is_empty() && !fs_lists() {
+            // Into the encoder itself, after the hand-overs.
+            if let Some(Rhi::Dx12(r)) = self.scene.rhi.as_mut() {
+                if !r.encode_gs_many(&pending, Some(enc)) {
+                    eprintln!("sor-render: GS draws on D3D12 off (a target or texture it cannot use); drawing them with wgpu");
+                    self.scene.gs_rhi_off = true;
+                }
+            }
+        } else if !pending.is_empty() {
             let done = std::mem::replace(enc, self.device.create_command_encoder(&Default::default()));
             let mut cbs = self.scene.queued.take();
             cbs.push(done.finish());
             self.queue.submit(cbs);
             if let Some(Rhi::Dx12(r)) = self.scene.rhi.as_mut() {
-                if !r.encode_gs_many(&pending) {
+                if !r.encode_gs_many(&pending, None) {
                     eprintln!("sor-render: GS draws on D3D12 off (a target or texture it cannot use); drawing them with wgpu");
                     self.scene.gs_rhi_off = true;
                 }
@@ -243,7 +254,15 @@ impl Renderer {
 /// Whether [`fs_hook`] would give a hook (a native backend records
 /// full-screen passes).
 pub(crate) fn fs_hook_available(scene: &NativeScene) -> bool {
-    !(std::env::var("SOR_NATIVE_RHI_POST").is_ok_and(|v| v == "0") || scene.gs_rhi_off) && scene.rhi.is_some()
+    !(sor_fast::env::var("SOR_NATIVE_RHI_POST").is_ok_and(|v| v == "0") || scene.gs_rhi_off) && scene.rhi.is_some()
+}
+
+/// `SOR_DX12_FS_LISTS=1`: every full-screen pass and HUD flush on a D3D12 list and
+/// submission of its own (the old way).
+#[cfg(windows)]
+fn fs_lists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_DX12_FS_LISTS").is_ok_and(|v| v == "1"))
 }
 
 /// The post chain's and present pass's hook (`post::Hook`): each pass
@@ -254,7 +273,7 @@ pub(crate) fn fs_hook<'a>(
     device: &'a gpu::Device,
     queue: &'a gpu::Queue,
 ) -> Option<impl FnMut(&mut gpu::CommandEncoder, &sor_native_rhi::fs::FsPass) -> bool + 'a> {
-    if std::env::var("SOR_NATIVE_RHI_POST").is_ok_and(|v| v == "0") || scene.gs_rhi_off {
+    if sor_fast::env::var("SOR_NATIVE_RHI_POST").is_ok_and(|v| v == "0") || scene.gs_rhi_off {
         return None;
     }
     scene.rhi.as_ref()?;
@@ -277,18 +296,23 @@ pub(crate) fn fs_hook<'a>(
                     None => false,
                 }
             }
-            // D3D12: wgpu's work so far (the hand-over included) goes to
-            // the queue first, then the pass, on the same queue.
+            // D3D12: into the encoder itself. The old way
+            // (SOR_DX12_FS_LISTS=1): the work so far goes to the queue
+            // first, then the pass on a list of its own; the card can run
+            // dry between them, nine times to show one picture.
             #[cfg(windows)]
             Some(Rhi::Dx12(r)) => {
                 if !r.fs_supported(fp.format) {
                     return false;
                 }
+                if !fs_lists() {
+                    return r.encode_fs(fp, Some(enc));
+                }
                 let done = std::mem::replace(enc, device.create_command_encoder(&Default::default()));
                 let mut cbs = scene.queued.take();
                 cbs.push(done.finish());
                 queue.submit(cbs);
-                r.encode_fs(fp)
+                r.encode_fs(fp, None)
             }
             None => false,
         }
@@ -296,11 +320,30 @@ pub(crate) fn fs_hook<'a>(
 }
 
 impl Renderer {
+    /// Ray tracing, most of a picture's work, starts on the graphics card
+    /// as soon as it is recorded, not when the rest of the picture is too.
+    /// Called right after it and at a few places later: the first where the
+    /// scene's recording on the helper thread is done, so that nothing
+    /// waits here. `SOR_GPU_START=0`: off.
+    pub(crate) fn gpu_start(&mut self, enc: &mut gpu::CommandEncoder) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !self.scene.start_due || !*ON.get_or_init(|| std::env::var("SOR_GPU_START").map_or(true, |v| v.trim() != "0")) {
+            return;
+        }
+        self.scene.start_recording();
+        if self.scene.rhi.is_back() {
+            self.scene.start_due = false;
+            let done = std::mem::replace(enc, self.device.create_command_encoder(&Default::default()));
+            self.submit_with_native(done);
+        }
+    }
+
     /// Submits the native backend's queued command buffers, then `enc`.
     pub(crate) fn submit_with_native(&mut self, enc: gpu::CommandEncoder) {
         self.scene.start_recording();
         let mut cbs = self.scene.queued.take();
         cbs.push(enc.finish());
+        self.scene.start_due = false;
         let index = self.queue.submit(cbs);
         if let (Some(r), Some(i)) = (self.scene.rhi.as_mut(), Some(&index)) {
             r.submitted(i);

@@ -12,11 +12,12 @@
 
 use crate::{Kind, PipeKey};
 use sor_native::items::{Blend, DepthTest};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use sor_fast::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 
 pub(crate) fn on() -> bool {
-    !std::env::var("SOR_PIPE_AHEAD").is_ok_and(|v| v.trim() == "0")
+    !sor_fast::env::var("SOR_PIPE_AHEAD").is_ok_and(|v| v.trim() == "0")
 }
 
 /// Every combination worth making ahead, the common ones first. `motion`:
@@ -41,7 +42,7 @@ pub(crate) fn keys(motion: bool) -> Vec<PipeKey> {
 
 /// `SOR_RENDER_STATS=1` names a pipeline a draw had to make itself.
 pub(crate) fn note_late(key: &PipeKey) {
-    if std::env::var_os("SOR_RENDER_STATS").is_some() {
+    if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
         eprintln!("pipeline made for a draw: {key:?}");
     }
 }

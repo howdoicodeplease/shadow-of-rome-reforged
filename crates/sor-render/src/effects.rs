@@ -168,6 +168,20 @@ pub fn unused_game_effects(original: Effects, modern: Effects) -> u32 {
     unused & !used
 }
 
+/// How strong the game's effect `id` is drawn natively: the strength of
+/// the setting that asks for it (the first of them, where two share it).
+/// The light rays keep every effect the settings cover, so what only they
+/// ask for goes by theirs, as does the light scattering (their own).
+pub fn game_strength(id: u8, original: Effects, strength: &[f32; Effect::COUNT]) -> f32 {
+    let covers = |e: &Effect| *e != Effect::LightRays && e.game_ids().contains(&id);
+    let own = Effect::ALL.into_iter().find(|e| covers(e) && original.on(*e));
+    let rays = || {
+        let theirs = id == sor_native::post::LIGHT_SCATTERING || Effect::ALL.iter().any(covers);
+        (theirs && original.on(Effect::LightRays)).then_some(Effect::LightRays)
+    };
+    own.or_else(rays).map_or(1.0, |e| strength[e as usize].clamp(0.0, 2.0))
+}
+
 /// Which effects are drawn. All on gives the game as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Effects(u32);
@@ -383,6 +397,22 @@ mod game_effect_tests {
         let mut e = Effects::NONE;
         list.iter().for_each(|&x| e.set(x, true));
         e
+    }
+
+    #[test]
+    fn a_strength_reaches_the_game_effects_of_its_setting() {
+        use sor_native::post::*;
+        let mut s = [1.0; Effect::COUNT];
+        s[Effect::Bloom as usize] = 0.5;
+        s[Effect::LightRays as usize] = 2.0;
+        let at = |id, list: &[Effect]| game_strength(id, on(list), &s);
+        assert_eq!(at(DIRECTIONAL_GLOW, &[Effect::Bloom]), 0.5);
+        assert_eq!(at(DIRECTIONAL_GLOW, &[Effect::Bloom, Effect::LightRays]), 0.5);
+        assert_eq!(at(DIRECTIONAL_GLOW, &[Effect::LightRays]), 2.0);
+        assert_eq!(at(LIGHT_SCATTERING, &[Effect::LightRays]), 2.0);
+        assert_eq!(at(COLOR_CORRECTION, &[Effect::ColourGrading, Effect::Haze]), 1.0);
+        // Nobody's: water, cross fade; and effects no setting asks for.
+        assert_eq!((at(18, &[Effect::LightRays]), at(20, &[Effect::LightRays]), at(DIRECTIONAL_GLOW, &[])), (1.0, 1.0, 1.0));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! (`Settings::item_art`); the HUD sheet's own small pictures and its coin
 //! go with it (see `hud_art`).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use sor_gs::tex::{Texture, TextureReplacer};
@@ -75,7 +75,7 @@ impl ItemArt {
         }
         let pack = match packs {
             Some(p) => {
-                let r = p.replace(t);
+                let r = p.replace_ui(t);
                 if r.is_none() && p.pending(t.id) {
                     // Still being read: ask again next picture.
                     return None;
@@ -96,7 +96,7 @@ impl ItemArt {
                 let words = textpic::build(pic, sheet.id, &sheet.texels, Some(base), None);
                 return Some(HiRes { id: words.id ^ 0x6974_656d_6172_7421, ..words });
             }
-            Some(HiRes { id: sheet.id ^ 0x6974_656d_6172_7421, width, height, texels })
+            Some(HiRes { id: sheet.id ^ 0x6974_656d_6172_7421, width, height, texels, levels: Default::default() })
         });
         let r = made.get();
         self.cache.insert(key, Some(made));

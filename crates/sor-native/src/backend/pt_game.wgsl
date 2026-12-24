@@ -55,7 +55,8 @@ struct PtPreDraw {
 @group(2) @binding(2) var albedo_layers: texture_2d_array<f32>;
 
 struct PtPreOut {
-    @builtin(position) pos: vec4<f32>,
+    // The same to the last digit in every pipeline: `fs_pt_depth`.
+    @invariant @builtin(position) pos: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) world: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -204,6 +205,37 @@ fn fs_pt_blend(i: PtPreOut) -> PtPreTargets {
     o.bake = vec4<f32>(0.0);
     o.motion = vec4<f32>(0.0);
     return o;
+}
+
+// The level's depth alone, drawn first: its surfaces (`fs_pt` again, where
+// the depth is equal) are then worked out once a pixel, not once for every
+// wall behind another. Leaves out what `pt_surface` does (by a hair more
+// where that turns on a sum), so no depth is left without its surface.
+@fragment
+fn fs_pt_depth(i: PtPreOut) {
+    let dp1 = dpdx(i.world);
+    let dp2 = dpdy(i.world);
+    let du1 = dpdx(i.uv);
+    let du2 = dpdy(i.uv);
+    let v = pf.eye.xyz - i.world;
+    let side = pd.maps.w;
+    if side != 0.0 && (pre_far_side(side, i.normal, v, dp1, dp2) || (side < 1.5 && side * dot(i.normal, v) < 1e-6 * length(v))) {
+        discard;
+    }
+    var uv = pt_uv(i.uv);
+    if pd.seam.x > 0.0 && (pd.cut.y > 0.0 || (u32(pd.seam.x) & 4u) != 0u) {
+        let g = seam_uv(albedo_layers, pack_samp, i32(pd.seam.w), pd.seam, uv, du1, du2);
+        if (u32(pd.seam.x) & 4u) != 0u && !seam_covers(i.color.a - 1e-5, g.z) {
+            discard;
+        }
+        uv = g.xy;
+    }
+    if pd.cut.y > 0.0 && textureSampleLevel(albedo_layers, pack_samp, uv, i32(max(pd.cut.x, 0.0)), 0.0).a < pd.cut.y {
+        discard;
+    }
+    if pf.room_lo.w > 0.5 && (any(i.world < pf.room_lo.xyz + 1e-2) || any(i.world > pf.room_hi.xyz - 1e-2)) {
+        discard;
+    }
 }
 
 @fragment

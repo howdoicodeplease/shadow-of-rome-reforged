@@ -60,7 +60,7 @@ const WORK: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
 
 /// Draws the effect; false when it can't.
 pub(crate) fn draw(c: &mut PostCtx) -> bool {
-    let trace = std::env::var_os("SOR_POST_GLOW_TRACE").is_some();
+    let trace = sor_fast::env::var_os("SOR_POST_GLOW_TRACE").is_some();
     let ok = match c.draw.id() {
         DIRECTIONAL_GLOW => directional_glow(c, trace),
         BLOOM_GLARE => bloom_glare(c, trace),

@@ -34,8 +34,8 @@ static EMBERS: AtomicU8 = AtomicU8::new(255);
 static FLICKER: AtomicU8 = AtomicU8::new(255);
 static STABLE: AtomicU8 = AtomicU8::new(255);
 
-fn env_switch(name: &str) -> Option<bool> {
-    match std::env::var(name).ok().as_deref().map(str::trim) {
+fn env_switch(name: &'static str) -> Option<bool> {
+    match sor_fast::env::var(name).ok().as_deref().map(str::trim) {
         Some("0" | "off") => Some(false),
         Some("1" | "on") => Some(true),
         _ => None,
@@ -99,7 +99,7 @@ struct Tune {
 impl Tune {
     fn from_env() -> Tune {
         let mut t = Tune { rate: 32.0, life: 2.6, rise: 95.0, size: 2.2, bright: 1.0, reach: 400.0 };
-        if let Ok(s) = std::env::var("SOR_EMBERS_TUNE") {
+        if let Ok(s) = sor_fast::env::var("SOR_EMBERS_TUNE") {
             for kv in s.split(',') {
                 let Some((k, v)) = kv.split_once('=') else { continue };
                 let Ok(v) = v.trim().parse::<f32>() else { continue };
@@ -319,7 +319,7 @@ impl Renderer {
         }
         let now = std::time::Instant::now();
         // `SOR_EMBERS_DT` pins the step (seconds), for tests.
-        let fixed = std::env::var("SOR_EMBERS_DT").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let fixed = sor_fast::env::var("SOR_EMBERS_DT").ok().and_then(|v| v.trim().parse::<f32>().ok());
         let dt = fixed.unwrap_or_else(|| self.embers.last.map_or(0.0, |l| now.duration_since(l).as_secs_f32())).clamp(0.0, 0.1);
         self.embers.last = Some(now);
         let Some(camera) = self.ember_camera() else { return };
@@ -336,7 +336,7 @@ impl Renderer {
         self.embers.step(dt, &fires, eye);
         let verts = self.embers.strip(eye);
         self.embers.drawn = (verts.len() / 4) as u32;
-        if std::env::var("SOR_EMBERS_LOG").is_ok_and(|v| v == "1") {
+        if sor_fast::env::var("SOR_EMBERS_LOG").is_ok_and(|v| v == "1") {
             eprintln!("embers: frame {} fires {} sparks {} drawn {} up {} eye {:?}", self.frame, fires.len(), self.embers.sparks.len(), self.embers.drawn, self.embers.up, eye);
         }
         if verts.is_empty() {

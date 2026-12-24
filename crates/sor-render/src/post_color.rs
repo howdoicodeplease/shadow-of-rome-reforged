@@ -507,7 +507,7 @@ fn noise(c: &mut PostCtx) -> bool {
     // COLCLAMP is off for the adds, so the PS2 wraps each channel at 256.
     // SOR_NOISE_SATURATE=1 clamps instead (what a GS model without
     // COLCLAMP=0 draws), for comparisons.
-    let saturate = std::env::var("SOR_NOISE_SATURATE").is_ok_and(|v| v == "1");
+    let saturate = sor_fast::env::var("SOR_NOISE_SATURATE").is_ok_and(|v| v == "1");
     let mut rgba = Vec::with_capacity(tiles * 2048 * 4);
     for t in 0..tiles {
         let (ou, ov) = (x[2049 + t * 2] as usize & 63, x[2050 + t * 2] as usize & 31);

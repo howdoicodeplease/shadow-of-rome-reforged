@@ -108,7 +108,7 @@ pub(super) fn source() -> String {
 }
 
 pub fn dyn_shadows_full() -> bool {
-    match std::env::var("SOR_DYN_SHADOWS").as_deref() {
+    match sor_fast::env::var("SOR_DYN_SHADOWS").as_deref() {
         Ok("full") | Ok("1") => true,
         Ok("fast") | Ok("0") => false,
         _ => DYN_FULL.load(std::sync::atomic::Ordering::Relaxed),
@@ -120,7 +120,7 @@ pub fn set_fire_area(on: bool) {
 }
 
 pub fn fire_area_on() -> bool {
-    match std::env::var("SOR_FIRE_AREA").as_deref() {
+    match sor_fast::env::var("SOR_FIRE_AREA").as_deref() {
         Ok("0") | Ok("off") => false,
         Ok("1") | Ok("on") => true,
         _ => FIRE_AREA.load(std::sync::atomic::Ordering::Relaxed),
@@ -138,7 +138,7 @@ pub fn set_fire_brightness(k: f32) {
 }
 
 pub fn fire_brightness() -> f32 {
-    std::env::var("SOR_FIRE_BRIGHT")
+    sor_fast::env::var("SOR_FIRE_BRIGHT")
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .unwrap_or_else(|| f32::from_bits(FIRE_BRIGHT.load(std::sync::atomic::Ordering::Relaxed)))
@@ -195,7 +195,7 @@ impl Default for DynTuning {
 impl DynTuning {
     pub fn from_env() -> Self {
         let mut t = DynTuning::default();
-        if let Ok(v) = std::env::var("SOR_DYN_TUNE") {
+        if let Ok(v) = sor_fast::env::var("SOR_DYN_TUNE") {
             for kv in v.split(',') {
                 let Some((k, x)) = kv.split_once('=') else { continue };
                 let Ok(x) = x.trim().parse::<f32>() else { continue };
@@ -237,6 +237,8 @@ pub struct DynLights {
     /// The relit area's lamps in use, and the time they were picked.
     picks: crate::rt::relight::LampPicks,
     picked: f32,
+    /// All of the area's lights, for the path tracer (empty: use the picks).
+    pub(super) every: Vec<RtLight>,
     tuning: Option<DynTuning>,
     pipeline: Option<Pipeline>,
     /// Fast shadows: the quarter-rate trace and the full-size resolve.
@@ -417,12 +419,18 @@ impl GameRt {
         self.dynl.picked = self.dynl.time;
         let at = crate::rt::relight::pick_place(eye, &self.dynl.lights.players, self.up);
         self.dynl.picks.step(a, at, &more, if dt > 0.0 { dt.min(0.1) } else { 1.0 / 60.0 });
-        let mut out = a.lights(&self.dynl.picks, &more, |i| self.flicker_now(LightKind::Fire, i.wrapping_mul(0x9e37_79b9)));
-        for l in &mut out {
-            if matches!(l.kind, RtLightKind::Point { .. }) {
-                l.color = l.color.map(|c| c * bright);
+        let lights = |picks| {
+            let mut out = a.lights(picks, &more, |i| self.flicker_now(LightKind::Fire, i.wrapping_mul(0x9e37_79b9)));
+            for l in &mut out {
+                if matches!(l.kind, RtLightKind::Point { .. }) {
+                    l.color = l.color.map(|c| c * bright);
+                }
             }
-        }
+            out
+        };
+        let every = if crate::rt::relight::new_sources() { lights(None) } else { Vec::new() };
+        let out = lights(Some(&self.dynl.picks));
+        self.dynl.every = every;
         out
     }
 
@@ -573,12 +581,12 @@ impl GameRt {
             pts = own.collect();
             pts.truncate(ROOM_LIGHTS);
         }
-        if std::env::var_os("SOR_DYN_LIST").is_some() && self.dynl.frame % 30 == 0 {
+        if sor_fast::env::var_os("SOR_DYN_LIST").is_some() && self.dynl.frame % 30 == 0 {
             for (d, l) in &pts {
                 eprintln!("dyn light d {d:.0} pos {:?} start {:.0} end {:.0} col {:?}", l.pos, l.pos[3], l.col[3], &l.col[..3]);
             }
         }
-        if std::env::var_os("SOR_DYN_LOG").is_some() && self.dynl.frame % 30 == 0 {
+        if sor_fast::env::var_os("SOR_DYN_LOG").is_some() && self.dynl.frame % 30 == 0 {
             eprintln!(
                 "dynamic lights: {} game point lights, {} infinite, {} traced, moon {:?}, eye {eye:?}, first {:?}",
                 self.dynl.lights.points.len(),

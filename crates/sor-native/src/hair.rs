@@ -22,7 +22,8 @@
 //! - Colliders (head, neck, shoulders), a tether to the animation and a
 //!   teleport reset work as for cloth.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
+use sor_fast::HashMap;
 
 pub use crate::cloth::{ClothInput as HairInput, Collider, V3};
 
@@ -511,8 +512,8 @@ impl HairSet {
         }
         let frame = self.frame;
         let entry = match self.pieces.entry(part) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
+            sor_fast::hash_map::Entry::Occupied(e) => e.into_mut(),
+            sor_fast::hash_map::Entry::Vacant(e) => {
                 let pinned: Vec<u32> = if rule.pin_joints.is_empty() {
                     let mut order: Vec<u32> = (0..targets.len() as u32).collect();
                     order.sort_by(|&a, &b| length(sub(targets[a as usize], rule.root_point)).total_cmp(&length(sub(targets[b as usize], rule.root_point))));

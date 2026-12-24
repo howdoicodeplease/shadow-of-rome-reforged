@@ -21,7 +21,8 @@
 //! bounding sphere, and so do the clusters they replace, so a view takes
 //! either all of a group's fine clusters or all of its coarse ones.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
+use sor_fast::HashMap;
 
 pub type V3 = [f32; 3];
 
@@ -245,7 +246,7 @@ fn simplify(pos: &[V3], input: &[[u32; 3]], locked: &dyn Fn(u32) -> bool, target
     // Vertices on an open border, and the border edges themselves: a border
     // vertex may only slide along the border, never be pulled inwards.
     let mut on_border = vec![false; n];
-    let mut border_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    let mut border_edges: sor_fast::HashSet<(u32, u32)> = sor_fast::HashSet::new();
     for (&(a, b), &(count, _)) in &edge_use {
         if count == 1 {
             on_border[a as usize] = true;
@@ -584,9 +585,9 @@ impl ClusterMesh {
                 let input: Vec<[u32; 3]> = members.iter().flat_map(|&c| clusters[c].triangles.iter().copied()).collect();
                 let reach = sphere_around(&members.iter().map(|&c| clusters[c].bounds).collect::<Vec<_>>())[3];
                 let (output, error) = simplify(&positions, &input, &|v| owner[v as usize] == SHARED, input.len() / 2, f64::from(reach) * 0.1);
-                if std::env::var_os("SOR_CLUSTER_TRACE").is_some() {
-                    let lockedn = input.iter().flatten().filter(|&&v| owner[v as usize] == SHARED).collect::<std::collections::HashSet<_>>().len();
-                    let verts = input.iter().flatten().collect::<std::collections::HashSet<_>>().len();
+                if sor_fast::env::var_os("SOR_CLUSTER_TRACE").is_some() {
+                    let lockedn = input.iter().flatten().filter(|&&v| owner[v as usize] == SHARED).collect::<sor_fast::HashSet<_>>().len();
+                    let verts = input.iter().flatten().collect::<sor_fast::HashSet<_>>().len();
                     eprintln!("DBG level {level} group of {} : {} -> {} tris, {verts} verts {lockedn} locked, err {error}", members.len(), input.len(), output.len());
                 }
                 if output.is_empty() || output.len() * 4 > input.len() * 3 {

@@ -105,6 +105,11 @@ fn near(a: &[u32], b: [f32; 3], tol: f32, what: &str) {
     }
 }
 
+/// Every fifth draw is one that is not in the rays.
+fn rays(i: usize) -> bool {
+    i % 5 != 2
+}
+
 type Shown = (Placed, ModelDraw, Arc<Mesh>);
 
 /// Checks every vertex and index of a frame; returns the traced positions.
@@ -123,13 +128,15 @@ fn check(gpu: &mut RtVk, skin: &GpuSkin, shown: &[Shown], fill: bool, pt: bool, 
             let (pos, n, uv, lit) = cpu(d, v);
             let r = &rt[(p.first_vertex as usize + i) * 12..][..12];
             near(r, pos, 2e-3, "position");
-            assert_eq!(r[3], u32::MAX);
-            near(&r[4..], n, 1e-4, "normal");
-            assert_eq!([r[8], r[9]], uv.map(f32::to_bits));
+            if rays(di) {
+                assert_eq!(r[3], u32::MAX);
+                near(&r[4..], n, 1e-4, "normal");
+                assert_eq!([r[8], r[9]], uv.map(f32::to_bits));
+            }
             let q = &pre[(p.first_vertex as usize + i) * words..][..words];
             assert_eq!(&q[..3], &r[..3], "both outputs hold one position");
-            assert_eq!(&q[3..6], &r[4..7]);
-            assert_eq!(&q[6..8], &r[8..10]);
+            near(&q[3..], n, 1e-4, "prepass normal");
+            assert_eq!(q[6..8], uv.map(f32::to_bits));
             let color = q[words - 1].to_le_bytes();
             if fill {
                 for k in 0..4 {
@@ -182,7 +189,7 @@ fn gpu_skinning_matches_the_cpu() {
         for (i, m) in meshes.iter().enumerate() {
             let d = draw(&mut r, i as u32, key(i as u32), programs[i % 4]);
             let dynm: Arc<dyn SkinMesh> = m.clone();
-            let p = skin.draw(&d, &dynm, fill, pt.then_some((i as u64, 0)));
+            let p = skin.draw(&d, &dynm, fill, pt.then_some((i as u64, 0)), rays(i));
             shown.push((p, d, Arc::clone(m)));
         }
         skin.run(&mut gpu, pt);

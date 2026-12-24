@@ -26,8 +26,11 @@ struct Params {
     // shadow-receiver tags (sor_native::items::SHADOW_MERGE), bits 7..10 and
     // 16..31 natural ground (sor_native::seams), bit 11 indexed
     // (sor-native-rhi `indexed.rs`): the vertex index is the vertex itself,
-    // and nothing of the draw is rejected or clipped; y: textured, z:
-    // tfx, w: tcc.
+    // and nothing of the draw is rejected or clipped, bit 12 the modern sky
+    // (`modern_sky`: lc and lv are its colours, not lights),
+    // bit 13 the land in a painted sky's picture alone (`land_share`, lc); y:
+    // textured,
+    // z: tfx, w: tcc.
     flags: vec4<u32>,
     // rgb: FOGCOL (0..255); w: 1 when the part is fogged (PRIM.FGE).
     fog: vec4<f32>,
@@ -553,8 +556,178 @@ fn vertex_light(i: VOut) -> vec4<f32> {
     return i.color;
 }
 
+const SKY: u32 = 4096u;
+const LAND: u32 = 8192u;
+
+// How much of a painted sky's picture (`t`, 0..1, at height `v` of it) is
+// land, which stays in front of the modern sky (sor_native::sky `Land`).
+fn land_share(t: vec3<f32>, v: f32) -> f32 {
+    let k = P.lc[0];
+    let what = select(-dot(t, vec3(0.299, 0.587, 0.114)), t.r - t.b, P.lc[1].x != 0.0);
+    return max(smoothstep(k.x, k.x + 0.01, v) * smoothstep(k.z, k.w, what), smoothstep(k.y, k.y + 0.006, v));
+}
+
+const PI: f32 = 3.14159265;
+
+// The clouds' picture (sor_native::sky_bake) in the direction `d`, smooth
+// between its texels (cubic: at 4K a texel is several pixels wide). Only
+// level 0: the direction jumps by a whole turn at the picture's seam.
+fn sky_clouds(d: vec3<f32>, away: vec2<f32>) -> vec4<f32> {
+    let el = asin(clamp(d.y, 0.0, 1.0));
+    // From the sun's own direction, which is the picture's middle.
+    let az = atan2(d.z * away.x - d.x * away.y, d.x * away.x + d.z * away.y);
+    let size = vec2<f32>(textureDimensions(tex));
+    let v = 1.0 - pow(el / (0.5 * PI), 1.0 / 1.5);
+    let at = vec2(az / (2.0 * PI) + 0.5, v) * size - 0.5;
+    let p = floor(at);
+    let f = at - p;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let w2 = 1.0 - w0 - w1 - w3;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    var a = p - 0.5 + w1 / g0;
+    var b = p + 1.5 + w3 / g1;
+    // The two reads a side fall between texels: the sampler mixes those.
+    a.y = clamp(a.y, 0.5, size.y - 0.5);
+    b.y = clamp(b.y, 0.5, size.y - 0.5);
+    a = a / size;
+    b = b / size;
+    return (textureSampleLevel(tex, samp, vec2(a.x, a.y), 0.0) * g0.x + textureSampleLevel(tex, samp, vec2(b.x, a.y), 0.0) * g1.x) * g0.y
+        + (textureSampleLevel(tex, samp, vec2(a.x, b.y), 0.0) * g0.x + textureSampleLevel(tex, samp, vec2(b.x, b.y), 0.0) * g1.x) * g1.y;
+}
+
+// `d` looked up as the clouds are once they have drifted `far` kilometres
+// along x, on a layer `h` kilometres up.
+fn sky_drift(d: vec3<f32>, far: f32, h: f32) -> vec3<f32> {
+    // The layer is that far off in this direction (it bends down with the
+    // earth: never further than this lets it be).
+    let t = h / (d.y + 0.035);
+    return normalize(d - vec3(far / t, 0.0, far * 0.35 / t));
+}
+
+fn sky_hash(p: vec3<f32>) -> vec3<f32> {
+    var q = vec3<u32>(vec3<i32>(p) + 4096) * vec3(1597334673u, 3812015801u, 2798796415u);
+    let n = (q.x ^ q.y ^ q.z) * vec3(1597334673u, 3812015801u, 2798796415u);
+    return vec3<f32>(n >> vec3(8u)) / 16777216.0;
+}
+
+// Stars: at most one in each cell of a cube round the eye, `wide` a pixel's
+// size there. Never narrower than a pixel, so none blinks as the view turns.
+fn sky_stars(d: vec3<f32>, wide: f32, time: f32) -> vec3<f32> {
+    let m = max(abs(d.x), max(abs(d.y), abs(d.z)));
+    let c = d / m * 70.0;
+    let cell = floor(c);
+    let h = sky_hash(cell);
+    // One cell in ten, few of them bright.
+    if (h.x > 0.10) {
+        return vec3(0.0);
+    }
+    let h2 = sky_hash(cell + 311.0);
+    // Its place in the cell, on the cube's face.
+    let sd = normalize(select(cell + 0.25 + 0.5 * h2, c, abs(d) >= vec3(m)));
+    let bright = pow(h.y, 7.0) * 2.2 + 0.07;
+    let r = max(0.00055, wide * 0.85);
+    let off = length(d - sd) / r;
+    let share = min(0.00055 * 0.00055 / (r * r) * 2.2, 1.0);
+    let twinkle = 1.0 + 0.22 * sin(time * (2.0 + 3.0 * h2.x) + h.z * 40.0) * (1.0 - d.y);
+    let tint = mix(vec3(1.0, 0.82, 0.62), vec3(0.72, 0.84, 1.0), h2.z);
+    return tint * (bright * share * twinkle * exp(-off * off * 1.4));
+}
+
+// The moon's face, across it -1..1: grey seas on it, dim at its rim.
+fn sky_moon(p: vec2<f32>) -> f32 {
+    let r2 = dot(p, p);
+    let z = sqrt(max(1.0 - r2, 0.0));
+    var sea = 0.0;
+    sea += smoothstep(0.42, 0.10, length(p - vec2(-0.32, 0.38)));
+    sea += smoothstep(0.34, 0.08, length(p - vec2(0.18, 0.42)));
+    sea += smoothstep(0.30, 0.06, length(p - vec2(0.42, 0.10)));
+    sea += smoothstep(0.45, 0.10, length(p - vec2(-0.48, -0.05)));
+    sea += 0.7 * smoothstep(0.28, 0.05, length(p - vec2(-0.12, -0.32)));
+    sea += 0.35 * sin(p.x * 17.0 + 3.0 * sin(p.y * 11.0)) * sin(p.y * 15.0 + 2.0 * sin(p.x * 13.0));
+    return (0.55 + 0.45 * z) * (1.0 - 0.42 * clamp(sea, 0.0, 1.0));
+}
+
+// The modern sky (sor_native::sky, which fills lc and lv): the colour of the
+// direction this pixel of the sky's dome lies in.
+fn modern_sky(i: VOut) -> vec4<f32> {
+    let e = eye_object();
+    let d = normalize(i.pq / i.stq.z - e.xyz);
+    let wide = length(fwidth(d));
+    let y = max(d.y, 0.0);
+    let zenith = P.lc[0].xyz;
+    let horizon = P.lc[1].xyz;
+    let sun = P.lc[2].xyz;
+    let radius = P.lc[2].w;
+    let sky = P.lc[3].xyz;
+    let glow = P.lv[0].xyz;
+    let s = P.lv[1].xyz;
+    let moon = P.lc[3].w != 0.0;
+    let time = P.lv[2].y;
+    let cs = dot(d, s);
+
+    // The air: the horizon's colour giving way to the zenith's, and the glow
+    // round the sun, wide and low, then close.
+    var c = mix(horizon, zenith, (1.0 - exp(-P.lv[2].w * y)) / (1.0 - exp(-P.lv[2].w)));
+    let side = cs * 0.5 + 0.5;
+    let to = max(cs, 0.0);
+    c += glow * (pow(side, 6.0) * exp(-(P.lv[2].w - 0.2) * y) * 0.55 + pow(to, 64.0) * 0.35 + pow(to, 900.0) * 1.2);
+
+    if (P.lv[0].w > 0.0) {
+        c += sky_stars(d, wide, time) * (P.lv[0].w * smoothstep(0.02, 0.25, d.y));
+    }
+    // The disc, from how far off it is across: exact for so small an angle.
+    let far = length(cross(d, s));
+    var disc = vec4(0.0);
+    if (cs > 0.0 && far < radius * 1.2) {
+        let soft = max(radius * 0.05, wide * 0.7);
+        let on = 1.0 - smoothstep(radius - soft, radius + soft, far);
+        if (moon) {
+            let across = normalize(cross(vec3(0.0, 1.0, 0.0), s));
+            let p = vec2(dot(d, across), dot(d, cross(s, across))) / radius;
+            disc = vec4(sun * (P.lv[2].x * sky_moon(p)), on);
+            c = mix(c, disc.rgb, on);
+        } else {
+            c += sun * (P.lv[2].x * on);
+        }
+    }
+
+    // The clouds, thin high ones first.
+    let m = sky_clouds(sky_drift(d, P.lc[0].w, P.lc[1].w), normalize(s.xz));
+    let thin = m.a;
+    c = c * (1.0 - 0.75 * thin) + (sun * (0.25 + 1.2 * pow(to, 8.0)) + sky * 0.8) * (0.6 * thin);
+    // Light breaking through round the sun or moon: thin parts pass it on,
+    // thick ones hold it back, and the haze between shines a little itself.
+    let through = P.lv[2].z;
+    let beams = 1.0 + through * pow(to, 60.0);
+    c = c * m.b + sun * (m.r * m.r * 4.0 * beams) + sky * (m.g * m.g * 1.5);
+    c += glow * (through * (0.25 + 0.75 * m.b) * (0.10 * pow(to, 40.0) + 0.35 * pow(to, 500.0)));
+    if (through > 0.0) {
+        c = mix(c, max(c, disc.rgb), disc.a * (1.0 - m.b) * 0.8);
+    }
+
+    // What is low lies behind much air.
+    let hang = exp(-14.0 * y) * P.lv[1].w;
+    let low = horizon + glow * (pow(side, 6.0) * 0.55);
+    c = mix(c, low, hang);
+    // Bright parts bend towards white instead of being cut off there.
+    let over = max(c - 0.55, vec3(0.0));
+    c = min(c, vec3(0.55)) + 0.45 * over / (over + 0.45);
+    // Half a step of noise: no bands in the smooth parts.
+    let n = fract(52.9829189 * fract(dot(floor(i.pos.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
+    let shown = pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)) + n / 255.0;
+    return vec4(clamp(shown, vec3(0.0), vec3(1.0)), i.color.a / 128.0);
+}
+
 // Output convention shared with sor-render: rgb / 255, alpha / 128.
 fn shade(i: VOut) -> vec4<f32> {
+    if ((P.flags.x & SKY) != 0u) {
+        return modern_sky(i);
+    }
     var c = vertex_light(i);
     var shows = 1.0;
     if (P.flags.y != 0u) {
@@ -581,6 +754,9 @@ fn shade(i: VOut) -> vec4<f32> {
             t = textureSampleGrad(tex, samp, uv0, du1, du2) * 255.0;
         } else {
             t = textureSample(tex, samp, uv0) * 255.0;
+        }
+        if ((P.flags.x & LAND) != 0u) {
+            shows = land_share(t.rgb / 255.0, uv0.y - floor(uv0.y - 1e-4));
         }
         let tfx = P.flags.z;
         if (tfx == 0u) { // MODULATE
@@ -610,7 +786,7 @@ fn shade(i: VOut) -> vec4<f32> {
     if (P.misc.z <= -2.0 && c.a >= -2.0 - P.misc.z) {
         discard;
     }
-    if ((P.flags.x & OVERLAY) != 0u) {
+    if ((P.flags.x & (OVERLAY | LAND)) != 0u) {
         return vec4(c.rgb / 255.0, shows);
     }
     var a = c.a;

@@ -303,7 +303,7 @@ fn clamps_like_the_gs() {
     let mut enc = device.create_command_encoder(&Default::default());
     r.flush(&device, &queue, &mut enc);
     queue.submit([enc.finish()]);
-    let a = &r.aux[&key(&lv)];
+    let a = r.aux[&key(&lv)].bounds.as_ref().expect("an additive draw needs them");
     let c = read_layer(&device, &queue, &lt)[5];
     let m = read_unorm(&device, &queue, &a._floor)[5];
     let mm = read_unorm(&device, &queue, &a._ceiling)[5];
@@ -344,4 +344,70 @@ fn read_unorm(device: &gpu::Device, queue: &gpu::Queue, tex: &gpu::Texture) -> V
         }
     }
     out
+}
+
+/// The floor and ceiling made at the first draw that needs them are what
+/// they would have been from the start, and they go again after a while.
+#[test]
+fn bounds_come_when_needed_and_go() {
+    let Ok((device, queue)) = gpu::open(&gpu::Options::default()) else {
+        eprintln!("no Vulkan device; skipped");
+        return;
+    };
+    let (w, h) = (4u32, 4u32);
+    let over = blend(true, 0, 1, 0, 1).unwrap(); // ordinary transparency
+    let add = blend(true, 0, 2, 0, 1).unwrap();
+    assert_eq!((over.keep, add.keep), (Keep::OneMinusAlpha, Keep::One));
+    let mut seen = Vec::new();
+    for always in [true, false] {
+        let lt = layer(&device, &queue, w, h);
+        let lv = lt.create_view(&Default::default());
+        let mut r = UiRenderer::new(&device, &queue);
+        r.always_bounds = always;
+        let start = |r: &mut UiRenderer| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            r.start_layer(&device, &mut enc, &lv, [w, h]);
+            queue.submit([enc.finish()]);
+        };
+        let draw = |r: &mut UiRenderer, bl: Blend, rgba: [u8; 4]| {
+            let v = sprite(0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0, rgba);
+            r.push(&device, &lv, [w, h], &UiDraw {
+                params: params(w, h, false, 1, 1, bl),
+                vertices: &v,
+                texture: None,
+                keep: bl.keep,
+                neg: bl.neg,
+                fix: 0.0,
+                scissor: [0, 0, w, h],
+                depth: None,
+                color: true,
+            });
+        };
+        let flush = |r: &mut UiRenderer| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            r.flush(&device, &queue, &mut enc);
+            queue.submit([enc.finish()]);
+        };
+        start(&mut r);
+        draw(&mut r, over, [40, 90, 200, 50]);
+        draw(&mut r, over, [220, 10, 70, 30]);
+        flush(&mut r);
+        assert!(r.bounds(&lv).is_none());
+        assert_eq!(r.aux[&key(&lv)].bounds.is_some(), always);
+        draw(&mut r, add, [200, 200, 200, 128]);
+        draw(&mut r, over, [10, 20, 30, 64]);
+        flush(&mut r);
+        assert!(r.bounds(&lv).is_some());
+        let b = r.aux[&key(&lv)].bounds.as_ref().unwrap();
+        seen.push([read_unorm(&device, &queue, &b._floor)[5], read_unorm(&device, &queue, &b._ceiling)[5], read_layer(&device, &queue, &lt)[5][0]]);
+        // The next frame starts them afresh; unused, they go after a while.
+        for _ in 0..=BOUNDS_KEEP {
+            start(&mut r);
+            assert!(r.aux[&key(&lv)].bounds.is_some());
+        }
+        start(&mut r);
+        assert_eq!(r.aux[&key(&lv)].bounds.is_some(), always);
+    }
+    assert!(seen[0].iter().zip(&seen[1]).all(|(a, b)| (a - b).abs() < 1.0 / 1024.0), "{seen:?}");
+    eprintln!("floor, ceiling, layer: always {:?}, when needed {:?}", seen[0], seen[1]);
 }

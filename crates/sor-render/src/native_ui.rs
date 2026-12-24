@@ -12,7 +12,7 @@
 //! else (render targets, pictures the table lacks) from what the GS model
 //! captured for the replaced packets.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use sor_gs::draw::{ClutFrom, Command, Draw, DrawKind, DrawState, NativeCtx, Vertex};

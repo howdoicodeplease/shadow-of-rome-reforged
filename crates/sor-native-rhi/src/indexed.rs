@@ -12,7 +12,7 @@
 //!
 //! `SOR_RHI_INDEXED=0`: off (every draw per corner, as before).
 
-use sor_native::items::{Mat4, ModelMesh};
+use sor_native::items::{Joints, Mat4, ModelMesh};
 
 use crate::{ModelParams, Prep, Rec, MESHLET_TRIS};
 
@@ -36,7 +36,46 @@ type Box3 = ([f32; 3], [f32; 3]);
 
 /// Where a model mesh's vertices can be, per joint that moves them.
 #[derive(Debug, Clone, Default)]
-pub struct JointBoxes(Vec<(u32, Box3)>);
+pub struct JointBoxes {
+    boxes: Vec<(u32, Box3)>,
+    /// Joints a pose must have.
+    joints: usize,
+    /// No vertex is further than this from its joint, on any axis.
+    reach: f32,
+}
+
+/// Where the joints of a whole pose are, and how much the most a joint
+/// stretches each axis: one look at a pose for all the parts that share it.
+pub struct PoseBounds {
+    /// Held: its id is only its own while it is alive.
+    _joints: Joints,
+    lo: [f32; 4],
+    hi: [f32; 4],
+    stretch: [f32; 4],
+}
+
+impl PoseBounds {
+    fn of(joints: &Joints) -> Self {
+        let (mut lo, mut hi, mut stretch) = ([f32::MAX; 4], [f32::MIN; 4], [0.0f32; 4]);
+        for m in joints.iter() {
+            for k in 0..4 {
+                let s = m[0][k].abs() + m[1][k].abs() + m[2][k].abs();
+                lo[k] = if m[3][k] < lo[k] { m[3][k] } else { lo[k] };
+                hi[k] = if m[3][k] > hi[k] { m[3][k] } else { hi[k] };
+                stretch[k] = if s > stretch[k] { s } else { stretch[k] };
+            }
+        }
+        PoseBounds { _joints: joints.clone(), lo, hi, stretch }
+    }
+
+    /// Grows `out` by a box around [`JointBoxes::posed`]'s for this pose.
+    fn around(&self, mesh: &JointBoxes, out: &mut ([f32; 3], [f32; 3])) {
+        for k in 0..3 {
+            out.0[k] = out.0[k].min(self.lo[k] - self.stretch[k] * mesh.reach);
+            out.1[k] = out.1[k].max(self.hi[k] + self.stretch[k] * mesh.reach);
+        }
+    }
+}
 
 impl JointBoxes {
     /// A vertex on two joints is somewhere between the two places they put
@@ -60,16 +99,17 @@ impl JointBoxes {
                 add(v.mat_b);
             }
         }
-        JointBoxes(
-            boxes
-                .into_iter()
-                .enumerate()
-                .filter_map(|(j, b)| {
-                    let (lo, hi) = b?;
-                    Some((j as u32, ([0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5), [0, 1, 2].map(|k| (hi[k] - lo[k]) * 0.5))))
-                })
-                .collect(),
-        )
+        let joints = boxes.len();
+        let reach = boxes.iter().flatten().flat_map(|(lo, hi)| lo.iter().chain(hi)).fold(0.0f32, |r, v| r.max(v.abs()));
+        let boxes = boxes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(j, b)| {
+                let (lo, hi) = b?;
+                Some((j as u32, ([0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5), [0, 1, 2].map(|k| (hi[k] - lo[k]) * 0.5))))
+            })
+            .collect();
+        JointBoxes { boxes, joints, reach }
     }
 
     /// The box around the mesh posed by `joints`, grown into `out`. False:
@@ -78,7 +118,7 @@ impl JointBoxes {
         // Kept in locals of plain arrays: this runs for every joint of the
         // crowd, every picture.
         let (mut lo, mut hi) = ([f32::MAX; 4], [f32::MIN; 4]);
-        for (j, (c, h)) in &self.0 {
+        for (j, (c, h)) in &self.boxes {
             let Some(m) = joints.get(*j as usize) else { return false };
             for k in 0..4 {
                 let mid = m[0][k] * c[0] + m[1][k] * c[1] + m[2][k] * c[2] + m[3][k];
@@ -91,7 +131,7 @@ impl JointBoxes {
             out.0[k] = out.0[k].min(lo[k]);
             out.1[k] = out.1[k].max(hi[k]);
         }
-        !self.0.is_empty()
+        !self.boxes.is_empty()
     }
 }
 
@@ -224,15 +264,26 @@ impl Prep {
         // 1 never rejects.
         if program != 1 {
             let Some(b) = self.model_boxes.get(mesh) else { return };
+            // First by the whole pose, which its parts share: a box around
+            // the exact one, so inside means inside.
+            let prev = prev_joints.as_ref().filter(|_| jlerp.is_some());
+            let has = |j: &Joints| !b.boxes.is_empty() && j.len() >= b.joints;
+            let near = has(joints) && prev.is_none_or(has) && {
+                let mut at = ([f32::MAX; 3], [f32::MIN; 3]);
+                for j in std::iter::once(&*joints).chain(prev) {
+                    self.pose_bounds.entry(j.id()).or_insert_with(|| PoseBounds::of(j)).around(b, &mut at);
+                }
+                model_inside(params, at)
+            };
             let mut at = ([f32::MAX; 3], [f32::MIN; 3]);
-            if !b.posed(joints, &mut at) {
+            if !near && !b.posed(joints, &mut at) {
                 return;
             }
             // Blended on the GPU: somewhere between the two poses.
-            if jlerp.is_some() && !prev_joints.as_ref().is_some_and(|p| b.posed(p, &mut at)) {
+            if !near && jlerp.is_some() && !prev_joints.as_ref().is_some_and(|p| b.posed(p, &mut at)) {
                 return;
             }
-            if !model_inside(params, at) {
+            if !near && !model_inside(params, at) {
                 return;
             }
         }
@@ -332,6 +383,20 @@ mod tests {
         assert_eq!((lo, hi), ([0.0, -1.0, 10.0], [7.0, 1.0, 21.0]));
         // A joint the pose does not have.
         assert!(posed(&[moved(0.0, 10.0)]).is_none());
+    }
+
+    #[test]
+    fn whole_pose_holds_the_exact_box() {
+        let turned: Mat4 = [[0.0, -2.0, 0.0, 0.0], [1.5, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-3.0, 4.0, 12.0, 1.0]];
+        let b = JointBoxes::of(&mesh());
+        for pose in [vec![moved(0.0, 10.0), moved(5.0, 20.0)], vec![turned, moved(-1.0, 9.0), moved(80.0, -5.0)]] {
+            let (mut exact, mut around) = (([f32::MAX; 3], [f32::MIN; 3]), ([f32::MAX; 3], [f32::MIN; 3]));
+            assert!(b.posed(&pose, &mut exact));
+            PoseBounds::of(&pose.into()).around(&b, &mut around);
+            for k in 0..3 {
+                assert!(around.0[k] <= exact.0[k] && around.1[k] >= exact.1[k], "{around:?} {exact:?}");
+            }
+        }
     }
 
     #[test]

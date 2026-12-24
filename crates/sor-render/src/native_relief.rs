@@ -11,7 +11,7 @@
 //! `SOR_RELIEF_ALL=1`: every area, not only `relief::AREAS`;
 //! `SOR_RELIEF_SYNC=1`: made on the render thread at once (tests).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,7 +35,7 @@ pub fn set_enabled(on: bool) {
 
 /// `SOR_RELIEF` (0/1) wins over [`set_enabled`]; off until set.
 pub fn enabled() -> bool {
-    match std::env::var("SOR_RELIEF").ok().as_deref().map(str::trim) {
+    match sor_fast::env::var("SOR_RELIEF").ok().as_deref().map(str::trim) {
         Some("1") | Some("on") => return true,
         Some("0") | Some("off") => return false,
         _ => {}
@@ -101,7 +101,7 @@ fn run(job: Job) -> Done {
             // No holes, nothing see-through.
             let relief = game.texels.iter().all(|&t| t >> 24 >= 0x80).then(|| {
                 let r = match maps.iter().find(|m| m.kind == "height") {
-                    Some(m) => Relief::from_height(m.width, m.height, &m.texels.iter().map(|&t| t as u8).collect::<Vec<u8>>()),
+                    Some(m) => Relief::from_height(m.width, m.height, &m.rgba().iter().map(|&t| t as u8).collect::<Vec<u8>>()),
                     None => Relief::from_height(game.width, game.height, &px::derive_height(game.width, game.height, &game.texels)),
                 };
                 Arc::new(r.with_slopes(slopes).of_texture(id))
@@ -585,7 +585,7 @@ impl NativeScene {
                 r.heights.clear();
             }
         }
-        if std::env::var_os("SOR_RENDER_STATS").is_some() && (frame % 120 == 0 || sync()) {
+        if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() && (frame % 120 == 0 || sync()) {
             let (mut n, mut tris, mut bytes) = (0, 0u64, 0usize);
             for p in r.parts.values().chain(r.old.values()) {
                 let State::Ready { pieces, .. } = &p.state else { continue };

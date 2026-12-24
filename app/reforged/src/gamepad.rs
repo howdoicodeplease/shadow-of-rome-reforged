@@ -642,6 +642,19 @@ impl Gamepads {
         self.state_of(self.seat2?)
     }
 
+    /// The controller of co-op player `k + 1` (2 to 4) on this PC, as
+    /// [`Self::state_of`]; `None`: no such player, or on the keyboard.
+    pub fn seat_state(&self, k: usize) -> Option<PadState> {
+        match self.assign {
+            Some(a) => match a.get(k).copied().flatten()? {
+                Device::Pad(p) => Some(self.state_of(p).unwrap_or_default()),
+                Device::Keyboard => None,
+            },
+            None if k == 1 && self.seat2.is_some() => Some(self.state2().unwrap_or_default()),
+            None => None,
+        }
+    }
+
     /// A controller's state this tick with player 1's button map and stick
     /// shaping (other co-op players; no mash assist, gyro or haptics).
     pub fn state_of(&self, a: Active) -> Option<PadState> {
@@ -670,6 +683,15 @@ impl Gamepads {
             Button::RightTrigger2 => shape::trigger_pressed(r2, self.opts.r2_point),
             b => raw(b),
         })
+    }
+
+    /// [`Gamepads::state`] for a picture between two ticks: the hold-to-
+    /// mash count, which goes by ticks, stays where it is.
+    pub fn peek(&mut self) -> Option<PadState> {
+        let held = self.held;
+        let s = self.state();
+        self.held = held;
+        s
     }
 
     pub fn state(&mut self) -> Option<PadState> {

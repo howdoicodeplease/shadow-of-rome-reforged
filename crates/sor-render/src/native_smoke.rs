@@ -19,7 +19,7 @@
 //!
 //! A child of `native_scene`.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use sor_gs::draw::{Draw, NativeCtx};
@@ -290,6 +290,16 @@ impl Renderer {
         self.smoke.camera = self.ember_camera();
     }
 
+    /// Follows the sand by one game step (nothing in a picture between
+    /// steps). Also for a game frame nobody sees, which draws none
+    /// (`rt_skip`): the pictures after it need where the sand is now.
+    pub(crate) fn sand_step(&mut self) {
+        if self.replay.alpha.is_none() {
+            let now = self.native.values().next_back().map_or(&[][..], |f| &f.sand);
+            self.smoke.sand.step(self.frame, now);
+        }
+    }
+
     /// The sand drifting through the arena, wherever the camera looks. After
     /// the 3D scene (as the embers), with that point's GS context.
     pub(crate) fn sand_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) {
@@ -300,11 +310,7 @@ impl Renderer {
         }
         let Some(camera) = self.smoke.camera else { return };
         let Some(atlas) = noise() else { return };
-        let frame = self.frame;
-        if self.replay.alpha.is_none() {
-            let now = self.native.values().next_back().map_or(&[][..], |f| &f.sand);
-            self.smoke.sand.step(frame, now);
-        }
+        self.sand_step();
         if self.smoke.sand.puffs.is_empty() || self.smoke_texture(&atlas).is_none() {
             return;
         }
@@ -328,6 +334,61 @@ impl Renderer {
         self.draw_fx(enc, b, &set, &ctx, mem);
     }
 
+    /// The puffs of a smoke draw's triangles, in the world, and how each is
+    /// turned; and how many more are the arena's sand, which `sand_run` draws.
+    fn smoke_puffs(&self, camera: &Camera, verts: &[FxVertex]) -> Option<(Vec<(Puff, f32)>, usize)> {
+        // The vertices are as shown (wide picture, field of view): the shown
+        // view puts them back into the world.
+        let shown = self.smoke_shown_view(camera);
+        let inv = m4::invert(&shown.ws)?;
+        let world = |v: &FxVertex| -> Option<[f32; 3]> {
+            let p = m4::transform(&inv, [v.xy[0] + shown.offset[0], v.xy[1] + shown.offset[1], v.z, 1.0]);
+            let w = [p[0] / p[3], p[1] / p[3], p[2] / p[3]];
+            w.iter().all(|c| c.is_finite()).then_some(w)
+        };
+        let mut found = Vec::with_capacity(verts.len() / 6);
+        let mut sand = 0;
+        let eye = crate::photo::eye_of(&camera.ws).unwrap_or_default();
+        for q in verts.chunks_exact(6) {
+            // Corners by texture cell: opposite ones share a diagonal.
+            let corner = |u: f32, w: f32| q.iter().find(|v| (v.st[0] - u).abs() < 1.0 && (v.st[1] - w).abs() < 1.0);
+            let (Some(a), Some(b)) = (corner(CELL[0], CELL[1]), corner(CELL[2], CELL[3])) else { continue };
+            let (Some(wa), Some(wb)) = (world(a), world(b)) else { continue };
+            let pos: [f32; 3] = std::array::from_fn(|k| (wa[k] + wb[k]) * 0.5);
+            let radius = dist2(wa, wb).sqrt() * 0.5 * BALL * std::f32::consts::FRAC_1_SQRT_2 * 1.2;
+            let angle = (b.xy[1] - a.xy[1]).atan2(b.xy[0] - a.xy[0]);
+            let color = std::array::from_fn(|k| a.rgba[k] as f32 / 128.0);
+            if self.smoke.sand.has(pos, eye) && smoke::is_sand(a.rgba) {
+                sand += 1;
+                continue;
+            }
+            found.push((Puff { pos, radius, seed: [0.0; 3], alpha: (a.rgba[3] as f32 / 128.0).min(1.0), color }, angle));
+        }
+        Some((found, sand))
+    }
+
+    /// A smoke draw made for a picture between steps (`live_fx`): its puffs
+    /// where they are now, each with the look of the tick's puff nearest to
+    /// it, and that puff's fire.
+    fn smoke_live(&self, camera: Camera, verts: &[FxVertex]) -> Option<SmokeDraw> {
+        let (found, sand) = self.smoke_puffs(&camera, verts)?;
+        let near = |p: [f32; 3]| {
+            let kept = self.smoke.kept.values().flat_map(|k| k.draw.puffs.iter().map(move |q| (dist2(p, q.pos), q, &k.draw)));
+            kept.min_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        let like = match found.first() {
+            Some(f) => near(f.0.pos)?.2,
+            // All of it sand that `sand_run` drew: nothing left to draw.
+            None if sand > 0 => &self.smoke.kept.values().next()?.draw,
+            None => return None,
+        };
+        let mut out = like.clone();
+        out.camera = camera;
+        out.time += self.live_fx.share().unwrap_or(0.0) / 60.0;
+        out.puffs = found.into_iter().map(|(p, _)| Puff { seed: near(p.pos).map_or(p.seed, |n| n.1.seed), ..p }).collect();
+        Some(out)
+    }
+
     /// Effect draw `i` as realistic smoke, if it is a fire's smoke.
     /// `verts` are its triangles in frame-buffer pixels, as shown.
     pub(super) fn smoke_draw(&mut self, i: usize, d: &Draw, verts: &[FxVertex], mem: &LocalMemory) -> Option<SmokeDraw> {
@@ -336,6 +397,13 @@ impl Renderer {
         }
         let camera = self.smoke.camera?;
         let atlas = noise()?;
+        if self.live_fx.drawing() {
+            if !is_smoke(d, verts, mem) {
+                return None;
+            }
+            self.smoke_texture(&atlas)?;
+            return self.smoke_live(camera, verts);
+        }
         let alpha = self.replay.alpha;
         if let Some(a) = alpha {
             // A frame between ticks: the tick's puffs a moment earlier.
@@ -370,33 +438,7 @@ impl Renderer {
             s.time += steps.min(2) as f32 / 60.0;
             s.sources.retain(|x| x.seen + 120 > frame);
         }
-        // The vertices are as shown (wide picture, field of view): the shown
-        // view puts them back into the world.
-        let shown = self.smoke_shown_view(&camera);
-        let inv = m4::invert(&shown.ws)?;
-        let world = |v: &FxVertex| -> Option<[f32; 3]> {
-            let p = m4::transform(&inv, [v.xy[0] + shown.offset[0], v.xy[1] + shown.offset[1], v.z, 1.0]);
-            let w = [p[0] / p[3], p[1] / p[3], p[2] / p[3]];
-            w.iter().all(|c| c.is_finite()).then_some(w)
-        };
-        let mut found = Vec::with_capacity(verts.len() / 6);
-        let mut sand = 0;
-        let eye = crate::photo::eye_of(&camera.ws).unwrap_or_default();
-        for q in verts.chunks_exact(6) {
-            // Corners by texture cell: opposite ones share a diagonal.
-            let corner = |u: f32, w: f32| q.iter().find(|v| (v.st[0] - u).abs() < 1.0 && (v.st[1] - w).abs() < 1.0);
-            let (Some(a), Some(b)) = (corner(CELL[0], CELL[1]), corner(CELL[2], CELL[3])) else { continue };
-            let (Some(wa), Some(wb)) = (world(a), world(b)) else { continue };
-            let pos: [f32; 3] = std::array::from_fn(|k| (wa[k] + wb[k]) * 0.5);
-            let radius = dist2(wa, wb).sqrt() * 0.5 * BALL * std::f32::consts::FRAC_1_SQRT_2 * 1.2;
-            let angle = (b.xy[1] - a.xy[1]).atan2(b.xy[0] - a.xy[0]);
-            let color = std::array::from_fn(|k| a.rgba[k] as f32 / 128.0);
-            if self.smoke.sand.has(pos, eye) && smoke::is_sand(a.rgba) {
-                sand += 1;
-                continue;
-            }
-            found.push((Puff { pos, radius, seed: [0.0; 3], alpha: (a.rgba[3] as f32 / 128.0).min(1.0), color }, angle));
-        }
+        let (found, sand) = self.smoke_puffs(&camera, verts)?;
         if found.is_empty() && sand == 0 {
             return None;
         }
@@ -421,11 +463,11 @@ impl Renderer {
             up,
             inside: 0.0,
         };
-        if std::env::var_os("SOR_SMOKE_LOG").is_some() {
+        if sor_fast::env::var_os("SOR_SMOKE_LOG").is_some() {
             let new = vel.iter().filter(|v| **v == [0.0; 3]).count();
             eprintln!("smoke: frame {frame} draw {i} sand {sand} puffs {} new {new} fire {:.0?} size {:.0} hot {:.2} sun {sun:.2?} {sun_dir:.2?} ambient {ambient:.2?}", draw.puffs.len(), src.pos, src.size, src.hot);
         }
-        if std::env::var("SOR_SMOKE_LOG").is_ok_and(|v| v == "2") {
+        if sor_fast::env::var("SOR_SMOKE_LOG").is_ok_and(|v| v == "2") {
             for (p, v) in draw.puffs.iter().zip(&vel) {
                 eprintln!("puff {frame} {:.3} {:.1} {:.1} {:.1} r {:.1} a {:.3} v {:.2} {:.2} {:.2}", p.seed[0], p.pos[0], p.pos[1], p.pos[2], p.radius, p.alpha, v[0], v[1], v[2]);
             }

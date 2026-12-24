@@ -275,8 +275,8 @@ pub const PLAYER_SLOTS: u32 = WORK_MAN + 0x480;
 pub const PLAYER_NUM: u32 = WORK_MAN + 0x490;
 
 // classOBJ_MODEL / classPLAYER
-const POS: u32 = 0x90;
-const POS_OLD: u32 = 0xa0;
+pub(crate) const POS: u32 = 0x90;
+pub(crate) const POS_OLD: u32 = 0xa0;
 const POS_B: u32 = 0x390;
 pub const PAD_NO: u32 = 0x6c2;
 pub const LIFE: u32 = 0x382;
@@ -320,6 +320,16 @@ pub struct State {
     /// order) their position now and one tick before (world units; x y
     /// z). The first is the one the camera follows.
     pub views: Vec<(u8, [f32; 3], [f32; 3])>,
+    /// `views` as the newest trial ([`crate::live`]) has them: where the
+    /// players are heading in this 60th. Empty until one ran.
+    pub live_views: Vec<(u8, [f32; 3], [f32; 3])>,
+}
+
+/// [`State::views`] for a picture on the way from the last step to the
+/// next: each player's place where the trial has it and where the step left
+/// it. `None` when they are not the same players.
+pub fn views_ahead(now: &[(u8, [f32; 3], [f32; 3])], to: &[(u8, [f32; 3], [f32; 3])]) -> Option<Vec<(u8, [f32; 3], [f32; 3])>> {
+    (now.len() == to.len() && now.iter().zip(to).all(|(n, t)| n.0 == t.0)).then(|| now.iter().zip(to).map(|(n, t)| (n.0, t.1, n.1)).collect())
 }
 
 pub type Handle = Arc<Mutex<State>>;
@@ -337,6 +347,8 @@ pub struct CoopHooks {
     /// Pad 0's `trg` / `rep` words while [`MSG_QUEUE_MOVE`] runs with every
     /// player's buttons in them, innermost last.
     msg_saved: Vec<(u32, u32)>,
+    /// While a trial runs: the state and `talk_seen` from before it.
+    trial: Option<Box<(State, Option<u32>)>>,
 }
 
 fn lock(h: &Handle) -> std::sync::MutexGuard<'_, State> {
@@ -1064,7 +1076,7 @@ impl CallHook for CoopHooks {
         let log = std::mem::take(&mut s.log);
         // This PC's own: how it shows the game.
         let (split, views) = (s.split, std::mem::take(&mut s.views));
-        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars, gear, away, split, views };
+        *s = State { want, made, refused, log, join_now, swaps, enemy_calls, revives, chars, gear, away, split, views, live_views: Vec::new() };
         Ok(())
     }
 
@@ -1079,8 +1091,47 @@ impl CallHook for CoopHooks {
             let mut st = lock(&self.st);
             let log = std::mem::take(&mut st.log);
             let split = st.split;
-            *st = State { log, split, ..s.clone() };
+            let live_views = std::mem::take(&mut st.live_views);
+            *st = State { log, split, live_views, ..s.clone() };
         }
+    }
+
+    /// The shared camera, who an enemy and each player's own code takes for
+    /// "the player", and a fallen partner: all of it shows.
+    fn trial(&self) -> bool {
+        true
+    }
+
+    /// As [`CallHook::before`] and `after` do nothing alone.
+    fn resting(&self) -> bool {
+        lock(&self.st).want <= 1
+            && !VERSUS.load(std::sync::atomic::Ordering::Relaxed)
+            && self.swapped.is_empty()
+            && self.cam_saved.is_none()
+            && self.msg_saved.is_empty()
+    }
+
+    fn trial_begin(&mut self) {
+        let st = lock(&self.st).clone();
+        self.trial = Some(Box::new((st, self.talk_seen)));
+    }
+
+    fn trial_end(&mut self) {
+        let Some(t) = self.trial.take() else { return };
+        let (st, talk) = *t;
+        {
+            let mut now = lock(&self.st);
+            let views = std::mem::take(&mut now.views);
+            *now = st;
+            now.live_views = views;
+        }
+        self.talk_seen = talk;
+        // A trial starts between two steps, where nothing is swapped, and
+        // the memory these would put back is already undone.
+        self.swapped.clear();
+        self.cam_saved = None;
+        self.msg_saved.clear();
+        self.note_outer();
     }
 
     fn addrs(&self) -> Vec<u32> {
@@ -1100,6 +1151,8 @@ impl CallHook for CoopHooks {
         let g = cx.guest();
         match call.addr {
             AREA_INIT => self.before_area(g),
+            // Nobody joins in a trial: that makes a player.
+            PLAYER_MOVE if self.trial.is_some() => {}
             PLAYER_MOVE => self.join(g),
             CAM_MOVE => self.camera_in(g),
             GET_PL => self.redirect_get_pl(g, call),
@@ -1143,6 +1196,6 @@ pub fn install(m: &mut crate::Machine) -> Handle {
     let set = m
         .hooks
         .get_or_insert_with(|| Box::new(crate::hooks::Hooks::new()));
-    set.add(Box::new(CoopHooks { st: st.clone(), swapped: Vec::new(), cam_saved: None, talk_seen: None, msg_saved: Vec::new() }));
+    set.add(Box::new(CoopHooks { st: st.clone(), swapped: Vec::new(), cam_saved: None, talk_seen: None, msg_saved: Vec::new(), trial: None }));
     st
 }

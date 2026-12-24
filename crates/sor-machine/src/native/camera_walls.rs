@@ -73,6 +73,15 @@ impl CameraWalls {
         }
     }
 
+    /// Whether someone at `feet` in `area` stands under a roof or ceiling of
+    /// the level as drawn; `None` before any of it was drawn.
+    pub fn roofed(&self, area: u16, feet: [f32; 3]) -> Option<bool> {
+        let mut here = self.parts.values().filter(|p| p.area == Some(area)).peekable();
+        here.peek()?;
+        let over = |p: &&Part| [0, 2].iter().all(|&k| p.lo[k] <= feet[k] + AROUND && p.hi[k] >= feet[k] - AROUND) && p.hi[1] > feet[1];
+        Some(under(feet, here.filter(over).flat_map(|p| &p.tris)))
+    }
+
     /// How far from `from` along the unit direction `dir` a camera may
     /// stand that wants to be `reach` away; `side` is its half width to
     /// either side. Never nearer than `least`.
@@ -104,6 +113,29 @@ impl CameraWalls {
         }
         r
     }
+}
+
+/// Higher than this above the player counts as open sky (the sky itself can
+/// be a part of the level).
+const ROOF: f32 = 2500.0;
+/// How far around the player a roof is looked for.
+const AROUND: f32 = 80.0;
+
+/// Whether someone at `feet` stands under a roof or ceiling: most of nine
+/// lines straight up, a step apart, meet one of `tris`.
+fn under<'a>(feet: [f32; 3], tris: impl Iterator<Item = &'a [[f32; 3]; 3]>) -> bool {
+    let from = |i: usize| [feet[0] + (i % 3) as f32 * AROUND - AROUND, feet[1] + 150.0, feet[2] + (i / 3) as f32 * AROUND - AROUND];
+    let mut met = [false; 9];
+    for t in tris {
+        let out = |k: usize, lo: f32, hi: f32| t.iter().all(|c| c[k] < lo) || t.iter().all(|c| c[k] > hi);
+        if out(0, feet[0] - AROUND, feet[0] + AROUND) || out(2, feet[2] - AROUND, feet[2] + AROUND) || out(1, feet[1], feet[1] + ROOF) {
+            continue;
+        }
+        for (i, m) in met.iter_mut().enumerate() {
+            *m = *m || hit(from(i), [0.0, 1.0, 0.0], t).is_some_and(|h| h < ROOF);
+        }
+    }
+    met.iter().filter(|m| **m).count() > 4
 }
 
 /// Where the ray meets the triangle, from either side.
@@ -147,6 +179,19 @@ mod tests {
         w.note_mesh(key, m);
         w.parts.get_mut(&key).unwrap().area = Some(0xa0);
         w
+    }
+
+    #[test]
+    fn a_ceiling_is_a_roof_and_the_sky_is_not() {
+        let slab = |y: f32| [[[-500.0, y, -500.0], [500.0, y, -500.0], [-500.0, y, 500.0]], [[500.0, y, -500.0], [500.0, y, 500.0], [-500.0, y, 500.0]]];
+        let feet = [10.0, 0.0, 10.0];
+        assert!(under(feet, slab(300.0).iter()));
+        // The floor, and a sky dome far above.
+        assert!(!under(feet, slab(0.0).iter()));
+        assert!(!under(feet, slab(20_000.0).iter()));
+        // Beside the roof's edge.
+        assert!(!under([560.0, 0.0, 0.0], slab(300.0).iter()));
+        assert_eq!(CameraWalls::default().roofed(1, feet), None);
     }
 
     #[test]

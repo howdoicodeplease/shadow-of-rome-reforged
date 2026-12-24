@@ -159,7 +159,9 @@ pub struct Saved {
     /// Empty: [`NATIVE_ALL`].
     pub native_systems: String,
     pub debug_tools: bool,
-    /// `None`: on with the native renderer (as the native .bat had it).
+    /// `None`: on with the debug tools. (They were on with the native
+    /// renderer, so for every player: gathering and printing them made one
+    /// picture a second late.)
     pub render_stats: Option<bool>,
 }
 
@@ -209,7 +211,7 @@ pub fn resolve(saved: &Saved, env: impl Fn(&str) -> Option<String>, cli: &Cli) -
         .render_stats
         .or_else(|| env("SOR_RENDER_STATS").map(|_| true))
         .or(saved.render_stats)
-        .unwrap_or(native.is_some());
+        .unwrap_or(debug);
     Choice { native, api, debug, render_stats }
 }
 
@@ -324,7 +326,7 @@ mod tests {
     #[test]
     fn defaults_are_the_native_renderer() {
         let c = run(&Saved::default(), &[], &[]);
-        assert_eq!(c, Choice { native: Some(NATIVE_ALL.to_string()), api: Api::Auto, debug: false, render_stats: true });
+        assert_eq!(c, Choice { native: Some(NATIVE_ALL.to_string()), api: Api::Auto, debug: false, render_stats: false });
         let ps2 = Saved { renderer: Renderer::Ps2, ..Saved::default() };
         assert_eq!(run(&ps2, &[], &[]).native, None);
     }
@@ -335,7 +337,8 @@ mod tests {
         let c = run(&saved, &[], &[]);
         assert_eq!(c.native.as_deref(), Some(NATIVE_ALL));
         assert_eq!(c.api, Api::Vulkan);
-        assert!(c.render_stats);
+        assert!(!c.render_stats, "players don't pay for the timing lines");
+        assert!(run(&saved, &[("SOR_DEBUG", "1")], &[]).render_stats);
         // An older .bat's environment wins over the ini.
         let c = run(&saved, &[("SOR_NATIVE", "model:native"), ("SOR_DX12", "1")], &[]);
         assert_eq!(c.native.as_deref(), Some("model:native"));

@@ -116,7 +116,7 @@ fn write_mask(fbmsk: u32, fpsm: u8) -> Option<gpu::ColorWrites> {
 
 #[derive(Default)]
 pub(crate) struct FramePool {
-    pipelines: std::collections::HashMap<(u8, u32, bool), gpu::RenderPipeline>,
+    pipelines: sor_fast::HashMap<(u8, u32, bool), gpu::RenderPipeline>,
     module: Option<gpu::ShaderModule>,
     pub drawn: u64,
     pub skipped: u64,
@@ -233,7 +233,7 @@ impl Renderer {
             match (&op.kind, src_key) {
                 (FrameOpKind::Copy { .. }, Some(src)) if whole => {
                     if let Some(l) = self.ui.layers.remove(&src) {
-                        if l.tex.size() == self.targets[&key].tex.size() {
+                        if l.fits(self.targets[&key].tex.size()) {
                             self.ui.drop_layer(key);
                             self.ui.layers.insert(key, l);
                         } else {
@@ -309,7 +309,7 @@ impl Renderer {
                 // shows it. The GS path stretches the picture but lays the
                 // HUD/menu layer over 1:1, so menus differ from Original
                 // there. SOR_FRAME_STRETCH=0: 1:1 like the GS path's layer.
-                let hw = std::env::var("SOR_FRAME_STRETCH").map_or(true, |v| v != "0");
+                let hw = sor_fast::env::var("SOR_FRAME_STRETCH").map_or(true, |v| v != "0");
                 let mut smooth = 0.0f32;
                 if let (Some(st), Some(k), true) = (st, src_key, hw) {
                     let [[ax, bx], [ay, by]] = st.affine();
@@ -321,7 +321,7 @@ impl Renderer {
                     // exactly; upscaled, it is read smoothly (see fs_copy).
                     // SOR_FRAME_STRETCH_GS=1: snap to GS pixels as before.
                     let upscaled = scale.iter().any(|&k| k > 1.001);
-                    if upscaled && std::env::var("SOR_FRAME_STRETCH_GS").map_or(true, |v| v != "1") {
+                    if upscaled && sor_fast::env::var("SOR_FRAME_STRETCH_GS").map_or(true, |v| v != "1") {
                         smooth = 1.0;
                     }
                 }

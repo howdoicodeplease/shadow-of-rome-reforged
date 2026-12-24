@@ -265,6 +265,8 @@ pub(crate) enum Item {
     StableLighting,
     /// Lamp and fire brightness, percent (`Display::lamp_bright`).
     LampBrightness,
+    /// Light sources new/before (`Display::new_lights`).
+    LightSources,
     /// Fire area lights on/off (`Display::fire_area`).
     FireArea,
     /// Dynamic light shadows Fast/Full (`Display::dyn_shadows_full`).
@@ -347,6 +349,8 @@ pub(crate) enum Item {
     Relief,
     /// Letters PC wording may use: whole font / list only (`Display::full_font`).
     FullFont,
+    /// Detailed people at any distance (`Display::people_detail`).
+    PeopleDetail,
     /// Draw distance / model detail (`Display::draw_distance`).
     DrawDistance,
     /// Shadow overlap merge / original (`Display::shadow_merge`).
@@ -355,7 +359,7 @@ pub(crate) enum Item {
     Textures,
     /// Texture edge repair (`Display::texture_edges`).
     TextureEdges,
-    /// Physical sky (`Display::sky`).
+    /// The game's painted skies or the modern one (`Display::sky`).
     Sky,
     /// Blood pools kept on the ground (`Display::blood_pools`).
     BloodPools,
@@ -381,6 +385,8 @@ pub(crate) enum Item {
     KeepSpeed,
     /// Game pictures shown evenly on the game's clock (`Display::even_pace`).
     EvenPace,
+    /// Pictures between the game's steps from the game's own code (`Display::live_step`).
+    GameStep,
     /// DLSS frame generation off / 2x / 3x / 4x (`Display::frame_gen`).
     FrameGen,
     /// 3D drawn the PC way or the original way (`Display::pc_frame`).
@@ -426,8 +432,14 @@ pub(crate) enum Item {
     OctCutscenes,
     OctRecap,
     OctCoins,
+    /// What drops the thing in Octavianus's hand, on screen (`Display::drop_prompt`).
+    DropPrompt,
     /// How far and wide the stealth guards see (`Display::guard_sight`).
     GuardSight,
+    /// They take about a second to be sure (`Display::guard_notice`).
+    GuardNotice,
+    /// The others hear of it from a shout (`Display::guard_alarm`).
+    GuardAlarm,
     /// The area travel map: pop-up menu or original (`Display::travel_map`).
     TravelMap,
     /// The travel map anywhere outdoors in the hub (`Display::travel_anywhere`).
@@ -654,26 +666,26 @@ fn group_of(tab: usize, item: Item) -> Option<&'static str> {
     match tab {
         0 => Some(match item {
             Mode | Resolution | Aspect | HudArea | Shape2d | Fov | Cutscenes | Menus | TitleScreen | PauseScreen | Movies | Text | ButtonIcons | ItemPictures | MessageWords => "Screen",
-            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | EvenPace | FrameGen => "Frame rate",
+            Fps | FpsGraph | FpsCap | VSync | Inbetween | FrameTiming | KeepSpeed | EvenPace | GameStep | FrameGen => "Frame rate",
             HudRenderer | HudStyle | TextureSource | Renderer3d | Meshlets | TextureCompression => "Renderer",
             SetupPreset | GfxPreset | GfxQuality => "Graphics preset",
             AntiAliasing | Upscaling | Sharpening => "Anti-aliasing",
             RayTracing | Reflections | AmbientOcclusion | RayTracingStyle | OpacityMicromaps => "Ray tracing",
-            DynamicLights | DynShadows | FireFlicker | FireEmbers | FireArea | LampBrightness => "Fire and lights",
+            DynamicLights | DynShadows | FireFlicker | FireEmbers | LightSources | FireArea | LampBrightness => "Fire and lights",
             PathTracing | RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | BounceRays | SkinScattering => "Path tracing",
             Parallax | Relief | Materials | EyeGloss | Sweat | SkinBlood | StrandHair => "Materials",
             HdModels | AgrippaLook | OctavianusLook | CharacterLook(_) | Cloth | DetailedCrowd | StreetCrowd | CrowdRt | Bodies => "Characters",
             ToneMapping | AutoExposure | Hdr | HdrBrightness => "Light and colour",
             Fog | Sky | VolumetricLight | CloudShadows | DriftingMist => "Atmosphere",
             MotionBlur3d | LensDof | LensFocus | LensGlare | Chromatic | Vignette => "Camera",
-            Textures | TextureEdges | DrawDistance | ShadowOverlap | BloodPools | BloodLook | SmokeLook | Footprints | Dust | WetSurfaces | Foliage => "World",
+            Textures | TextureEdges | DrawDistance | PeopleDetail | ShadowOverlap | BloodPools | BloodLook | SmokeLook | Footprints | Dust | WetSurfaces | Foliage => "World",
             FxPreset | FullFont | Effect(_) | Strength(_) => "Effects",
             GameFx(_) => "Game effects",
             _ => return None,
         }),
         3 => Some(match item {
             SetupPreset => "Quick setup",
-            Skip | Octavianus | OctCutscenes | OctRecap | OctCoins | GuardSight => "Story",
+            Skip | Octavianus | OctCutscenes | OctRecap | OctCoins | GuardSight | GuardNotice | GuardAlarm | DropPrompt => "Story",
             TravelMap | TravelHub | MiniMap | MiniMapSize | MiniMapRange => "Maps",
             SeamlessTravel | InstantFades | FastTransitions | FastDecompress | PackLoading | SkipLogos | SkipIntro | LoadingFacts => "Loading",
             Language | Hz | Delta => "Region and speed",
@@ -763,6 +775,7 @@ const SHOWS_OFF: &[Item] = &[
     Item::BlueNoise,
     Item::ReflectionReuse,
     Item::SkinScattering,
+    Item::LightSources,
     Item::FireArea,
     Item::DynShadows,
     Item::FireFlicker,
@@ -789,6 +802,7 @@ fn needs(item: Item, ctx: &Ctx) -> Option<&'static str> {
     match item {
         RayTracingStyle | DynamicLights if !rt => Some("Ray tracing"),
         OpacityMicromaps if !rt && !pt => Some("Ray tracing or Path tracing"),
+        LightSources if !pt && !rt => Some("Ray tracing or Path tracing"),
         SkinScattering if !pt && !rt => Some("Ray tracing or Path tracing"),
         RayReconstruction | RadianceCache | BlueNoise | ReflectionReuse | BounceRays | FireArea if !pt => Some("Path tracing"),
         FireFlicker if (d.dyn_lights == 0 || !rt) && !pt => Some("Dynamic lights or Path tracing"),
@@ -873,6 +887,7 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::KeepSpeed, all("Off", "On")),
         // Off until a timed run shows it wins (run22).
         (Item::EvenPace, all("Off", "Off")),
+        (Item::GameStep, all("60 a second", "60 a second")),
         (Item::DynShadows, [N, N, Some("Fast"), Some("Fast"), Some("Full")]),
         (Item::OpacityMicromaps, [N, N, Some("On"), Some("On"), Some("On")]),
         (Item::RadianceCache, [N, N, N, N, Some("On")]),
@@ -892,6 +907,9 @@ const SETUP_ROWS: &[(Item, [Option<&str>; 5])] = {
         (Item::TravelMap, all("Original", "In game")),
         (Item::TravelHub, [N, Some("On"), Some("On"), Some("On"), Some("On")]),
         (Item::MiniMap, [Some("Off"), N, N, N, N]),
+        (Item::DropPrompt, all("Off", "On")),
+        (Item::GuardNotice, all("Instantly", "Gradually")),
+        (Item::GuardAlarm, all("All at once", "By shouting")),
         (Item::SeamlessTravel, all("Off", "On")),
         (Item::InstantFades, all("Original", "Instant")),
         (Item::FastTransitions, all("Off", "On")),
@@ -930,6 +948,7 @@ fn setup_keeps(item: Item) -> bool {
         item,
         Header(_)
             | SetupPreset
+            | LightSources
             | CharacterLook(_)
             | Mode
             | Resolution
@@ -1081,6 +1100,7 @@ fn gfx_preset_sets(item: Item) -> bool {
             | Textures
             | TextureEdges
             | DrawDistance
+            | PeopleDetail
             | ShadowOverlap
             | Foliage
             | Relief
@@ -1125,7 +1145,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
     use Item::*;
     match tab {
         0 => {
-            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, ButtonIcons, ItemPictures, MessageWords, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, EvenPace, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
+            let mut v = vec![Header("Screen"), Mode, Resolution, Aspect, HudArea, Shape2d, Fov, Cutscenes, Menus, TitleScreen, PauseScreen, Movies, Text, ButtonIcons, ItemPictures, MessageWords, HudRenderer, HudStyle, TextureSource, Fps, FpsGraph, FpsCap, VSync, Inbetween, FrameTiming, KeepSpeed, EvenPace, GameStep, Renderer3d, Meshlets, Header("Ray tracing"), RayTracing, RayTracingStyle, PathTracing, RayReconstruction, Parallax, Materials, EyeGloss, Sweat, SkinBlood, StrandHair, HdModels, AgrippaLook, OctavianusLook, Header("Anti-aliasing"), AntiAliasing, Upscaling, Sharpening, Header("Light and colour"), ToneMapping, AutoExposure, Fog, VolumetricLight, CloudShadows, Hdr, HdrBrightness, Header("World"), DrawDistance, PeopleDetail, ShadowOverlap, Bodies, BloodPools, BloodLook, SmokeLook, Footprints, Dust, WetSurfaces];
             // Upscaled texture set, first in World (its own line, so other rows' edits merge).
             // One row per enemy/NPC with an imported model.
             if let Some(i) = v.iter().position(|x| matches!(x, OctavianusLook)) {
@@ -1145,7 +1165,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
             if let Some(i) = v.iter().position(|x| matches!(x, Header("Ray tracing"))) {
                 v.splice(i..i, [Header("Graphics preset"), SetupPreset, GfxPreset, GfxQuality]);
             }
-            // Physical sky, after the fog row.
+            // The sky, after the fog row.
             if let Some(i) = v.iter().position(|x| matches!(x, Fog)) {
                 v.insert(i + 1, Sky);
             }
@@ -1168,6 +1188,7 @@ fn base_items_all(tab: usize) -> Vec<Item> {
             // Fire flicker and embers, after Dynamic lights (own lines).
             if let Some(i) = v.iter().position(|x| matches!(x, DynamicLights)) {
                 v.insert(i + 1, FireArea);
+                v.insert(i + 1, LightSources);
                 v.insert(i + 1, DynShadows);
                 v.insert(i + 1, FireEmbers);
                 v.insert(i + 1, FireFlicker);
@@ -1291,6 +1312,9 @@ fn base_items_all(tab: usize) -> Vec<Item> {
             OctRecap,
             OctCoins,
             GuardSight,
+            GuardNotice,
+            GuardAlarm,
+            DropPrompt,
             TravelMap,
             TravelHub,
             MiniMap,
@@ -2150,6 +2174,7 @@ impl SettingsMenu {
             Item::FrameTiming => d.free_frames = !d.free_frames,
             Item::KeepSpeed => d.keep_speed = !d.keep_speed,
             Item::EvenPace => d.even_pace = !d.even_pace,
+            Item::GameStep => d.live_step = !d.live_step,
             Item::Renderer3d => {
                 d.pc_frame = !d.pc_frame;
                 fx.hud = true;
@@ -2224,6 +2249,10 @@ impl SettingsMenu {
                 sor_machine::native::lights::set_enabled(d.fire_lights_read());
                 fx.rt = true;
             }
+            Item::LightSources => {
+                d.new_lights = !d.new_lights;
+                d.apply_world();
+            }
             Item::FireArea => {
                 d.fire_area = !d.fire_area;
                 d.apply_world();
@@ -2278,6 +2307,10 @@ impl SettingsMenu {
                 let i = STEPS.iter().position(|&n| n == d.blood_pools).unwrap_or(2);
                 d.blood_pools = STEPS[cycle(i, STEPS.len())];
             }
+            Item::PeopleDetail => {
+                d.people_detail = !d.people_detail;
+                d.apply_world();
+            }
             Item::DrawDistance => {
                 use crate::display::DRAW_DISTANCES as C;
                 let i = C.iter().position(|&n| n == d.draw_distance).unwrap_or(0);
@@ -2327,6 +2360,9 @@ impl SettingsMenu {
                 d.minimap = M::ALL[cycle(i, M::ALL.len())];
             }
             Item::MiniMapSize => d.minimap_size = cycle((d.minimap_size as usize).min(2), crate::minimap::SIZES.len()) as u8,
+            Item::DropPrompt => d.drop_prompt = !d.drop_prompt,
+            Item::GuardNotice => d.guard_notice = !d.guard_notice,
+            Item::GuardAlarm => d.guard_alarm = !d.guard_alarm,
             Item::MiniMapRange => d.minimap_range = cycle((d.minimap_range as usize).min(2), crate::minimap::RANGES.len()) as u8,
             Item::ShadowOverlap => {
                 d.shadow_merge = !d.shadow_merge;
@@ -2486,7 +2522,7 @@ impl SettingsMenu {
                 fx.rt = true;
             }
             Item::Sky => {
-                d.sky = cycle(d.sky.min(2) as usize, sor_render::SKY_MODES.len()) as u8;
+                d.sky = if d.sky == 0 { sor_render::SKY_MODERN } else { 0 };
                 fx.rt = true;
             }
             Item::Fog => {
@@ -4485,6 +4521,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::FrameTiming
         | Item::KeepSpeed
         | Item::EvenPace
+        | Item::GameStep
         | Item::Renderer3d
         | Item::Meshlets
         | Item::TextureCompression
@@ -4497,6 +4534,7 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::FireEmbers
         | Item::StableLighting
         | Item::LampBrightness
+        | Item::LightSources
         | Item::FireArea
         | Item::DynShadows
         | Item::PathTracing
@@ -4558,7 +4596,11 @@ fn save(item: Item, ctx: &mut Ctx) {
         | Item::MiniMap
         | Item::MiniMapSize
         | Item::MiniMapRange
+        | Item::DropPrompt
+        | Item::GuardNotice
+        | Item::GuardAlarm
         | Item::DrawDistance
+        | Item::PeopleDetail
         | Item::ShadowOverlap
         | Item::Textures
         | Item::TextureEdges
@@ -4647,6 +4689,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::FrameTiming => "Frame timing".into(),
         Item::KeepSpeed => "Keep game speed".into(),
         Item::EvenPace => "Even frame pacing".into(),
+        Item::GameStep => "Game step (experimental)".into(),
         Item::Renderer3d => "3D renderer".into(),
         Item::Meshlets => "Meshlets".into(),
         Item::TextureCompression => "Texture compression".into(),
@@ -4659,6 +4702,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::FireEmbers => "Fire embers".into(),
         Item::StableLighting => "Stable lighting".into(),
         Item::LampBrightness => "Lamp and fire brightness".into(),
+        Item::LightSources => "Light sources".into(),
         Item::FireArea => "Fire area lights".into(),
         Item::DynShadows => "Dynamic light shadows".into(),
         Item::PathTracing => "Path tracing".into(),
@@ -4714,6 +4758,7 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::Relief => "3D walls and ground".into(),
         Item::FullFont => "Letters for PC wording".into(),
         Item::DrawDistance => "Draw distance".into(),
+        Item::PeopleDetail => "People in the distance".into(),
         Item::ShadowOverlap => "Shadow overlap".into(),
         Item::Textures => "Textures".into(),
         Item::TextureEdges => "Texture edges".into(),
@@ -4773,6 +4818,9 @@ fn label(item: Item, _device: Option<PadKind>) -> String {
         Item::MiniMap => "Mini map".into(),
         Item::MiniMapSize => "  Mini map size".into(),
         Item::MiniMapRange => "  Mini map zoom".into(),
+        Item::DropPrompt => "Drop prompt".into(),
+        Item::GuardNotice => "Guards notice you".into(),
+        Item::GuardAlarm => "Guards alert others".into(),
         Item::OctCutscenes => "  Skipped: cutscenes".into(),
         Item::OctRecap => "  Skipped: recap card".into(),
         Item::OctCoins => "  Skipped: Fortune Coins".into(),
@@ -4891,6 +4939,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::FrameTiming => if d.free_frames { "Free" } else { "Fit" }.into(),
         Item::KeepSpeed => on_off(d.keep_speed),
         Item::EvenPace => on_off(d.even_pace),
+        Item::GameStep => if d.live_step { "Every frame" } else { "60 a second" }.into(),
         Item::Renderer3d => if d.pc_frame { "PC" } else { "Original" }.into(),
         Item::Meshlets => if d.meshlets { "On" } else { "Off" }.into(),
         Item::TextureCompression => if d.texture_compression { "On" } else { "Off" }.into(),
@@ -4903,6 +4952,7 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::FireEmbers => if d.fire_embers { "On" } else { "Off" }.into(),
         Item::StableLighting => if d.stable_lighting { "On" } else { "Off" }.into(),
         Item::LampBrightness => format!("{}%", d.lamp_bright),
+        Item::LightSources => if d.new_lights { "Visible" } else { "Before" }.into(),
         Item::FireArea => if d.fire_area { "On" } else { "Off" }.into(),
         Item::DynShadows => if d.dyn_shadows_full { "Full" } else { "Fast" }.into(),
         Item::PathTracing => if d.path_tracing { "On" } else { "Off" }.into(),
@@ -5027,11 +5077,12 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::Relief => if d.relief { "On" } else { "Off" }.into(),
         Item::FullFont => if d.full_font { "Whole font" } else { "List only" }.into(),
         Item::Bodies => if d.bodies == 0 { "Off".into() } else { format!("Keep {}", d.bodies) },
+        Item::PeopleDetail => if d.people_detail { "Full detail" } else { "Original" }.into(),
         Item::DrawDistance => if d.draw_distance == 100 { "Original".into() } else { crate::display::draw_distance_name(d.draw_distance) },
         Item::ShadowOverlap => if d.shadow_merge { "Merge" } else { "Original" }.into(),
         Item::Textures => ["Original", "Enhanced", "Remastered"][d.textures.min(2) as usize].into(),
         Item::TextureEdges => if d.texture_edges { "Smooth" } else { "Original" }.into(),
-        Item::Sky => ["Original", "Physical", "Blend"][d.sky.min(2) as usize].into(),
+        Item::Sky => if d.sky == 0 { "Original" } else { "Modern" }.into(),
         Item::InvertY => on_off(c.invert_y),
         Item::LockMode => if c.lockon_toggle { "Toggle" } else { "Hold" }.into(),
         Item::LockSize => ["Small", "Medium", "Large"][c.lockon_size.min(2) as usize].into(),
@@ -5104,6 +5155,9 @@ fn value(item: Item, ctx: &Ctx, _res: &[(u32, u32)], desktop: (u32, u32)) -> Str
         Item::MiniMap => d.minimap.label().into(),
         Item::MiniMapSize => ["Small", "Medium", "Large"][(d.minimap_size as usize).min(2)].into(),
         Item::MiniMapRange => ["Near", "Normal", "Far"][(d.minimap_range as usize).min(2)].into(),
+        Item::DropPrompt => on_off(d.drop_prompt),
+        Item::GuardAlarm => if d.guard_alarm { "By shouting" } else { "All at once" }.into(),
+        Item::GuardNotice => if d.guard_notice { "Gradually" } else { "Instantly" }.into(),
         Item::Language => LANGUAGES[language_index(d.language)].2.into(),
         Item::SaveFolder => match &d.saves.folder {
             SaveFolder::Portable => "Beside the game".into(),
@@ -5183,7 +5237,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Cutscenes => "Black bars keeps the game's bars above and below in-game cutscenes. Fill screen shows them on the whole screen, as the movies are: the camera is a little closer, so a strip at each side is cut off. Original 4:3 has bars all round.".into(),
         Item::Text => "Crisp redraws the game's text with a sharp font at any size, in messages, on the HUD and in the game's pictures. F8 also switches.".into(),
         Item::ButtonIcons => "Your device shows sharp icons for what you are playing with: PlayStation, Xbox or Nintendo buttons, or your keys and mouse. Original PS2 shows the game's own button pictures whatever you play with.".into(),
-        Item::MessageWords => "Your device makes tutorials and hints name the keys or controller buttons you are playing with (the RB button, the Left Shift key), and puts a few spelling slips in the English text right. Original PS2 keeps the game's own words. English only.".into(),
+        Item::MessageWords => "Your device makes tutorials and hints name the keys or controller buttons you are playing with (the RB button, the G key), and puts a few spelling slips in the English text right. Original PS2 keeps the game's own words. English only.".into(),
         Item::ItemPictures => "Sharp gives the small pictures on the HUD clean edges: the weapons, shields, food and other things you hold, and with the Modern HUD style the coin (drawn anew) and Octavianus's item box. The pictures stay the same. Original PS2 shows the game's own, or your texture set's.".into(),
         Item::TextureSource => "Loaded once reads each texture from the game's own texture files once, when the area loads, the way a PC game does. PC store reads them from the uploads the game repeats every frame, kept as PC images. PS2 memory decodes them from the emulated PS2 graphics memory, as the PS2 did. The picture is the same in all three.".into(),
         Item::HudStyle => "Modern draws the arena's crowd meter in code, sharp at any size: it shows the crowd's true excitement (the game's own bar jitters a few pixels every frame), moves smoothly, glows as the crowd nears its peak, pulses when it is full and rolls the salvo total up with a +N for each new salvo. Exact keeps the game's own HUD pictures.".into(),
@@ -5195,8 +5249,9 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::FrameGen => "NVIDIA DLSS frame generation: the GPU adds 1 to 3 made-up frames after each real one, for a much higher frame rate on RTX 40 and 50 cards. Turns TAA on (it needs motion vectors) and VSync off, and replaces In-between frames while on. Needs NVIDIA's Streamline files next to the exe (sl.*.dll, nvngx_dlssg.dll) and takes effect at the next start.".into(),
         Item::Upscaling => "With DLSS or FSR: the resolution the 3D is drawn at before it is upscaled to your screen. Lower is faster; Native draws at full resolution (DLSS: DLAA, the sharpest). Menus always use your screen's resolution.".into(),
         Item::BloodPools => "How many pools of blood stay on floors and walls before the oldest fades. The PS2 game keeps 64. Only the picture changes, but fades come later, so later random rolls differ from the original. Original keeps the game exactly as it was.".into(),
+        Item::PeopleDetail => "Full detail keeps everyone in their detailed model however far away they stand. The PS2 swapped people for a simple version with about a third of the detail from 7 metres on, which shows on a sharp screen. Only the picture changes. Online, everyone uses the host's choice. Original is the PS2's swap (further away with Draw distance above Original); the Original effects preset sets it back.".into(),
         Item::DrawDistance => "Keeps characters and objects in full detail further away, and draws models and level parts that the game would drop in the distance. 2x doubles every distance. Only the picture changes: the game, its AI and saves run exactly as before. Original uses the PS2's distances; the Original effects preset sets it back.".into(),
-        Item::Sky => "Physical redraws the sky as real air would light it: blue overhead, pale at the horizon, warm near a low sun, with a sun disk and slowly drifting clouds. Blend keeps the game's painted clouds over the new sky. Both are matched to each stage's own sky brightness, so dusk and night stay dark. Original is the game's sky; the Original effects preset sets it back. Needs the Vulkan or Direct3D 12 renderer.".into(),
+        Item::Sky => "Modern replaces the painted skies: clouds with real depth that drift slowly by, a sun or moon where the light comes from, and stars at night. Every place keeps its own mood and time of day, and the hills and towns in front of the sky stay. The first time you see a sky its clouds are made in the background for a few seconds, then kept. Original is the game's painted sky. Needs the Vulkan or Direct3D 12 renderer.".into(),
         Item::Textures => "Remastered draws every texture 4x sharper, upscaled on your PC by a model trained on game textures (for now made with the developer tool Enhance.bat, option 3). Enhanced is the first upscale (Real-ESRGAN), made by the launcher's Generate enhanced textures extra. Textures the chosen set lacks fall back to the next one. Original is the game's own; the Original effects preset sets it back.".into(),
         Item::TextureEdges => "Smooth hides the seams where textures meet: material shading no longer lights a thin ridge along every texture's edge, Enhanced/Remastered textures that repeat (sand floors, walls) are joined back up where each copy meets the next, and the rest blend their outermost texels back to the game's own colour so neighbouring textures line up again. In the forest, pieces of ground that met in a straight cut line (pebbles, soil, leaves, moss) grow into each other stone by stone. Only borders change. Colours switch at once; material shading and ray tracing pick it up the next time the game starts. Original uses the texture packs and the forest ground exactly as they are; the Original effects preset sets it back.".into(),
         Item::ShadowOverlap => "Merge stops a character's shadow from darkening ground that is already in a building's shade, so shadows don't double up. Original darkens it twice, as the PS2 did. Native renderer only; the Original effects preset sets it back.".into(),
@@ -5247,6 +5302,7 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::RayReconstruction => "Uses NVIDIA DLSS Ray Reconstruction to clean up the path tracer's noise: sharper, steadier light than the built-in denoiser. Needs an RTX GPU, a recent driver and a build with DLSS; otherwise the built-in denoiser is used. Only matters with Path tracing on.".into(),
         Item::DynamicLights => "Turns the game's own light sources, and every fire, torch and brazier the game drew without a light, into real lights: they flicker and throw soft shadows of characters (and, with the Full style, of levels and props) that move with the flames, and at night the moon lights the ground and casts shadows. Strong adds more firelight. Needs Ray tracing on (any level). Off keeps the game's lighting; the Original effects preset turns it off.".into(),
         Item::FireFlicker => "Campfires, torches and braziers flicker: their light pulses and sways with the flames, in Dynamic lights and in Path tracing (needs one of them on to be seen). Off keeps fires steady; the Original effects preset turns it off.".into(),
+        Item::LightSources => "Where the light comes from with ray tracing or path tracing on. Visible: from the sun, sky, moon, flames, lamps, candles and windows of the place (a few soft lamps stay in corners none of them reaches), with darker nights, the arena crowd standing in the same sun and shade as the stands, and (path tracing) every light of a place on at once, wherever you walk. Before: extra lamps nobody can see fill in some rooms and nights, and only the 32 lights that matter most around you are on.".into(),
         Item::FireArea => "With path tracing, fires (campfires, torches, braziers) light the scene as glowing balls the size of their flames, so the shadows they cast are soft and widen away from the object, like real firelight. Off: each fire is a single point with hard-edged shadows, as before.".into(),
         Item::DynShadows => "How dynamic lights (fires, torches) trace their shadows. Fast: one pixel in four traces its shadow rays and the pixels around it on the same surface share the result (edges still trace their own), about four times cheaper. Full: every pixel traces its own, the most exact.".into(),
         Item::FireEmbers => "Glowing embers rise from campfires, torches and braziers, drift and cool from orange to red. Works with or without ray tracing. Off shows the game's fires as they were; the Original effects preset turns it off.".into(),
@@ -5259,7 +5315,8 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::TextureCompression => "On keeps texture packs (Enhanced/Remastered colours and material maps) BC7-compressed in video memory: a quarter of the size, the way PC games ship their textures, very hard to tell apart. A texture's first use draws it uncompressed for a moment while it is compressed in the background; the copy is kept in the texture-cache folder (up to 3 GB), so later visits load it straight away. Off keeps the packs exact, using four times the video memory. Vulkan and Direct3D 12.".into(),
         Item::Meshlets => "On splits big level pieces into small clusters of 64 triangles and lets the GPU skip the ones that are off screen, so less is drawn. Off draws every piece whole. The picture is the same either way. Vulkan only; Direct3D 12 always draws whole pieces.".into(),
         Item::FrameTiming => "Free: like other PC games, every frame shown is drawn for its own moment, one after another as fast as your PC allows, and none waits for room between the game's frames. The picture is about one game frame (17 ms) behind the game. Fit: the game's frame is shown at once and in-between frames are only added where they fit before the next one (the old way).".into(),
-        Item::EvenPace => "On: the game's pictures come evenly spaced, each a fixed time after its moment in the game, so motion feels steady even when the PC takes a few ms more or less for some frames; the picture is about 5-8 ms later. In-between frames are used only while they fit every frame, so the rate is a steady 60 or a steady 120 and more, never mixed. Off: each picture is shown as soon as it is ready (a little sooner, less even). Only with VSync off.".into(),
+        Item::GameStep => "Every frame: each picture shows movement, turning, animation and the camera where the game has them at that very moment, with your newest input, however many frames a second your PC draws. Enemy choices, hits, combos and timers still happen 60 times a second, so the game keeps its speed. Takes more processor time. Needs the PC 3D renderer. If your graphics card has no time to spare, the game shows its own 60 pictures a second until it has. 60 a second: as before.".into(),
+        Item::EvenPace => "On: pictures come evenly spaced, each a fixed time after its moment in the game, so motion feels steady even when the graphics card takes a few ms more or less for some of them; the picture is about 4 ms later. Off: each picture is shown as soon as it is ready (a little sooner, less even). Only with VSync off.".into(),
         Item::KeepSpeed => "On: when your GPU can't draw 60 frames a second, the game itself still runs at full speed and the frames it can't keep up with are skipped, like other PC games. Off: the game slows down with the GPU, as the PS2 did.".into(),
         Item::Renderer3d => "PC draws each game frame's 3D into a picture of its own, the size of your screen, so in-between frames only redraw the 3D (much cheaper, so more of them fit). Original draws into the PS2's frame buffers as before. Both look the same; scenes the PC way cannot draw yet fall back to Original by themselves.".into(),
         Item::Inbetween => "Adds frames between the game's 60 a second, on top of the game's own: characters, level and camera are moved to the moment shown, the HUD stays as the game drew it. The frame rate goes above 60 as far as your GPU allows (Frame rate cap limits it). The game itself always runs at 60, exactly as before.".into(),
@@ -5321,6 +5378,9 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::TravelMap => "In game: the game's own map of Rome is drawn over the scene, with no map screen or fade; pick a place, or press Back, Start or Esc to stay where you are. Original: the game's own map screen.".into(),
         Item::MiniMap => "A round map in the top right corner with you in the middle, the guards around you and what each guard can see, worked out from the game's own guard AI: its view cone, the half circle right in front of it where it notices you even from the side, and (faint ring) how far it hears. Pale = calm, orange = getting suspicious, red = alert; up is where the camera looks. Walls also block a guard's view, which the map does not show. Stealth missions: only where guards follow the stealth rules (Octavianus's missions). Always: whenever you play. Off: the original game.".into(),
         Item::MiniMapSize => "How big the mini map is on screen.".into(),
+        Item::GuardAlarm => "By shouting: only the guard who saw you knows. He shouts, and guards who can hear him join in (12 metres in the open, 6 through walls); after that he tells whoever he comes near. The others keep their rounds. All at once: the original game, every guard in the area knows where you are the moment one of them sees you.".into(),
+        Item::GuardNotice => "Gradually: a guard in Octavianus's stealth missions who sees you takes about a second to be sure, less when you are close or running, more when you crouch. A mark over him fills while he looks and empties when you get out of sight; red means he raises the alarm. Instantly: the original game, alarm at first sight.".into(),
+        Item::DropPrompt => "Shows the key or controller button that drops what Octavianus holds, under his item box while he holds something. Off: the original game, which never says.".into(),
         Item::MiniMapRange => "How far the mini map reaches: Near about 15 m, Normal about 25 m, Far about 40 m from you to the edge.".into(),
         Item::TravelHub => "On: hold Select (or press the travel map key, M) anywhere outdoors in the hub to open the travel map; a quick tap of Select still does what it did. Not indoors, in missions or during scenes. Needs Travel map: In game.".into(),
         Item::Language => "The game's text and speech language, from the next start.".into(),

@@ -612,3 +612,73 @@ fn blas_updated_in_place() {
     }
     assert_eq!(g.validation_errors(), 0);
 }
+
+const LAYER_TEXELS: &str = r#"
+@group(0) @binding(0) var t: texture_2d_array<f32>;
+@group(0) @binding(1) var out_img: texture_storage_2d<rgba32float, write>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    // Column: mip, row: layer; each level's last texel.
+    let last = vec2<i32>(textureDimensions(t, i32(id.x))) - 1;
+    textureStore(out_img, vec2<i32>(id.xy), textureLoad(t, last, i32(id.y), i32(id.x)));
+}
+"#;
+
+/// An array grown by a copy keeps every layer and level, and takes new ones.
+#[test]
+fn copied_layers_keep_every_level() {
+    let Some(mut g) = gpu() else { return };
+    let array = |g: &mut RtVk, layers| {
+        let usage = ImageUsage { sampled: true, ..Default::default() };
+        g.create_image_mips(&ImageDesc { label: "layers", width: 16, height: 16, layers, format: Format::Rgba8Unorm, usage }, 3)
+    };
+    let fill = |g: &mut RtVk, i, layer: u32| {
+        for mip in 0..3 {
+            let n = (16usize >> mip) * (16 >> mip);
+            g.write_image_mip(i, layer, mip, &[(layer * 3 + mip) as u8 * 5 + 5; 1024][..n * 4]);
+        }
+    };
+    let small = array(&mut g, 2);
+    fill(&mut g, small, 0);
+    fill(&mut g, small, 1);
+    let big = array(&mut g, 3);
+    g.copy_layers(small, big);
+    g.destroy_image(small);
+    fill(&mut g, big, 2);
+    let pipe = g.compute_pipeline("layer texels", LAYER_TEXELS, "main");
+    let out = g.create_image(&ImageDesc {
+        label: "out",
+        width: 3,
+        height: 3,
+        layers: 1,
+        format: Format::Rgba32Float,
+        usage: ImageUsage { sampled: false, storage: true, target: false },
+    });
+    g.dispatch(pipe, &[Bind::new(0, 0, Res::Texture(big)), Bind::new(0, 1, Res::StorageImage(out))], [3, 3, 1]);
+    let px = floats(&g.read_image(out).unwrap());
+    let got: Vec<u32> = px.chunks_exact(4).map(|p| (p[0] * 255.0).round() as u32).collect();
+    assert_eq!(got, (0..9).map(|i| i * 5 + 5).collect::<Vec<_>>());
+}
+
+/// A person: two moving meshes in one BLAS, next to a BLAS of one mesh, all
+/// in one call.
+#[test]
+fn joined_blas_updated_in_place() {
+    let Some(mut g) = gpu() else { return };
+    let s = scene(&mut g, 0.0);
+    let desc = BlasDesc { vertex_count: 3, index_count: 3, opaque: true, fast_build: false, refit: true, micromap: None };
+    let (blas, other) = (g.create_joined_blas(&[desc, desc]), g.create_blas(&desc));
+    let verts = g.create_buffer("three", 108, BufferUsage::GEOMETRY);
+    let inst = [(blas, 5), (other, 9)].map(|(blas, custom_index)| TlasInstance { blas, transform: A, custom_index, mask: 0xff, cutout: false });
+    for (frame, z) in [[0.0, -3.0, -9.0], [-4.0, 1.0, -9.0], [2.5, -1.0, -9.0], [-6.0, -7.0, -5.0]].into_iter().enumerate() {
+        g.write_buffer(verts, 0, &z.map(triangle).concat());
+        let build = |blas, k: u32| BlasBuild { blas, vertices: verts, first_vertex: 3 * k, vertex_stride: 12, indices: s.idx, first_index: 0, update: frame > 0 };
+        g.build_acceleration_structures(&[build(blas, 0), build(blas, 1), build(other, 2)], s.tlas, &inst);
+        g.dispatch(s.pipe, &[Bind::new(0, 0, Res::Tlas(s.tlas)), Bind::new(0, 1, Res::StorageImage(s.out))], [1, 1, 1]);
+        let px = floats(&g.read_image(s.out).expect("standalone read-back"));
+        // The nearest of the three.
+        let want = [(5.0, 8.0), (5.0, 7.0), (5.0, 5.5), (9.0, 13.0)][frame];
+        assert!(px[0] == want.0 && (px[1] - want.1).abs() < 1e-3, "frame {frame}: {:?}", &px[..4]);
+    }
+    assert_eq!(g.validation_errors(), 0);
+}

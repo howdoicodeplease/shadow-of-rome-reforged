@@ -14,7 +14,7 @@
 //! outlined or hidden by its [`DrawInfo::sig`], which stays the same frame
 //! to frame while the draw does.
 
-use std::collections::HashSet;
+use sor_fast::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 

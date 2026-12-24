@@ -3,7 +3,7 @@
 //! recorded inside a hand-over. The target is left as it was found
 //! (colour attachment, rendering again with its depth afterwards).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_vk::ash::vk;

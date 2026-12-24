@@ -46,7 +46,21 @@ const PT_DENOISE: u32 = 4u;
 
 @group(0) @binding(9) var<uniform> pt: PtParams;
 
+// Flags that stay as they are while the game runs, filled in when the source
+// is put together (`sources::settled` in pt.rs): the ways not taken are then
+// not in the compiled shader at all.
+const PT_NEVER: u32 = 0u;
+const PT_ALWAYS: u32 = 0u;
+const PT2_NEVER: u32 = 0u;
+const PT2_ALWAYS: u32 = 0u;
+
 fn pt_flag(bit: u32) -> bool {
+    if (bit & PT_NEVER) != 0u {
+        return false;
+    }
+    if (bit & PT_ALWAYS) != 0u {
+        return true;
+    }
     return (pt.counts.w & bit) != 0u;
 }
 
@@ -59,8 +73,20 @@ const PT2_GI_QUAD: u32 = 8u;
 // the turn of the frames that trace new ones.
 const PT2_GI_KEEP: u32 = 16u;
 const PT2_SPEC_HALF: u32 = 32u;
+// Kept and borrowed bounce samples are held to `GI_GAIN` / `GI_GAIN_NEAR`.
+const PT2_GI_GAIN: u32 = 1024u;
+// The lights come with lists of which reach where (`rt::light_grid`).
+const PT2_LIGHT_GRID: u32 = 64u;
+// Last frame's light picks were not kept (`di_main`).
+const PT2_DI_NEW: u32 = 128u;
 
 fn pt_flag2(bit: u32) -> bool {
+    if (bit & PT2_NEVER) != 0u {
+        return false;
+    }
+    if (bit & PT2_ALWAYS) != 0u {
+        return true;
+    }
     return (pt.counts3.w & bit) != 0u;
 }
 

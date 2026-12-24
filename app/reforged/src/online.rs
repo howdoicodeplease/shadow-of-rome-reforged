@@ -55,6 +55,8 @@ pub struct NetSettings {
     pub title_modern: bool,
     pub pause_modern: bool,
     pub draw_distance: u32,
+    /// Detailed people at any distance (`Display::people_detail`).
+    pub people_detail: bool,
     pub circle_back: bool,
     pub shake: u32,
     pub sub_size: u8,
@@ -65,12 +67,16 @@ pub struct NetSettings {
     pub card_messages: bool,
     /// Guard sight (`sor_machine::guard_sight::Level` as u8).
     pub guard_sight: u8,
+    /// Guards notice the player gradually (`Display::guard_notice`).
+    pub guard_notice: bool,
+    /// Their alarm spreads by shouting (`Display::guard_alarm`).
+    pub guard_alarm: bool,
 }
 
 impl NetSettings {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u8(3);
+        w.u8(4);
         w.bool(self.instant_fades);
         w.u32(self.blood_pools);
         w.bool(self.fast_decompress);
@@ -81,6 +87,7 @@ impl NetSettings {
         w.bool(self.title_modern);
         w.bool(self.pause_modern);
         w.u32(self.draw_distance);
+        w.bool(self.people_detail);
         w.bool(self.circle_back);
         w.u32(self.shake);
         w.u8(self.sub_size);
@@ -89,13 +96,15 @@ impl NetSettings {
         w.u32(self.cull.1.to_bits());
         w.bool(self.card_messages);
         w.u8(self.guard_sight);
+        w.bool(self.guard_notice);
+        w.bool(self.guard_alarm);
         w.buf
     }
 
     pub fn decode(b: &[u8]) -> Result<NetSettings, String> {
         let e = |e: sor_platform::SnapError| format!("settings: {e:?}");
         let mut r = Reader::new(b);
-        if r.u8().map_err(e)? != 3 {
+        if r.u8().map_err(e)? != 4 {
             return Err("settings from a different version".into());
         }
         Ok(NetSettings {
@@ -109,6 +118,7 @@ impl NetSettings {
             title_modern: r.bool().map_err(e)?,
             pause_modern: r.bool().map_err(e)?,
             draw_distance: r.u32().map_err(e)?,
+            people_detail: r.bool().map_err(e)?,
             circle_back: r.bool().map_err(e)?,
             shake: r.u32().map_err(e)?,
             sub_size: r.u8().map_err(e)?,
@@ -116,6 +126,8 @@ impl NetSettings {
             cull: (f32::from_bits(r.u32().map_err(e)?), f32::from_bits(r.u32().map_err(e)?)),
             card_messages: r.bool().map_err(e)?,
             guard_sight: r.u8().map_err(e)?,
+            guard_notice: r.bool().map_err(e)?,
+            guard_alarm: r.bool().map_err(e)?,
         })
     }
 }
@@ -1692,7 +1704,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip() {
-        let s = NetSettings { instant_fades: true, blood_pools: 300, octavian: 2, cull: (1.5, 1.0), sub_size: 2, ..Default::default() };
+        let s = NetSettings { instant_fades: true, blood_pools: 300, octavian: 2, cull: (1.5, 1.0), sub_size: 2, people_detail: true, guard_notice: true, guard_alarm: true, ..Default::default() };
         assert_eq!(NetSettings::decode(&s.encode()).unwrap(), s);
         let p = pack_start(b"game", b"fe", &s);
         let (g, f, t) = unpack_start(&p).unwrap();
@@ -2006,6 +2018,12 @@ mod tests {
         wait(&mut all, "a new host", &|a| a.iter().any(|o| o.host && o.regroup && matches!(o.phase, Phase::Starting)));
         assert_eq!(all.iter().filter(|o| o.host).count(), 1, "one new host");
         let h = all.iter().position(|o| o.host).unwrap();
+        // As the game does: only once it is known who is still there.
+        let end = Instant::now() + std::time::Duration::from_secs(30);
+        while !all[h].settled() {
+            assert!(Instant::now() < end, "never settled");
+            step(&mut all);
+        }
         all[h].send_game(game, 0);
         wait(&mut all, "playing on", &|a| a.iter().all(|o| o.playing()));
         let net = all[h].net.as_ref().unwrap();

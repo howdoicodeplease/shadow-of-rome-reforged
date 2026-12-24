@@ -89,6 +89,9 @@ pub struct AreaLight {
     /// Textures where only the evenly and brightly lit faces do (a pane in one
     /// texture with a candle and a wall).
     pub panes: &'static [u64],
+    /// Textures of a painted sky that stands close to the level: drawn as the
+    /// game draws it, and open sky to the rays.
+    pub backdrop: &'static [u64],
     /// Textures of polished floors. The game has no reflections: it keeps a
     /// second, upside-down copy of the room under such a floor and draws the
     /// stone half see-through over it. Rays reflect in the floor itself, so
@@ -173,6 +176,7 @@ pub const AREAS: &[AreaLight] = &[
         painted: &[0xf0b8_9785_dd4f_8d24],
         glow: &[],
         panes: &[],
+        backdrop: &[],
         floors: &[],
         paint: false,
         ambient: [0.060, 0.060, 0.064],
@@ -197,6 +201,7 @@ pub const AREAS: &[AreaLight] = &[
         painted: &[],
         glow: &[],
         panes: &[],
+        backdrop: &[],
         floors: &[],
         paint: false,
         ambient: [0.05, 0.05, 0.05],
@@ -219,6 +224,7 @@ pub const AREAS: &[AreaLight] = &[
         painted: &[],
         glow: &[],
         panes: &[],
+        backdrop: &[],
         floors: &[],
         paint: false,
         ambient: [0.05, 0.05, 0.055],
@@ -283,7 +289,7 @@ pub fn find(area: u16) -> Option<AreaLight> {
 
 static NEW: AtomicBool = AtomicBool::new(true);
 
-/// F1 "Light sources": New lights a place only from what can be seen there
+/// F1 "Light sources": Visible lights a place only from what can be seen there
 /// and everyone in it alike; Before is how it was until Dec 23 2026.
 /// `SOR_RT_LIGHTS=new|before` overrides.
 pub fn new_sources() -> bool {
@@ -312,29 +318,38 @@ fn listed() -> &'static [AreaLight] {
 
 /// One area per `area` line (hex number, name), then its `box` (low and
 /// high corner), `sky`, `sun` or `moon` (direction to it, colour), `ambient`, `gain`,
-/// `glow` and `panes` (texture ids, hex), `paint 1` and any number of `fire`
-/// and `lamp` lines (place, range, radius, colour).
+/// `glow`, `panes` and `backdrop` (texture ids, hex), `paint 1` and any number
+/// of `fire` and `lamp` lines (place, range, radius, colour) and `window` lines
+/// (place, x and z of the way into the room, radius, colour).
 /// `mirror`: height of a polished floor over an upside-down copy of the room,
 /// then its texture ids; lamps under it lit only the copy and are left out.
 /// `dim`: how much of the moon, the sky, the fires and the ambient the new
-/// light sources keep; `hidden`: a lamp where nothing glows, which they leave
-/// out (before: a `lamp`).
+/// light sources keep; `old`: a lamp where nothing glows, which they leave
+/// out. A line that starts with `new` or `old` counts only with those light
+/// sources or only without them.
 /// `like NEW OLD`: area NEW is the same place as OLD, with the same light.
 /// The process keeps the list for good, so the lamps are leaked.
 fn parse(text: &str, new_sources: bool) -> Vec<AreaLight> {
     let ids = |words: &str| -> &'static [u64] { Box::leak(words.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect()) };
-    let mut out: Vec<(AreaLight, Vec<Lamp>)> = Vec::new();
+    let mut out: Vec<(AreaLight, Vec<Lamp>, Vec<Window>)> = Vec::new();
     // Height of the area's `mirror` floor, once read.
     let mut under = f32::MIN;
     let mut dim = [1.0f32; 4];
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
+        // `new`/`old`: a line for one of the two settings only.
+        let line = match line.split_once(' ') {
+            Some(("new", l)) if new_sources => l,
+            Some(("old", l)) if !new_sources => l,
+            Some(("new" | "old", _)) => continue,
+            _ => line,
+        };
         let Some((key, rest)) = line.split_once(' ') else { continue };
         if key == "area" {
             let (no, name) = rest.split_once(' ').unwrap_or((rest, ""));
             let Ok(area) = u16::from_str_radix(no, 16) else { continue };
             let name: &'static str = Box::leak(name.trim().to_string().into_boxed_str());
-            out.push((AreaLight { area, name, ..NO_LIGHT }, Vec::new()));
+            out.push((AreaLight { area, name, ..NO_LIGHT }, Vec::new(), Vec::new()));
             (under, dim) = (f32::MIN, [1.0; 4]);
             continue;
         }
@@ -342,13 +357,13 @@ fn parse(text: &str, new_sources: bool) -> Vec<AreaLight> {
             // The same place, lit the same: "like NEW OLD".
             let mut n = rest.split_whitespace().filter_map(|w| u16::from_str_radix(w, 16).ok());
             let (Some(new), Some(old)) = (n.next(), n.next()) else { continue };
-            let hand = AREAS.iter().find(|a| a.area == old).map(|a| (*a, Vec::new()));
-            if let Some((a, l)) = hand.or_else(|| out.iter().find(|a| a.0.area == old).cloned()) {
-                out.push((AreaLight { area: new, ..a }, l));
+            let hand = AREAS.iter().find(|a| a.area == old).map(|a| (*a, Vec::new(), a.windows.to_vec()));
+            if let Some((a, l, w)) = hand.or_else(|| out.iter().find(|a| a.0.area == old).cloned()) {
+                out.push((AreaLight { area: new, ..a }, l, w));
             }
             continue;
         }
-        let Some((a, lamps)) = out.last_mut() else { continue };
+        let Some((a, lamps, windows)) = out.last_mut() else { continue };
         let v: Vec<f32> = rest.split_whitespace().filter_map(|w| w.parse().ok()).collect();
         let at = |i: usize| [v[i], v[i + 1], v[i + 2]];
         match (key, v.len()) {
@@ -365,6 +380,11 @@ fn parse(text: &str, new_sources: bool) -> Vec<AreaLight> {
             }
             ("glow", _) => a.glow = ids(rest),
             ("panes", _) => a.panes = ids(rest),
+            ("backdrop", _) => a.backdrop = ids(rest),
+            ("window", 9) => {
+                let half = v[5] * std::f32::consts::PI.sqrt() / 2.0;
+                windows.push(Window { what: "bright window", center: at(0), facing: crate::pbr::normalize([v[3], 0.0, v[4]]), half: [half; 2], sky: at(6) });
+            }
             ("mirror", _) => {
                 let (height, textures) = rest.split_once(' ').unwrap_or((rest, ""));
                 a.floors = ids(textures);
@@ -374,7 +394,7 @@ fn parse(text: &str, new_sources: bool) -> Vec<AreaLight> {
             ("paint", _) => a.paint = rest == "1",
             ("ambient", 3) => a.ambient = at(0),
             ("gain", 1) => a.gain = v[0],
-            ("fire" | "lamp" | "hidden", 8) if v[1] > under && !(new_sources && key == "hidden") => {
+            ("fire" | "lamp", 8) if v[1] > under => {
                 let k = if key == "fire" { dim[2] } else { 1.0 };
                 lamps.push(Lamp { pos: at(0), range: v[3], radius: v[4], color: at(5).map(|c| c * k), fire: key == "fire" });
             }
@@ -382,8 +402,9 @@ fn parse(text: &str, new_sources: bool) -> Vec<AreaLight> {
         }
     }
     out.into_iter()
-        .map(|(mut a, lamps)| {
+        .map(|(mut a, lamps, windows)| {
             a.lamps = Box::leak(lamps.into_boxed_slice());
+            a.windows = Box::leak(windows.into_boxed_slice());
             a
         })
         .collect()
@@ -409,6 +430,7 @@ const NO_LIGHT: AreaLight = AreaLight {
     painted: &[],
     glow: &[],
     panes: &[],
+    backdrop: &[],
     floors: &[],
     paint: false,
     ambient: [0.0; 3],
@@ -450,7 +472,8 @@ impl AreaLight {
     /// The sun, then the windows, then the lamps `picks` holds (`more`
     /// too: their numbers follow the area's own). `flicker`: a flame's
     /// strength and wobble now, by its number.
-    pub fn lights(&self, picks: &LampPicks, more: &[Lamp], flicker: impl Fn(u32) -> (f32, [f32; 3])) -> Vec<RtLight> {
+    /// `picks` `None`: every lamp.
+    pub fn lights(&self, picks: Option<&LampPicks>, more: &[Lamp], flicker: impl Fn(u32) -> (f32, [f32; 3])) -> Vec<RtLight> {
         let t = tune();
         let mut v = vec![RtLight {
             kind: RtLightKind::Directional { to_light: self.to_sun, angular_radius: self.sun_size },
@@ -465,7 +488,7 @@ impl AreaLight {
             color: w.sky.map(|c| c * t.win),
         }));
         for (i, l) in self.lamps.iter().chain(more).enumerate() {
-            let Some(fade) = picks.weight(self.lamp_key(i, l)) else { continue };
+            let Some(fade) = picks.map_or(Some(1.0), |p| p.weight(self.lamp_key(i, l))) else { continue };
             let (k, wob) = if l.fire { flicker(i as u32) } else { (1.0, [0.0; 3]) };
             // Embers glow redder when the flame drops.
             let ember = (1.0 - k).max(0.0) * 0.6;
@@ -731,7 +754,7 @@ mod tests {
                     let (s, c) = (deg as f32).to_radians().sin_cos();
                     let eye = [pl[0] + 400.0 * s, pl[1], pl[2] + 400.0 * c];
                     picks.step(&a, pick_place(eye, &[pl], 1.0), &[], 1.0 / 60.0);
-                    let v = a.lights(&picks, &[], |_| (1.0, [0.0; 3]));
+                    let v = a.lights(Some(&picks), &[], |_| (1.0, [0.0; 3]));
                     seen.push(spots.iter().map(|&p| lamp_light(&v, p)).collect());
                 }
                 for k in 0..spots.len() {
@@ -791,6 +814,18 @@ mod tests {
     }
 
     #[test]
+    fn a_window_and_a_backdrop_of_the_new_light() {
+        let text = "area 12 Dorm\nold sky 1 1 1\nnew backdrop 926ab7ba6d251a6d\nnew window 10 20 30 0 -1 100 2 3 4\nlike 13 12\n";
+        for l in parse(text, true) {
+            let w = l.windows[0];
+            assert_eq!((l.backdrop, l.sky, w.center, w.facing, w.sky), (&[0x926a_b7ba_6d25_1a6d][..], [0.0; 3], [10.0, 20.0, 30.0], [0.0, 0.0, -1.0], [2.0, 3.0, 4.0]));
+            // As large as a disc of that radius.
+            assert!((4.0 * w.half[0] * w.half[1] / (std::f32::consts::PI * 100.0 * 100.0) - 1.0).abs() < 1e-4);
+        }
+        assert!(parse(text, false).iter().all(|l| l.windows.is_empty() && l.backdrop.is_empty() && l.sky == [1.0; 3]));
+    }
+
+    #[test]
     fn lamps_under_a_mirror_floor_are_left_out() {
         let l = parse("area ef\nlamp 0 100 0 800 30 1 1 1\nmirror 189 4e5dc2aa65908b25 1f\nlamp 0 188 0 800 30 1 1 1\nfire 0 300 0 800 30 1 1 1\narea e9\nlamp 0 5 0 800 30 1 1 1\n", true);
         assert_eq!(l[0].floors, [0x4e5d_c2aa_6590_8b25, 0x1f]);
@@ -804,6 +839,7 @@ mod tests {
             assert!((0..3).all(|k| a.lo[k] < a.hi[k]), "{:x}: box", a.area);
             assert!(!a.lamps.is_empty() || !a.windows.is_empty() || a.sun != [0.0; 3] || a.sky != [0.0; 3], "{:x}: no light", a.area);
             assert!(a.lamps.iter().all(|l| l.range > 0.0 && l.color.iter().all(|c| c.is_finite() && *c >= 0.0)), "{:x}: lamps", a.area);
+            assert!(a.windows.iter().all(|w| w.sky.iter().all(|c| c.is_finite() && *c >= 0.0)), "{:x}: windows", a.area);
         }
     }
 }

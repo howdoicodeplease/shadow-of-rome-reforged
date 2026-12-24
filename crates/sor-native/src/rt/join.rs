@@ -13,7 +13,7 @@
 //! frame that lacks one of the joined meshes is traced as before while a
 //! new set settles.
 
-use std::collections::{HashMap, HashSet};
+use sor_fast::{HashMap, HashSet};
 
 use super::gpu::Blas;
 use super::scene::RtInstance;
@@ -137,7 +137,7 @@ impl Join {
                 continue;
             }
             let part = Part::new(inst);
-            if let std::collections::hash_map::Entry::Vacant(e) = at.entry(part) {
+            if let sor_fast::hash_map::Entry::Vacant(e) = at.entry(part) {
                 e.insert(i);
                 order.push(part);
             }
@@ -158,7 +158,7 @@ impl Join {
         // A piece needs all its parts. While one is away the piece is not
         // used; when it stays away, the rest is joined again without it.
         let mut away = false;
-        for part in self.pieces.iter().flat_map(|p| &p.parts).filter(|p| !at.contains_key(p)) {
+        for part in self.pieces.iter().flat_map(|p| &p.parts).filter(|p| !at.contains_key(*p)) {
             away = true;
             if let Some(s) = self.seen.get_mut(part) {
                 // Once for each time it went.

@@ -56,6 +56,15 @@ impl Pacer {
         Self::period(cap).is_none() || cap != self.cap || self.next.is_none_or(|next| Instant::now() >= next)
     }
 
+    /// The first frame's time at `cap` that is not before `least`. `None`:
+    /// no cap, or no frame yet.
+    pub fn slot(&self, cap: u32, least: Instant) -> Option<Instant> {
+        let p = Self::period(cap)?;
+        let next = self.next.filter(|_| cap == self.cap)?;
+        let k = least.saturating_duration_since(next).as_secs_f64() / p.as_secs_f64();
+        Some(next + p.mul_f64(k.ceil()))
+    }
+
     /// A frame was drawn at `now`: the next one is due one period after
     /// this one's slot.
     pub fn drawn(&mut self, cap: u32, now: Instant) {
@@ -98,6 +107,19 @@ mod tests {
             p.drawn(100, slot + Duration::from_micros(300));
             slot += period;
         }
+    }
+
+    #[test]
+    fn slots_ahead() {
+        let mut p = Pacer::default();
+        let t0 = Instant::now();
+        assert_eq!(p.slot(100, t0), None);
+        p.drawn(100, t0);
+        let ms = Duration::from_millis;
+        assert_eq!(p.slot(100, t0), Some(t0 + ms(10)));
+        assert_eq!(p.slot(100, t0 + ms(10)), Some(t0 + ms(10)));
+        assert_eq!(p.slot(100, t0 + ms(11)), Some(t0 + ms(20)));
+        assert_eq!(p.slot(0, t0), None);
     }
 
     #[test]

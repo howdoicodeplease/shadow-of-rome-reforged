@@ -1030,7 +1030,7 @@ fn d3d12_post_pass_like_wgpu() {
             uniforms: ub,
             bindings: vec![(1, FsBinding::Texture(&src_v)), (2, FsBinding::LinearClamp), (3, FsBinding::Texture(&black_v)), (4, FsBinding::Texture(&black_v))],
         };
-        assert!(r.encode_fs(&fp), "round {round}: not drawn");
+        assert!(r.encode_fs(&fp, None), "round {round}: not drawn");
         sh.ctx.wait_idle().expect("idle");
         sh.ctx.check_validation().expect("D3D12 debug layer");
         let got = read(&dev, &q, &got_t);

@@ -127,6 +127,41 @@ impl NativeRouting {
         offset < c.end && self.owners.owner(c.tag_addr).is_some()
     }
 
+    /// Items whose tags the capture left out whole (empty chunks, see
+    /// `sor_platform::hw::skip_owned`), with where each was: the byte
+    /// offset the next captured data starts at. A run of one item's tags
+    /// gives one entry.
+    pub fn skipped(&self, p: &DmaPacket) -> Vec<(usize, Owner)> {
+        let mut out: Vec<(usize, Owner)> = Vec::new();
+        if !self.active(p) {
+            return out;
+        }
+        // A chain's tags follow each other through memory: most are in
+        // the range the one before was in. (Ranges never overlap.)
+        let mut last: Option<(std::ops::Range<u32>, Owner)> = None;
+        for c in p.chunks.iter().filter(|c| c.start == c.end) {
+            let o = match &last {
+                Some((r, o)) if r.contains(&c.tag_addr) => Some(*o),
+                _ => {
+                    last = self.owners.owner_range(c.tag_addr);
+                    last.as_ref().map(|l| l.1)
+                }
+            };
+            if let Some(o) = o {
+                if out.last().map(|l| l.1) != Some(o) {
+                    out.push((c.start, o));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether this is the first time `owner` is placed (its mark goes
+    /// here).
+    pub fn place(&mut self, owner: Owner) -> bool {
+        self.placed.insert(owner)
+    }
+
     /// The owner of the VIFcode at byte `offset` of a VIF1 transfer, and
     /// whether this is the first time that owner is seen (place its mark).
     /// `None` when the code's data is kept.
@@ -169,17 +204,35 @@ mod tests {
     }
 
     #[test]
+    fn items_left_out_whole_are_found_once_per_run() {
+        let mut r = NativeRouting::default();
+        let o = Owner { frame: 3, anchor: Anchor(0) };
+        let q = Owner { frame: 3, anchor: Anchor(1) };
+        r.claim(o, vec![0x2000..0x2100]);
+        r.claim(q, vec![0x3000..0x3100]);
+        // Two empty chunks of o, kept data, an empty chunk of q, kept data.
+        let p = packet(&[(0x2000, 0, 0), (0x2010, 0, 0), (0x1000, 0, 32), (0x3000, 32, 32), (0x1100, 32, 64)]);
+        assert_eq!(r.skipped(&p), vec![(0, o), (32, q)]);
+        // Offsets still find the kept chunk that starts where an empty one is.
+        assert_eq!(r.vif_owner(&p, 32), None);
+        assert!(r.place(o));
+        assert!(!r.place(o));
+    }
+
+    #[test]
     fn a_loaded_snapshot_owns_nothing_of_the_run_before() {
         let mut r = NativeRouting::default();
         let o = Owner { frame: 3, anchor: Anchor(0) };
         r.claim(o, vec![0x2000..0x2100]);
+        assert!(r.place(o));
         // The loaded memory's packet, at the old item's address.
         let p = packet(&[(0x2000, 0, 32)]);
-        assert_eq!(r.vif_owner(&p, 0), Some((o, true)));
+        assert!(r.vif_owned(&p, 0));
         r.forget();
         assert!(!r.active(&p));
-        assert_eq!(r.vif_owner(&p, 0), None);
+        assert!(!r.vif_owned(&p, 0));
         assert_eq!(r.route_gif(&p), vec![Route::Feed { range: 0..32, draws: true }]);
+        assert!(r.place(o));
     }
 
     #[test]

@@ -9,7 +9,15 @@
 
 use std::sync::mpsc;
 
-use crate::ui::Canvas;
+/// A finished picture: its size and premultiplied RGBA8 pixels, ready to
+/// upload. The worker makes them too: for the crowd meter at 4K (1.5 MB)
+/// that took the render thread ~2 ms of about every seventh picture.
+#[derive(Clone, PartialEq)]
+pub struct Painted {
+    pub w: u32,
+    pub h: u32,
+    pub bytes: Vec<u8>,
+}
 
 /// Which overlay a job or result is for.
 pub const CROWD: usize = 0;
@@ -31,7 +39,7 @@ impl Job {
 
 pub struct Painter {
     tx: mpsc::Sender<Job>,
-    rx: mpsc::Receiver<(usize, Canvas)>,
+    rx: mpsc::Receiver<(usize, Painted)>,
     /// A job of that kind is being painted (at most one each: the next
     /// repaint waits for it, so the worker never falls behind).
     busy: [bool; 2],
@@ -64,7 +72,7 @@ impl Painter {
                         Job::Crowd { cw, ch, look } => crate::crowd_hud::paint(&fonts, cw, ch, &look),
                         Job::Wreath { size, life } => crate::cursor::wreath(size, life),
                     };
-                    if done.send((k, c)).is_err() {
+                    if done.send((k, Painted { w: c.w, h: c.h, bytes: c.bytes() })).is_err() {
                         break;
                     }
                 }
@@ -97,8 +105,8 @@ impl Painter {
 
     /// The pictures finished since the last call (the newest of each
     /// kind), and whether the worker is still there.
-    pub fn take(&mut self) -> ([Option<Canvas>; 2], bool) {
-        let mut out: [Option<Canvas>; 2] = [None, None];
+    pub fn take(&mut self) -> ([Option<Painted>; 2], bool) {
+        let mut out: [Option<Painted>; 2] = [None, None];
         loop {
             match self.rx.try_recv() {
                 Ok((k, c)) => {
@@ -137,7 +145,7 @@ mod tests {
         };
         let want = crate::cursor::wreath(64, life);
         assert_eq!((c.w, c.h), (want.w, want.h));
-        assert_eq!(c.straight(), want.straight());
+        assert!(c.bytes == want.bytes(), "the same pixels");
         assert!(p.send(Job::Wreath { size: 64, life }), "free again after its result");
         // Painted anew meanwhile: the late picture is dropped.
         p.forget(WREATH);

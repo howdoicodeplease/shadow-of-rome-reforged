@@ -66,6 +66,8 @@ struct Entry {
     shown: [Option<f64>; 4],
     /// input_event, tick_start.
     input: [Option<f64>; 2],
+    /// finished (the GPU was done with it), due (even pacing shows it then).
+    done: [Option<f64>; 2],
 }
 
 #[derive(Default)]
@@ -75,6 +77,8 @@ struct Log {
     jobs: VecDeque<Entry>,
     /// The picture taken and waiting for a redraw to show it.
     waiting: Option<Entry>,
+    /// Presented, by submission: written once the GPU is done with them.
+    out_there: VecDeque<(u64, Entry)>,
     /// (hand-over, input_event, tick_start) of game frames handed over.
     inputs: VecDeque<(f64, [Option<f64>; 2])>,
     out: Option<std::io::BufWriter<std::fs::File>>,
@@ -88,7 +92,7 @@ fn log() -> &'static Mutex<Log> {
         let out = std::fs::File::create("picture-log.csv").ok().map(std::io::BufWriter::new);
         let mut l = Log { out, ..Default::default() };
         if let Some(o) = l.out.as_mut() {
-            let _ = writeln!(o, "kind,tick,alpha,handover,job_start,executed,kept,job_end,taken,skips_same,skips_busy,acquire,submit,present,present_end,input_event,tick_start");
+            let _ = writeln!(o, "kind,tick,alpha,handover,job_start,executed,kept,job_end,taken,skips_same,skips_busy,acquire,submit,present,present_end,input_event,tick_start,finished,due");
         }
         Mutex::new(l)
     })
@@ -102,7 +106,7 @@ impl Log {
     fn write(&mut self, e: &Entry) {
         let f = |v: Option<f64>| v.map_or(String::new(), |x| format!("{x:.3}"));
         let line = format!(
-            "{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             if e.game { "game" } else { "between" },
             e.tick,
             e.alpha,
@@ -120,6 +124,8 @@ impl Log {
             f(e.shown[3]),
             f(e.input[0]),
             f(e.input[1]),
+            f(e.done[0]),
+            f(e.done[1]),
         );
         if let Some(o) = self.out.as_mut() {
             let _ = writeln!(o, "{line}");
@@ -245,14 +251,35 @@ pub fn skipped(busy: bool) {
     });
 }
 
-/// A redraw presented: the waiting picture (if any) was shown by it.
-pub fn presented(acquire: Instant, submit: Instant, present: Instant, end: Instant) {
+/// A redraw presented: the waiting picture (if any) was shown by it, in
+/// GPU submission `at`.
+pub fn presented(at: u64, acquire: Instant, submit: Instant, present: Instant, end: Instant) {
     if !on() {
         return;
     }
     with(|l| {
         if let Some(mut e) = l.waiting.take() {
             e.shown = [Some(ms(acquire)), Some(ms(submit)), Some(ms(present)), Some(ms(end))];
+            l.out_there.push_back((at, e));
+            while l.out_there.len() > 8 {
+                let (_, e) = l.out_there.pop_front().expect("not empty");
+                l.write(&e);
+            }
+        }
+    });
+}
+
+/// The GPU was done with submission `at` at `done`.
+pub fn finished(at: u64, done: Instant, due: Option<Instant>) {
+    if !on() {
+        return;
+    }
+    with(|l| {
+        while l.out_there.front().is_some_and(|e| e.0 <= at) {
+            let (a, mut e) = l.out_there.pop_front().expect("not empty");
+            if a == at {
+                e.done = [Some(ms(done)), due.map(ms)];
+            }
             l.write(&e);
         }
     });

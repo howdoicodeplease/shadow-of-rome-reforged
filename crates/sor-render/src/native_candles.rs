@@ -8,7 +8,7 @@
 //! holder, between them; it is left out where the holder's own flames burn
 //! (it still counts as a light source: `fixtures`).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use sor_gs::draw::{Draw, NativeCtx, Vertex as GsVertex};
@@ -37,7 +37,7 @@ struct Made {
 pub(crate) struct Candles {
     /// By level mesh and group; `None`: nothing there to rebuild.
     made: HashMap<(MeshKey, u32), Option<Arc<Made>>>,
-    sent: std::collections::HashSet<MeshKey>,
+    sent: sor_fast::HashSet<MeshKey>,
     next: u32,
     /// The wicks in the level parts drawn since the last flames, with the
     /// game's camera and the view it became.
@@ -77,7 +77,7 @@ impl Candles {
             let key = MeshKey { addr: CANDLE_ADDR | (self.next & 0xffff), generation: CANDLE_GEN ^ (self.next >> 16) };
             Arc::new(Made { key, mesh: r.mesh, wicks: r.wicks })
         });
-        if std::env::var_os("SOR_CANDLE_TRACE").is_some() {
+        if sor_fast::env::var_os("SOR_CANDLE_TRACE").is_some() {
             let n = m.as_ref().map_or(0, |m| m.mesh.vertices.len());
             eprintln!("candles: mesh {:08x} group {group}: {n} vertices, flames at {:?}", key.addr, m.as_ref().map(|m| &m.wicks));
         }
@@ -176,6 +176,13 @@ impl Renderer {
 
     /// Draws the flames of the candles in view, each with its glow. Called
     /// at each RT point (after the 3D scene), like the embers.
+    /// A game frame drawn without its flames (`rt_skip`): its lit wicks are
+    /// noted as `candles_run` notes them, and nothing is left queued.
+    pub(crate) fn candles_skip(&mut self) {
+        let burning = std::mem::take(&mut self.scene.candles.burning);
+        self.scene.candles.lit = burning.iter().flat_map(|(_, view, w)| w.iter().filter_map(|w| on_screen(view, w.0))).collect();
+    }
+
     pub(crate) fn candles_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut Batch, ctx: &NativeCtx, mem: &LocalMemory) {
         let burning = std::mem::take(&mut self.scene.candles.burning);
         if self.replay.alpha.is_none() {
@@ -185,7 +192,7 @@ impl Renderer {
             return;
         }
         // `SOR_EMBERS_DT` pins the step, for tests.
-        let fixed = std::env::var("SOR_EMBERS_DT").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let fixed = sor_fast::env::var("SOR_EMBERS_DT").ok().and_then(|v| v.trim().parse::<f32>().ok());
         let t = match fixed {
             _ if !crate::embers::fire_flicker_on() => 0.0,
             Some(dt) => self.frame as f32 * dt,

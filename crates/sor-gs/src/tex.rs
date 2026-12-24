@@ -451,7 +451,46 @@ pub struct MaterialMap {
     pub kind: &'static str,
     pub width: u32,
     pub height: u32,
+    /// Empty when the map is kept in `grey` ([`Self::compact`]).
     pub texels: Vec<u32>,
+    /// The red channel alone.
+    pub grey: Vec<u8>,
+}
+
+impl MaterialMap {
+    pub fn new(kind: &'static str, width: u32, height: u32, texels: Vec<u32>) -> Self {
+        MaterialMap { kind, width, height, texels, grey: Vec::new() }
+    }
+
+    /// Keeps a byte a texel instead of four for the kinds whose readers
+    /// take the red channel only (all but `normal`).
+    pub fn compact(&mut self) {
+        if self.kind != "normal" && self.grey.is_empty() {
+            self.grey = std::mem::take(&mut self.texels).into_iter().map(|t| t as u8).collect();
+        }
+    }
+
+    /// The texels for a reader: of a compacted map the red channel in every
+    /// colour, opaque.
+    pub fn rgba(&self) -> std::borrow::Cow<'_, [u32]> {
+        if self.grey.is_empty() {
+            std::borrow::Cow::Borrowed(&self.texels)
+        } else {
+            std::borrow::Cow::Owned(self.grey.iter().map(|&g| u32::from_le_bytes([g, g, g, 255])).collect())
+        }
+    }
+
+    /// Bytes it holds.
+    pub fn bytes(&self) -> usize {
+        self.texels.len() * 4 + self.grey.len()
+    }
+}
+
+impl Replacement {
+    /// Bytes its pictures hold.
+    pub fn bytes(&self) -> usize {
+        self.texels.len() * 4 + self.maps.iter().map(MaterialMap::bytes).sum::<usize>()
+    }
 }
 
 /// Looks up replacements for textures by their content id
@@ -462,6 +501,26 @@ pub trait TextureReplacer: Send {
     /// The replacement for `t`, if any. Called for every textured draw,
     /// so it must be cheap when there is none (one map lookup).
     fn replace(&mut self, t: &Texture) -> Option<std::sync::Arc<Replacement>>;
+
+    /// [`Self::replace`] for a menu or HUD picture: it is kept for good
+    /// ([`Self::trim`] leaves it), so that a menu opened again shows it at
+    /// once.
+    fn replace_ui(&mut self, t: &Texture) -> Option<std::sync::Arc<Replacement>> {
+        self.replace(t)
+    }
+
+    /// Another area is on screen: what is asked for from now on is its.
+    fn new_area(&mut self) {}
+
+    /// Lets go of replacements the current area has not asked for, but for
+    /// some worth keeping (asked for last, or by an area that may be next).
+    fn trim(&mut self) {}
+
+    /// Bytes held, for the memory log: (this area's and menu pictures,
+    /// others, read ahead).
+    fn held(&mut self) -> [usize; 3] {
+        [0; 3]
+    }
 
     /// Gets the replacements of `ts` ready ahead of their `replace` calls
     /// (all at once, in parallel: a level's or model's textures arrive

@@ -28,6 +28,11 @@ use sor_machine::disc::{FileDisc, LoggedDisc, PartialDisc};
 use sor_machine::{describe, Boot, BootOptions, RunState};
 use sor_platform::cdvd::Disc;
 
+#[path = "support/live_test.rs"]
+mod live_test;
+#[path = "support/live_side_test.rs"]
+mod live_side_test;
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -92,10 +97,27 @@ fn main() {
     let mut set_level: Option<sor_machine::difficulty::Level> = None;
     let mut enemy_log: Option<u64> = None;
     let mut hash_log: Option<PathBuf> = None;
+    // --rate R|uneven[:live][:noise]: pictures between the game's steps, as at R
+    // pictures a second (sor_machine::rate_test); --rate-log FILE: what each
+    // shows. --ram-at F:FILE: main RAM after frame F; --ram-diff F:FILE:
+    // compare with such a file and name what differs (SOR_WRITERS=1).
+    let mut rate: Option<sor_machine::rate_test::RateTest> = None;
+    let mut rate_log: Option<PathBuf> = None;
+    let mut mouse: Option<sor_machine::OrbitIn> = None;
+    let mut first_person = false;
+    // --pads FILE: recorded input (sor_machine::rate_test::Pads), in place
+    // of --press, --hold and --stick.
+    let mut pads_file: Option<sor_machine::rate_test::Pads> = None;
+    let mut ram_at: Option<(u64, PathBuf)> = None;
+    let mut ram_diff: Option<(u64, PathBuf)> = None;
+    // Fight log (sor_machine::fight_log): what happens in a fight and when.
+    let mut fight_log: Option<PathBuf> = None;
     // Delta time: install the hook; scale S from frame F on ("S@F", or "S").
     let mut delta: Option<(f32, u64)> = None;
     // Debug tools (sor_machine::debug): installed, a start, warps, god mode,
     // and how often to print where the game is.
+    let mut live_rate: Option<String> = None;
+    let mut side_rate: Option<String> = None;
     let mut dbg_hook = false;
     let mut octavian: Option<sor_machine::octavian::Mode> = None;
     // Travel map (sor_machine::travel): mode, the answer the menu gets
@@ -200,6 +222,44 @@ fn main() {
             }
             "--snap-out" => snap_out = it.next().map(Into::into),
             "--snap-in" => snap_in = it.next().map(Into::into),
+            "--rate" => {
+                use sor_machine::rate_test::{Method, Rate, RateTest};
+                let v = it.next().map(|v| v.to_string()).unwrap_or_default();
+                let mut parts = v.split(':');
+                let r = parts.next().and_then(Rate::parse).unwrap_or_else(|| die("--rate R|uneven[:live][:noise]"));
+                let (mut method, mut noise) = (Method::Whole, false);
+                for p in parts {
+                    match p {
+                        "live" => method = Method::Live,
+                        "noise" => noise = true,
+                        _ => die("--rate R|uneven[:live][:noise]"),
+                    }
+                }
+                let mut t = RateTest::new(r, method);
+                t.noise = noise;
+                rate = Some(t);
+            }
+            "--pads" => {
+                let p = it.next().unwrap_or_else(|| die("--pads FILE"));
+                let text = std::fs::read_to_string(&p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                pads_file = Some(sor_machine::rate_test::Pads::parse(&text).unwrap_or_else(|e| die(&format!("{p}: {e}"))));
+            }
+            // --mouse YAW:PITCH:STICK_YAW:STICK_PITCH: the orbit camera with
+            // a steady turn (radians a step); --first-person: at the eyes.
+            "--first-person" => first_person = true,
+            "--mouse" => {
+                let v: Vec<f32> = it.next().map(|v| v.split(':').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+                let &[yaw, pitch, stick_yaw, stick_pitch] = &v[..] else { die("--mouse YAW:PITCH:STICK_YAW:STICK_PITCH") };
+                mouse = Some(sor_machine::OrbitIn { yaw, pitch, stick_yaw, stick_pitch });
+                orbit = true;
+            }
+            "--rate-log" => rate_log = it.next().map(Into::into),
+            a @ ("--ram-at" | "--ram-diff") => {
+                let v = it.next().and_then(|v| v.split_once(':').and_then(|(f, p)| Some((f.parse().ok()?, PathBuf::from(p)))));
+                let v = Some(v.unwrap_or_else(|| die("--ram-at / --ram-diff F:FILE")));
+                if a == "--ram-at" { ram_at = v } else { ram_diff = v }
+            }
+            "--fight-log" => fight_log = it.next().map(Into::into),
             "--hash-log" => hash_log = it.next().map(Into::into),
             "--lenient" => opts.lenient = true,
             "--pc-boot" => opts.pc_boot = Some(Default::default()),
@@ -249,6 +309,8 @@ fn main() {
                 let (sc, from) = v.split_once('@').unwrap_or((v.as_str(), "0"));
                 delta = Some((sc.parse().unwrap_or(1.0), from.parse().unwrap_or(0)));
             }
+            "--live" => live_rate = Some(it.next().unwrap_or_else(|| die("--live HZ|uneven[:full|:near]"))),
+            "--live-side" => side_rate = Some(it.next().unwrap_or_else(|| die("--live-side HZ|uneven[:check|:check2|:pace|:pace-own]"))),
             "--debug-hook" => dbg_hook = true,
             "--octavian" => octavian = Some(sor_machine::octavian::Mode::parse(&it.next().unwrap_or_default()).unwrap_or_else(|| die("--octavian play|skip|cutscenes"))),
             "--travel" => travel = Some(sor_machine::travel::Mode::parse(&it.next().unwrap_or_default()).unwrap_or_else(|| die("--travel menu|original"))),
@@ -381,6 +443,7 @@ fn main() {
         sor_machine::guard_sight::install(m, sor_machine::guard_sight::global().clone());
         l
     });
+    let fight = fight_log.as_ref().map(|_| sor_machine::fight_log::install(boot.machine().expect("machine")));
     // --parry LEVEL: the parry hook (sor_machine::parry).
     let parry = parry_level.map(|lv| {
         let m = boot.machine().expect("machine");
@@ -470,6 +533,8 @@ fn main() {
         let mut st = h.lock().expect("coop");
         st.want = n;
         st.join_now = coop_join;
+        // SOR_COOP_SPLIT=1: as local split screen (the camera on player 1).
+        st.split = std::env::var_os("SOR_COOP_SPLIT").is_some();
         drop(st);
         h
     });
@@ -604,23 +669,37 @@ fn main() {
     let (mut rw_ok, mut rw_bad, mut rw_loads, mut rw_next) = (0u64, 0u64, 0u64, 0u64);
     let (mut rw_save_us, mut rw_load_us, mut rw_saves, mut rw_pages, mut rw_load_pages) = (0u64, 0u64, 0u64, 0usize, 0usize);
     let mut rw_last = String::new();
+    let mut live_side = side_rate.map(|r| live_side_test::Side::new(&r));
+    let mut live = live_rate.map(|r| live_test::Live::new(&r));
+    let pad_at = |f: u64| {
+        let buttons = presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(hold, |a, p| a | p.1);
+        let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
+        for &(from, len, lx, ly) in &sticks {
+            if from <= f && f < from + len {
+                input.sticks[2] = lx;
+                input.sticks[3] = ly;
+            }
+        }
+        input
+    };
+    let rate_from = f;
+    if let Some(r) = &mut rate {
+        r.mouse = mouse;
+    }
     while f < frames {
+        let mut live_pad = sor_platform::pad::PadInput::default();
         if let Some(m) = boot.machine() {
-            let buttons = presses.iter().filter(|p| p.0 <= f && f < p.0 + 6).fold(hold, |a, p| a | p.1);
             m.crowd_latched = crowd_latch;
             if orbit {
-                m.orbit = Some(sor_machine::OrbitIn::default());
+                m.orbit = Some(mouse.unwrap_or_default());
+                m.lock_watch = true;
+                m.first_person = first_person;
             }
-            let mut input = sor_platform::pad::PadInput { buttons, ..Default::default() };
-            for &(from, len, lx, ly) in &sticks {
-                if from <= f && f < from + len {
-                    input.sticks[2] = lx;
-                    input.sticks[3] = ly;
-                }
-            }
+            let input = pads_file.as_ref().map_or_else(|| pad_at(f), |p| p.step(f - rate_from));
             // As reforged does while Start is held: skip in-engine scenes and movies.
             m.skip_event = skip_events && input.buttons & 0x800 != 0;
             m.plat.pads.set_input(0, input);
+            live_pad = input;
             if !pad2.is_empty() {
                 let mut in2 = sor_platform::pad::PadInput::default();
                 for &(from, len, b, lx, ly) in &pad2 {
@@ -712,8 +791,34 @@ fn main() {
         if let (Some(ds), Some((sc, from))) = (&delta_scale, delta) {
             ds.set(if f >= from { sc } else { 1.0 });
         }
+        if let Some(l) = live.as_mut() {
+            l.before(&mut boot, live_pad);
+        }
+        if let Some(l) = live_side.as_mut().filter(|l| !l.paced()) {
+            l.before(&mut boot, live_pad);
+        }
         let __t0 = std::time::Instant::now();
-        let out = boot.frame();
+        if let Some(h) = &fight {
+            sor_machine::fight_log::lock(h).time = f as f64;
+        }
+        let out = match live_side.as_mut() {
+            Some(l) if l.paced() => l.step_paced(&mut boot, live_pad),
+            Some(l) => {
+                let out = boot.frame();
+                l.after(__t0.elapsed());
+                out
+            }
+            None => boot.frame(),
+        };
+        if let (Some(h), Some(m)) = (&fight, boot.machine()) {
+            sor_machine::fight_log::sample(m, h);
+        }
+        if let Some(l) = live.as_mut() {
+            l.after(&mut boot, __t0.elapsed());
+            if let Some(h) = &coop {
+                l.views(&mut h.lock().expect("coop"));
+            }
+        }
         if sor_machine::tick_log::on() {
             let ms = __t0.elapsed().as_secs_f64() * 1000.0;
             let at = __t0.saturating_duration_since(t0).as_secs_f64() * 1000.0;
@@ -1208,6 +1313,29 @@ fn main() {
                 }
             }
         }
+        if let Some((_, p)) = ram_at.as_ref().filter(|r| r.0 == f) {
+            let ram = boot.machine().map(|m| m.ram.main.clone()).unwrap_or_default();
+            std::fs::write(p, ram).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+        }
+        if let Some((_, p)) = ram_diff.as_ref().filter(|r| r.0 == f) {
+            let other = std::fs::read(p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+            if let Some(m) = boot.machine() {
+                let name = |a: u32| sor_machine::port_name(a).map_or(format!("{a:x}"), |n| n.to_string());
+                for (at, n) in sor_machine::rate_test::differences(&other, &m.ram.main, 60) {
+                    let by = m.writers.as_ref().map(|w| w.path(w.at(at))).unwrap_or_default();
+                    let by: Vec<String> = by.iter().filter(|&&a| a != 0).map(|&a| name(a)).collect();
+                    println!("RAMDIFF f{f} {at:08x}+{n}: last written by {}", if by.is_empty() { "?".into() } else { by.join(" < ") });
+                }
+            }
+        }
+        if let Some(r) = &mut rate {
+            let n = f - rate_from;
+            r.step(&mut boot, n, &|a| match &pads_file {
+                Some(p) => p.at(n, a),
+                // Scripted presses change half way between two steps.
+                None => pad_at(if a < 0.5 { f } else { f + 1 }),
+            });
+        }
         if taken.is_none() && snap_at.is_some_and(|a| f >= a) {
             match boot.snapshot() {
                 Ok(data) => {
@@ -1328,6 +1456,12 @@ fn main() {
         }
         f += 1;
     }
+    if let Some(r) = &rate {
+        print!("{}", r.report());
+        if let Some(p) = &rate_log {
+            std::fs::write(p, r.log()).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
+        }
+    }
     if rewind_test.is_some() {
         let n = rw_saves.max(1);
         let l = rw_loads.max(1);
@@ -1345,6 +1479,9 @@ fn main() {
     }
     sor_machine::tick_log::flush();
     let secs = t0.elapsed().as_secs_f64();
+    if let (Some(h), Some(p)) = (&fight, &fight_log) {
+        std::fs::write(p, sor_machine::fight_log::lock(h).lines.join("\n") + "\n").unwrap_or_else(|e| die(&format!("--fight-log: {e}")));
+    }
     println!("--- {} frames in {secs:.2}s; state {:?}", boot.frames, boot.state);
     if let Some((_, n)) = &arena_tips {
         println!("ARENA-TIPS kept closed: {}", n.load(std::sync::atomic::Ordering::Relaxed));
@@ -1429,8 +1566,13 @@ fn frame_hash(boot: &mut sor_machine::Boot, out: &sor_machine::FrameOut) -> u64 
     if std::env::var_os("SOR_REWIND_CHAINS_HASH").is_some() {
         h.write(boot.chains_text().as_bytes());
     }
-    for p in &out.packets {
-        h.write(&p.data);
+    // SOR_HASH_NO_PACKETS=1: the game's state alone, without the bytes the
+    // DMA capture took (those change by design when the capture leaves out
+    // packets the PC renderer does not read, `SOR_DMA_SKIP_OWNED`).
+    if std::env::var_os("SOR_HASH_NO_PACKETS").is_none() {
+        for p in &out.packets {
+            h.write(&p.data);
+        }
     }
     for (a, v) in &out.writes {
         h.write_u32(*a);

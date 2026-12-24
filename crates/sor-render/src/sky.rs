@@ -16,7 +16,11 @@
 //! match the clouds in the sky. [`SkyLight`] is the sun and sky light for
 //! the ray/path tracer.
 //!
-//! Environment: `SOR_SKY=off|physical|blend` overrides the setting,
+//! `modern` is another way altogether (`modern_sky.rs`): nothing here is
+//! drawn then. F1 offers only that one; the two above are left for
+//! comparing (`SOR_SKY`).
+//!
+//! Environment: `SOR_SKY=off|physical|blend|modern` overrides the setting,
 //! `SOR_SKY_TUNE=k=v,..` (coverage, base, thickness, wind, match,
 //! brightness, disk, sky, view=1 for the sky mask).
 
@@ -26,7 +30,10 @@ use crate::photo::{depth_scale, eye_of, image, m4, pass, screen_matrix, view, At
 use crate::Renderer;
 
 /// Sky modes, in ini order.
-pub const SKY_MODES: [&str; 3] = ["off", "physical", "blend"];
+pub const SKY_MODES: [&str; 4] = ["off", "physical", "blend", "modern"];
+
+/// [`SKY_MODES`]' `modern`.
+pub const SKY_MODERN: u8 = 3;
 
 /// This frame's cloud layer (see `clouds_common.wgsl`), for passes that
 /// draw cloud shadows. `on` is false when the sky is off or has no clouds.
@@ -89,7 +96,7 @@ const LUT: [u32; 2] = [192, 108];
 
 /// Sky state between frames.
 pub(crate) struct Sky {
-    /// 0 off, 1 physical, 2 blend ([`SKY_MODES`]).
+    /// Into [`SKY_MODES`].
     pub(crate) mode: u8,
     clouds: CloudParams,
     light: Option<SkyLight>,
@@ -118,7 +125,7 @@ impl Default for Sky {
 }
 
 fn tune(name: &str) -> Option<f32> {
-    let v = std::env::var("SOR_SKY_TUNE").ok()?;
+    let v = sor_fast::env::var("SOR_SKY_TUNE").ok()?;
     v.split(',').find_map(|kv| {
         let (k, x) = kv.split_once('=')?;
         (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
@@ -127,7 +134,7 @@ fn tune(name: &str) -> Option<f32> {
 
 impl Sky {
     pub(crate) fn mode(&self) -> u8 {
-        match std::env::var("SOR_SKY").ok().as_deref().map(str::trim) {
+        match sor_fast::env::var("SOR_SKY").ok().as_deref().map(str::trim) {
             Some(v) => SKY_MODES.iter().position(|&n| n == v).map(|i| i as u8).unwrap_or(self.mode),
             None => self.mode,
         }
@@ -224,17 +231,20 @@ pub mod model {
 
 impl Renderer {
     /// Physical sky: 0 off (the game's), 1 physical with clouds, 2 physical
-    /// keeping the game's clouds.
+    /// keeping the game's clouds, 3 the modern sky (`modern_sky.rs`).
     pub fn set_sky(&mut self, mode: u8) {
-        self.sky.mode = mode.min(2);
-        if self.sky.mode == 0 {
+        self.sky.mode = mode.min(SKY_MODERN);
+        if let Some(rt) = self.scene.rt.as_mut().filter(|_| self.sky.mode != SKY_MODERN) {
+            rt.forget_skies();
+        }
+        if matches!(self.sky.mode, 0 | SKY_MODERN) {
             self.sky.clouds = CloudParams::default();
             self.sky.light = None;
         }
     }
 
     pub(crate) fn sky_on(&self) -> bool {
-        self.sky.mode() > 0
+        matches!(self.sky.mode(), 1 | 2)
     }
 
     /// This frame's cloud layer (see [`CloudParams`]); `on` false when off.
@@ -252,7 +262,7 @@ impl Renderer {
     pub(crate) fn sky_run(&mut self, enc: &mut gpu::CommandEncoder, b: &mut crate::Batch) {
         let _prof = crate::prof::time(crate::prof::Part::Sky);
         let mode = self.sky.mode();
-        if mode == 0 {
+        if !self.sky_on() {
             return;
         }
         let frame: &AtmosFrame = &self.atmos.frame;

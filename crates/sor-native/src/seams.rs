@@ -21,7 +21,7 @@
 //! Only textures in [`GROUNDS`] take part: walls, wood, paving and anything
 //! made by hand to meet in a line keep doing so.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use crate::items::{MeshKey, StageMesh, StageVertex};

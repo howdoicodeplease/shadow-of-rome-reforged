@@ -32,7 +32,7 @@
 //! In-between frames (`replay`) resolve against the last real frame's
 //! history without replacing it, with the real frame's jitter.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use sor_native::items::{Mat4, PartKey};
 
@@ -186,6 +186,9 @@ struct Motion {
     zkey: u32,
 }
 
+/// Game frames a spare DLSS feature is kept for since the last change of size.
+const SPARE_KEEP: u64 = 3600;
+
 /// The resolved pictures: two in turn (read last, write next), and a
 /// scratch one for in-between frames (which must not replace history).
 struct History {
@@ -216,6 +219,9 @@ pub(crate) struct Taa {
     light: [Option<(gpu::RenderPipeline, gpu::Texture, gpu::TextureView)>; 2],
     /// The sharpened picture the display copy reads.
     shown: Option<(gpu::Texture, gpu::TextureView)>,
+    shown_idle: crate::upscale::Idle,
+    /// `ticks` when `dlss` and `dlss_spare` last changed places.
+    dlss_swapped: u64,
     /// Real frames jittered so far (picks the Halton phase).
     index: u64,
     /// Renderer frame whose jitter/cut was decided, and its jitter (render
@@ -685,6 +691,21 @@ impl Taa {
         })
     }
 
+    /// Frees what stood unused for a while, every `IDLE_DROP_EVERY` frames:
+    /// the sharpened picture, motion vectors of buffers no longer drawn, and
+    /// under a load's warm-up (freeing it waits for the graphics card) the
+    /// DLSS feature of a size the last area never showed.
+    pub(crate) fn drop_idle(&mut self) {
+        if self.shown_idle.over() {
+            self.shown = None;
+        }
+        let tick = self.ticks;
+        self.motion.retain(|_, m| m.drawn + 600 >= tick);
+        if self.dlss_spare.is_some() && self.dlss_swapped + SPARE_KEEP < tick && sor_native::warm::warming() {
+            self.dlss_spare = None;
+        }
+    }
+
     /// Drops everything kept (mode change, device loss).
     pub fn clear(&mut self) {
         self.motion.clear();
@@ -733,7 +754,7 @@ impl Renderer {
             }
             self.set_ui_layer(true);
         } else if self.taa.active() {
-            let back = self.taa.ui_before || std::env::var("SOR_UI_LAYER").is_ok_and(|v| v != "0") || self.photo_wants_ui();
+            let back = self.taa.ui_before || sor_fast::env::var("SOR_UI_LAYER").is_ok_and(|v| v != "0") || self.photo_wants_ui();
             self.set_ui_layer(back);
         }
         self.taa.mode = mode;
@@ -794,7 +815,7 @@ impl Renderer {
     }
 
     fn taa_sharpness(&self) -> f32 {
-        std::env::var("SOR_TAA_SHARPEN").ok().and_then(|v| v.parse().ok()).unwrap_or(self.taa.sharpen)
+        sor_fast::env::var("SOR_TAA_SHARPEN").ok().and_then(|v| v.parse().ok()).unwrap_or(self.taa.sharpen)
     }
 
     pub fn anti_aliasing(&self) -> AntiAliasing {
@@ -988,7 +1009,11 @@ impl Renderer {
             (size, [t.tex.width() as f32 / t.width.max(1) as f32, t.tex.height() as f32 / t.height.max(1) as f32])
         };
         let replay = self.replay_alpha().is_some();
-        if replay && !self.taa.replay_drawn {
+        // While pictures placed by the game run ahead are on show the game
+        // frames' own, one or two ticks older, are not: they stay out of
+        // the history.
+        let unseen = !replay && self.replay.unseen;
+        if unseen || replay && !self.taa.replay_drawn {
             // An in-between frame's first display copy: the frame buffer
             // holds the real picture again (restored), which was resolved
             // already; resolving it again would feed the history a picture
@@ -1006,7 +1031,7 @@ impl Renderer {
         let recent = self.taa.motion.get(&mkey).is_some_and(|m| m.size == size && m.drawn + 2 >= self.taa.ticks);
         dlss_log(|| format!("resolve frame {frame} src {src:#x} replay {:?} drawn {} recent {recent} size {size:?}", self.replay_alpha(), self.taa.replay_drawn));
         if !recent {
-            if std::env::var_os("SOR_PC_DEBUG").is_some() {
+            if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                 eprintln!("taa: frame {frame} src {src:#x} replay {replay} not recent: size {size:?} motion {:?}", self.taa.motion.get(&mkey).map(|m| (m.size, m.drawn, self.taa.ticks)));
             }
             self.taa.reset = true;
@@ -1040,7 +1065,7 @@ impl Renderer {
         }
         // When this picture is (`Taa::real_copies`).
         let now = match self.replay_alpha() {
-            Some(a) => self.taa.real_copies as f64 + f64::from(a),
+            Some(a) => self.replay.heading.as_ref().and_then(|h| h.moment).unwrap_or(self.taa.real_copies as f64 + f64::from(a)),
             None => {
                 self.taa.real_copies += 1;
                 self.taa.real_copies as f64
@@ -1049,12 +1074,13 @@ impl Renderer {
         if let Some(p) = &plan {
             self.taa.up.last = Some((size, *p, frame));
             // Path traced, still noisy: Ray Reconstruction upscales too.
-            if let Some(v) = self.rr_up_resolve(enc, src, mkey.1, p, k, now) {
+            let later = crate::upscale::one_show() && !self.lens_waits();
+            let linear = later && crate::native_gs::fs_hook_available(&self.scene) && !std::env::var("SOR_RR_DIRECT").is_ok_and(|v| v == "0");
+            if let Some(v) = self.rr_up_resolve(enc, src, mkey.1, p, k, now, linear) {
                 let sharpen = self.taa_sharpness();
-                let later = crate::upscale::one_show() && !self.lens_waits();
                 let v = if sharpen > 0.0 && !later { self.taa_sharpen(enc, &v, (p.out[0], p.out[1]), sharpen) } else { v };
                 let v = self.lens_late(enc, src, v, p.base, p.render, p.out);
-                self.upscale_store(p, v.texture().clone(), v, if later { sharpen } else { 0.0 });
+                self.upscale_store(p, v.texture().clone(), v, if later { sharpen } else { 0.0 }, linear);
                 return None;
             }
         }
@@ -1073,7 +1099,7 @@ impl Renderer {
                     let (base, render) = plan.as_ref().map_or(([0, 0], [size.0, size.1]), |p| (p.base, p.render));
                     let v = self.lens_late(enc, src, v, base, render, [out_size.0, out_size.1]);
                     if let Some(p) = &plan {
-                        self.upscale_store(p, v.texture().clone(), v, if later { sharpen } else { 0.0 });
+                        self.upscale_store(p, v.texture().clone(), v, if later { sharpen } else { 0.0 }, false);
                         return None;
                     }
                     return Some(v);
@@ -1135,8 +1161,8 @@ impl Renderer {
         u[1] = k[1] * f;
         u[2] = 1.0 / size.0 as f32;
         u[3] = 1.0 / size.1 as f32;
-        u[4] = std::env::var("SOR_TAA_WEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(NEW_WEIGHT);
-        if std::env::var_os("SOR_TAA_NOMV").is_some() {
+        u[4] = sor_fast::env::var("SOR_TAA_WEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(NEW_WEIGHT);
+        if sor_fast::env::var_os("SOR_TAA_NOMV").is_some() {
             u[0] = 0.0;
             u[1] = 0.0;
         }
@@ -1189,7 +1215,7 @@ impl Renderer {
             let later = crate::upscale::one_show() && !self.lens_waits();
             let hi = if sharpen > 0.0 && !later { self.taa_sharpen(enc, &hi, (p.out[0], p.out[1]), sharpen) } else { hi };
             let hi = self.lens_late(enc, src, hi, p.base, p.render, p.out);
-            self.upscale_store(p, hi.texture().clone(), hi, if later { sharpen } else { 0.0 });
+            self.upscale_store(p, hi.texture().clone(), hi, if later { sharpen } else { 0.0 }, false);
         } else {
             if sharpen > 0.0 {
                 out = self.taa_sharpen(enc, &out, size, sharpen);
@@ -1200,7 +1226,7 @@ impl Renderer {
         if reset {
             self.taa.resets += 1;
         }
-        if self.taa.resolves % 60 == 0 && std::env::var_os("SOR_RENDER_STATS").is_some() {
+        if self.taa.resolves % 60 == 0 && sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
             eprintln!(
                 "anti-aliasing {}: {} resolves, {} history resets, {} camera cuts, jitter {:?} px, size {}x{}",
                 self.taa.mode.name(),
@@ -1255,6 +1281,7 @@ impl Renderer {
                 })
             })
             .clone();
+        self.taa.shown_idle.used();
         if self.taa.shown.as_ref().is_none_or(|(t, _)| t.width() != size.0 || t.height() != size.1) {
             let tex = device.create_texture(&gpu::TextureDescriptor {
                 label: Some("taa shown"),
@@ -1516,7 +1543,7 @@ impl Renderer {
         // SOR_DLSS_FAKE=1 (builds without DLSS, DLAA only): DLSS's input
         // picture is shown as it is, with the log of what DLSS would be
         // told; for checking the inputs in the cloud.
-        if mode == AntiAliasing::Dlss && !sor_upscale::DLSS_BUILT && plan.is_none() && std::env::var_os("SOR_DLSS_FAKE").is_some() {
+        if mode == AntiAliasing::Dlss && !sor_upscale::DLSS_BUILT && plan.is_none() && sor_fast::env::var_os("SOR_DLSS_FAKE").is_some() {
             let f = match self.taa.t_dlss {
                 Some(t) if !self.taa.reset && now >= t - 1e-6 && now - t <= 3.0 => (now - t) as f32,
                 _ => 1.0,
@@ -1573,6 +1600,7 @@ impl Renderer {
             }
             _ => {
                 if self.taa.dlss.as_ref().is_none_or(|d| d.size() != want) {
+                    self.taa.dlss_swapped = self.taa.ticks;
                     // Two sizes kept (the one used before stays as the
                     // spare): a switch to the spare only resets its history,
                     // since the frames it saw last are not the previous one.
@@ -1645,7 +1673,7 @@ impl Renderer {
             AntiAliasing::Xess => "SOR_XESS_JITTER",
             _ => "SOR_DLSS_JITTER",
         };
-        let sign = if std::env::var(flip_env).is_ok_and(|v| v == "-") { -1.0 } else { 1.0 };
+        let sign = if sor_fast::env::var(flip_env).is_ok_and(|v| v == "-") { -1.0 } else { 1.0 };
         let j = self.taa.jitter_px;
         if mode != AntiAliasing::Dlss {
             let frame = sor_upscale::Frame {
@@ -1660,7 +1688,7 @@ impl Renderer {
                 reset: self.taa.reset,
                 // Motion is `f` game ticks (60 a second) long.
                 frame_ms: f * 1000.0 / 60.0,
-                fov_y: std::env::var("SOR_UPSCALE_FOV").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0).to_radians(),
+                fov_y: sor_fast::env::var("SOR_UPSCALE_FOV").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0).to_radians(),
             };
             let sharp = self.taa_sharpness();
             if mode == AntiAliasing::Fsr {

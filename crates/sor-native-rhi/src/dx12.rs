@@ -9,7 +9,7 @@
 //! `DEPTH_WRITE` after the integration's empty pass; this module draws in
 //! those states and changes neither.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_dx12::cmd::{Frames, Targets, Use};
@@ -566,13 +566,24 @@ impl Dx12Native {
     }
 
     pub fn upload_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
-        let d = crate::model_mesh_data(mesh);
-        let m = self.mesh(&d.verts, &d.tris, Some(&d.tris_cont), "native mesh");
+        let d = crate::model_mesh_data_for(key, mesh);
+        let m = self.mesh(&d.verts, &d.tris, d.tris_cont.as_deref(), "native mesh");
         if let Some(old) = self.meshes.insert(key, m) {
             self.retire(old);
             self.forget_mesh(key);
         }
         self.prep.note_model(key, mesh, &d);
+    }
+
+    /// [`Self::upload_mesh`] with its data made beforehand. (No second index
+    /// buffer: both strips are the same list, see the test in lib.rs.)
+    pub fn upload_made_mesh(&mut self, key: MeshKey, made: &crate::MadeMesh) {
+        let m = self.mesh(&made.data.verts, &made.data.tris, None, "native mesh");
+        if let Some(old) = self.meshes.insert(key, m) {
+            self.retire(old);
+            self.forget_mesh(key);
+        }
+        self.prep.note_made(key, made);
     }
 
     pub fn upload_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
@@ -795,7 +806,7 @@ impl Dx12Native {
     pub fn end_frame(&mut self) {
         self.prep.end_frame();
         self.frame += 1;
-        if self.frame % 120 == 0 && std::env::var("SOR_DX12_STATS").is_ok_and(|v| v == "1") {
+        if self.frame % 120 == 0 && sor_fast::env::var("SOR_DX12_STATS").is_ok_and(|v| v == "1") {
             self.print_stats();
         }
         self.gs_end_frame();
@@ -1059,8 +1070,9 @@ impl Dx12Native {
                 // Persistent path: instanced groups, as Vulkan draws them
                 // (same order, so the same pictures).
                 let groups = if self.persist.is_some() { crate::vk::instance_groups(&recs) } else { crate::vk::Groups::singles(recs.len()) };
+                let mut poses = HashMap::new();
                 for g in groups.iter() {
-                    if let Some(d) = self.scene_draw(&ctx, &recs, g) {
+                    if let Some(d) = self.scene_draw(&ctx, &recs, g, &mut poses) {
                         draws.push(d);
                     }
                 }
@@ -1073,6 +1085,9 @@ impl Dx12Native {
         }
 
         self.flush_uploads();
+        if self.prep.unseen {
+            draws.clear();
+        }
         if draws.is_empty() {
             return None;
         }
@@ -1265,7 +1280,7 @@ impl Dx12Native {
 
     /// Descriptor sets and count for one model or level record (`None`:
     /// its mesh, texture or pipeline is missing).
-    fn scene_draw(&mut self, ctx: &Arc<Context>, recs: &[Rec], g: &[usize]) -> Option<Draw> {
+    fn scene_draw(&mut self, ctx: &Arc<Context>, recs: &[Rec], g: &[usize], poses: &mut HashMap<usize, (usize, u64)>) -> Option<Draw> {
         let ctx = ctx.clone();
         let r = &recs[g[0]];
         let pipe = match r {
@@ -1298,7 +1313,7 @@ impl Dx12Native {
             _ => {}
         }
         if self.persist.is_some() {
-            return self.scene_draw_kept(&ctx, recs, g, pipe, tex, sampler);
+            return self.scene_draw_kept(&ctx, recs, g, poses, pipe, tex, sampler);
         }
         let set1 = self.alloc_set(2);
         {
@@ -1336,7 +1351,7 @@ impl Dx12Native {
                     }
                 };
                 let jb = mats(joints);
-                let pb = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
+                let pb = mats(prev_joints.as_ref().unwrap_or(joints));
                 let slot = &mut self.slots[self.cur];
                 let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(params));
                 let j = slot.arena.alloc(&ctx, &jb);
@@ -1372,32 +1387,41 @@ impl Dx12Native {
         }
     }
 
+    /// Table 1 of a draw, a texture (there already) and its sampler: kept on
+    /// the persistent path.
+    fn tex_group(&mut self, tex: Tex, sampler: usize) -> DescriptorSet {
+        let kept = self.persist.is_some();
+        let raw = match tex {
+            Tex::Dummy => &self.dummy,
+            Tex::Native(k) => &self.textures[&k],
+        };
+        let key = (raw.raw.as_raw() as usize, sampler);
+        if let Some(s) = self.persist.as_ref().and_then(|p| p.tex.get(&key).cloned()) {
+            return s;
+        }
+        let s = if kept { self.keep_set(2) } else { self.alloc_set(2) };
+        let img = match tex {
+            Tex::Dummy => &self.dummy,
+            Tex::Native(k) => &self.textures[&k],
+        };
+        let slot = &self.slots[self.cur];
+        let pool = if kept { self.keep_pool() } else { &slot.pools[slot.pool_at] };
+        pool.write_image(&s, 0, 0, BindKind::Texture, img);
+        pool.write_sampler(&s, 1, &self.samplers[sampler]);
+        if let Some(p) = self.persist.as_mut() {
+            p.tex.insert(key, s.clone());
+        }
+        s
+    }
+
     /// `scene_draw` on the persistent path: kept tables, and the draw's
     /// parameters and joints as root views into this frame's data.
     /// `g`: the records drawn as one instanced draw (one, or models that
-    /// share pipeline, mesh and texture: `vk::instance_groups`).
-    fn scene_draw_kept(&mut self, ctx: &Arc<Context>, recs: &[Rec], g: &[usize], pipe: PipeKey, tex: Tex, sampler: usize) -> Option<Draw> {
+    /// share pipeline, mesh and texture: `vk::instance_groups`). `poses`:
+    /// where a pose of `recs` is in the frame's data, by `Joints::id`.
+    fn scene_draw_kept(&mut self, ctx: &Arc<Context>, recs: &[Rec], g: &[usize], poses: &mut HashMap<usize, (usize, u64)>, pipe: PipeKey, tex: Tex, sampler: usize) -> Option<Draw> {
         let r = &recs[g[0]];
-        // The texture's table.
-        let img_key = match tex {
-            Tex::Dummy => self.dummy.raw.as_raw() as usize,
-            Tex::Native(k) => self.textures[&k].raw.as_raw() as usize,
-        };
-        let set1 = match self.persist.as_ref().and_then(|p| p.tex.get(&(img_key, sampler)).cloned()) {
-            Some(s) => s,
-            None => {
-                let s = self.keep_set(2);
-                let img = match tex {
-                    Tex::Dummy => &self.dummy,
-                    Tex::Native(k) => &self.textures[&k],
-                };
-                let pool = self.keep_pool();
-                pool.write_image(&s, 0, 0, BindKind::Texture, img);
-                pool.write_sampler(&s, 1, &self.samplers[sampler]);
-                self.persist.as_mut().expect("persistent").tex.insert((img_key, sampler), s.clone());
-                s
-            }
-        };
+        let set1 = self.tex_group(tex, sampler);
         let mut roots: Roots = ([(0, 0, 0); 4], 0);
         let addr = |slot: &Slot, u: (usize, u64)| slot.arena.chunks[u.0].address() + u.1;
         let material = match r {
@@ -1452,28 +1476,44 @@ impl Dx12Native {
                         bytemuck::cast_slice(j)
                     }
                 }
-                // Every instance's parameters, joints and last frame's
-                // joints, each kind back to back (as vk.rs scene_draws).
-                let _ = (params, joints, prev_joints);
-                let (mut rps, mut jb, mut pb) = (Vec::with_capacity(g.len()), Vec::new(), Vec::new());
+                // Every instance's parameters back to back, its joints and
+                // last frame's joints wherever they were written, or copied
+                // where those are not in one chunk (as vk.rs scene_draws).
+                let slot = &mut self.slots[self.cur];
+                let mut rps = Vec::with_capacity(g.len());
+                let mut at: Vec<[(usize, u64); 2]> = Vec::with_capacity(g.len());
+                let mut put = |j: &sor_native::items::Joints| *poses.entry(j.id()).or_insert_with(|| slot.arena.alloc(ctx, mats(j)));
                 for &k in g {
                     let Rec::Model { params, joints, prev_joints, jlerp, .. } = &recs[k] else { continue };
-                    let j = mats(joints);
-                    let p = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
+                    let prev = prev_joints.as_ref().unwrap_or(joints);
+                    at.push([put(joints), put(prev)]);
                     rps.push(crate::RhiModelParams {
                         p: *params,
-                        jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32],
+                        jcount: [joints.len().max(1) as u32, prev.len().max(1) as u32, 0, 0],
                         jmix: crate::RhiModelParams::jmix(*jlerp, *indexed),
                     });
-                    jb.extend_from_slice(j);
-                    pb.extend_from_slice(p);
                 }
-                let slot = &mut self.slots[self.cur];
+                let mut base = [(0, 0); 2];
+                for (kind, base) in base.iter_mut().enumerate() {
+                    if at.iter().any(|a| a[kind].0 != at[0][kind].0) {
+                        let mut all: Vec<u8> = Vec::new();
+                        for (rp, &k) in rps.iter_mut().zip(g) {
+                            let Rec::Model { joints, prev_joints, .. } = &recs[k] else { continue };
+                            rp.jcount[2 + kind] = (all.len() / 64) as u32;
+                            all.extend_from_slice(mats(if kind == 0 { joints } else { prev_joints.as_ref().unwrap_or(joints) }));
+                        }
+                        *base = slot.arena.alloc(ctx, &all);
+                    } else {
+                        *base = at.iter().map(|a| a[kind]).min().unwrap_or_default();
+                        for (rp, a) in rps.iter_mut().zip(&at) {
+                            rp.jcount[2 + kind] = ((a[kind].1 - base.1) / 64) as u32;
+                        }
+                    }
+                }
                 let u = slot.arena.alloc(ctx, bytemuck::cast_slice(&rps));
-                let j = slot.arena.alloc(ctx, &jb);
-                let pj = slot.arena.alloc(ctx, &pb);
+                let (u, j, pj) = (addr(slot, u), addr(slot, base[0]), addr(slot, base[1]));
                 for (b, a) in [(0u32, u), (3, j), (4, pj)] {
-                    roots.0[roots.1 as usize] = (0, b, addr(slot, a));
+                    roots.0[roots.1 as usize] = (0, b, a);
                     roots.1 += 1;
                 }
                 let fix = if matches!(pipe.blend, Blend::AlphaFix(_)) { params.misc[3] } else { 1.0 };

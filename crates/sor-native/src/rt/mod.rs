@@ -35,8 +35,11 @@
 //! Render-only: nothing here reads or writes game state. With ray tracing
 //! off (the default, and always in the Original preset) none of it runs.
 
+mod bounds;
+mod layers;
 pub mod game;
 pub mod gpu;
+pub mod light_grid;
 pub mod lod;
 pub mod pt;
 pub mod omm;
@@ -44,6 +47,7 @@ pub mod reference;
 pub mod people;
 pub mod relight;
 mod join;
+mod person;
 pub mod rr_up;
 mod scene;
 pub mod skin;

@@ -188,6 +188,10 @@ impl Handle {
     pub fn set_session(&self, t: Option<Timing>) {
         self.0.session.store(t.map_or(0, |t| t as u32 + 1), Ordering::Relaxed);
     }
+    /// What [`Handle::set_session`] set last.
+    pub fn session(&self) -> Option<Timing> {
+        self.0.session.load(Ordering::Relaxed).checked_sub(1).map(Timing::from_u32)
+    }
     /// Parry Master (`None`: back to the setting).
     pub fn force(&self, t: Option<Timing>) {
         self.0.forced.store(t.map_or(0, |t| t as u32 + 1), Ordering::Relaxed);

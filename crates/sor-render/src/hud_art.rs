@@ -8,7 +8,7 @@
 //! still places every piece. PC option (`Settings::hud_art`, the Modern
 //! HUD style); off draws the sheet as the PS2 did.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use sor_gs::tex::{Texture, TextureReplacer};
@@ -61,7 +61,7 @@ impl HudArt {
             }
             let (pack, pending) = match packs {
                 Some(p) => {
-                    let r = p.replace(t);
+                    let r = p.replace_ui(t);
                     let pending = r.is_none() && p.pending(t.id);
                     (r, pending)
                 }
@@ -84,7 +84,7 @@ impl HudArt {
                 if let Some(set) = &set {
                     PromptSwap::paint_over(&sheet, &mut texels, set);
                 }
-                Some(HiRes { id, width: n, height: n, texels })
+                Some(HiRes { id, width: n, height: n, texels, levels: Default::default() })
             });
             self.cache.insert(t.id, Some(Sheet { shows, made, last }));
         }

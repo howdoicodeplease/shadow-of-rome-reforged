@@ -33,6 +33,10 @@
 
 #![forbid(unsafe_code)]
 
+/// The same allocator as the game's.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod run;
 mod sheet;
 mod suite;

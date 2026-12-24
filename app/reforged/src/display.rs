@@ -412,6 +412,10 @@ pub struct Display {
     /// Even frame pacing (`even_pace`, `crate::even_pace`): the game's
     /// pictures shown on its clock, a few ms later but evenly spaced.
     pub even_pace: bool,
+    /// Game step (`game_step`, `game_live.rs`): true `smooth`, every
+    /// picture shows the game at its own moment with the newest input;
+    /// false `60`, the game's 60 steps a second as they are.
+    pub live_step: bool,
     /// When in-between frames are drawn (`frame_timing`): true `free`
     /// (every frame shown is drawn for its own moment, one after another as
     /// fast as the PC allows, about one game frame behind the game), false
@@ -460,6 +464,10 @@ pub struct Display {
     /// 100 = as tuned): how strongly candles, lamps and fires light the
     /// scene with dynamic lights (`dynlights::set_fire_brightness`).
     pub lamp_bright: u32,
+    /// Light sources (`light_sources = visible|before`): real lights only
+    /// where one can see where they come from
+    /// (`sor_native::rt::relight::set_new_sources`).
+    pub new_lights: bool,
     /// Fire area lights (`fire_area_lights = on|off`): fires light the path
     /// tracer as glowing balls with soft shadows
     /// (`sor_native::rt::game::dynlights::set_fire_area`).
@@ -570,6 +578,11 @@ pub struct Display {
     /// their simpler far versions and where they and level parts stop being
     /// drawn (`sor_sim::ports::draw_distance`). Drawing only.
     pub draw_distance: u32,
+    /// People (`people_detail = full|original`): full = every model that has
+    /// a simpler far version keeps its detailed one for as long as it is
+    /// drawn; original = the PS2's swap, 7 to 11 metres from the camera
+    /// (times `draw_distance`).
+    pub people_detail: bool,
     /// Shadow overlap (`shadow_overlap = merge|original`): a character's
     /// shadow does not darken ground already in the level's own shade
     /// (`sor_native::items::SHADOW_MERGE`).
@@ -597,8 +610,7 @@ pub struct Display {
     /// (`sor_mod::texpack::EDGE_FIX`, `sor_mod::edges`), and forest ground
     /// has no hard joins (`sor_render::set_ground_joins`).
     pub texture_edges: bool,
-    /// Physical sky (`sky`): 0 off (the game's), 1 physical with clouds,
-    /// 2 physical keeping the game's clouds (`sor_render::SKY_MODES`).
+    /// Sky (`sky`): 0 the game's painted ones, or `sor_render::SKY_MODERN`.
     pub sky: u8,
     /// Blood pools on the ground (`blood_pools`): how many stay before the
     /// oldest fades (64 = the game's own limit; `sor_machine::blood_limit`).
@@ -675,6 +687,17 @@ pub struct Display {
     /// How far and wide the stealth guards see (`guard_sight`): original,
     /// reduced or short (`sor_machine::guard_sight`).
     pub guard_sight: sor_machine::guard_sight::Level,
+    /// A stealth guard takes about a second to be sure he sees the player,
+    /// with a mark over him (`guard_notice = gradual|instant`,
+    /// `sor_machine::guard_notice`). Instant: the original.
+    pub guard_notice: bool,
+    /// A stealth guard hears of the player from a shout or another guard
+    /// (`guard_alarm = shout|all`, `sor_machine::guard_alarm`). All: the
+    /// original, every guard in the area at once.
+    pub guard_alarm: bool,
+    /// The key or button that drops what Octavianus holds, on screen while
+    /// he holds something (`drop_prompt = on|off`, `crate::drop_prompt`).
+    pub drop_prompt: bool,
     /// Play the enhanced (upscaled) movies from `game/movies-hd` when they
     /// exist (`movies = hd`), or always the originals (`movies = original`).
     pub hd_movies: bool,
@@ -944,6 +967,7 @@ impl Display {
             inbetween: true,
             keep_speed: true,
             even_pace: false,
+            live_step: false,
             free_frames: true,
             pc_frame: true,
             ray_tracing: 0,
@@ -956,6 +980,7 @@ impl Display {
             fire_embers: true,
             stable_lighting: true,
             lamp_bright: 100,
+            new_lights: true,
             fire_area: true,
             dyn_shadows_full: false,
             ray_reconstruction: true,
@@ -1000,7 +1025,11 @@ impl Display {
             minimap_size: 1,
             minimap_range: 1,
             guard_sight: sor_machine::guard_sight::Level::Original,
+            guard_notice: true,
+            guard_alarm: true,
+            drop_prompt: true,
             draw_distance: 200,
+            people_detail: true,
             shadow_merge: true,
             meshlets: true,
             texture_compression: true,
@@ -1154,6 +1183,7 @@ impl Display {
                 },
                 "inbetween_frames" => self.inbetween = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "keep_game_speed" => self.keep_speed = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
+                "game_step" => self.live_step = v.trim().eq_ignore_ascii_case("smooth"),
                 "even_pace" => self.even_pace = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
                 "frame_timing" => self.free_frames = !v.trim().eq_ignore_ascii_case("fit"),
                 "renderer_3d" => self.pc_frame = !v.trim().eq_ignore_ascii_case("original"),
@@ -1170,8 +1200,15 @@ impl Display {
                         },
                     }
                 }
+                "people_detail" => match v.trim().to_ascii_lowercase().as_str() {
+                    "full" | "on" => self.people_detail = true,
+                    "original" | "off" => self.people_detail = false,
+                    v => eprintln!("display.ini: people_detail {v} is not full or original"),
+                },
                 "sky" => match sor_render::SKY_MODES.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
-                    Some(i) => self.sky = i as u8,
+                    // The first try at a new sky (physical, blend) gave way to
+                    // the modern one.
+                    Some(i) => self.sky = if i == 0 { 0 } else { sor_render::SKY_MODERN },
                     None => eprintln!("display.ini: sky {v} is not one of {:?}", sor_render::SKY_MODES),
                 },
                 "textures" => match sor_mod::texpack::SET_NAMES.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())) {
@@ -1211,6 +1248,9 @@ impl Display {
                     Some(l) => self.guard_sight = l,
                     None => eprintln!("display.ini: guard_sight {v} is not original, reduced or short"),
                 },
+                "guard_notice" => self.guard_notice = !matches!(v.trim().to_ascii_lowercase().as_str(), "instant" | "original" | "off" | "0"),
+                "guard_alarm" => self.guard_alarm = !matches!(v.trim().to_ascii_lowercase().as_str(), "all" | "original" | "off" | "0"),
+                "drop_prompt" => self.drop_prompt = !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no"),
                 "minimap_range" => match crate::minimap::RANGES.iter().position(|s| s.0.eq_ignore_ascii_case(v.trim())) {
                     Some(i) => self.minimap_range = i as u8,
                     None => eprintln!("display.ini: minimap_range {v} is not near, normal or far"),
@@ -1486,6 +1526,11 @@ impl Display {
                     "fast" => self.dyn_shadows_full = false,
                     v => eprintln!("display.ini: dynamic_light_shadows {v} is not fast or full"),
                 },
+                "light_sources" => match v.trim().to_ascii_lowercase().as_str() {
+                    "visible" => self.new_lights = true,
+                    "before" => self.new_lights = false,
+                    v => eprintln!("display.ini: light_sources {v} is not visible or before"),
+                },
                 "fire_area_lights" => match v.trim().to_ascii_lowercase().as_str() {
                     "on" | "yes" | "true" | "1" => self.fire_area = true,
                     "off" | "no" | "false" | "0" => self.fire_area = false,
@@ -1652,6 +1697,7 @@ impl Display {
         if p == FxPreset::Original {
             self.parallax = 0;
             self.draw_distance = 100;
+            self.people_detail = false;
             self.textures = 0;
             self.sky = 0;
             self.materials = false;
@@ -1811,6 +1857,9 @@ impl Display {
              # even frame pacing: on shows the game's pictures evenly spaced on its clock (a few ms\n\
              # later, steadier), or off (each picture shown as soon as it is ready)\n\
              even_pace = {}\n\
+             # game step (experimental): smooth (every picture shows movement, animation and the camera\n\
+             # at its own moment, with the newest input; hits and timers stay at 60 a second) or 60\n\
+             game_step = {}\n\
              # when in-between frames are drawn: free (every frame drawn for its own moment, as fast\n\
              # as the PC allows, about one game frame behind) or fit (only where they fit, as before)\n\
              frame_timing = {}\n\
@@ -1859,6 +1908,9 @@ impl Display {
              # how brightly candles, lamps and fires light the scene with dynamic lights, in\n\
              # percent (25..200, 100 = as tuned)\n\
              lamp_fire_brightness = {}\n\
+             # with ray tracing, light only from what one can see (visible) or also from added lamps\n\
+             # (before)\n\
+             light_sources = {}\n\
              # fires as glowing balls with soft shadows in path tracing (on) or points with hard\n\
              # shadows (off)\n\
              fire_area_lights = {}\n\
@@ -1941,9 +1993,20 @@ impl Display {
              # guard sight in Octavianus's stealth missions: original, reduced (3/4 as far,\n\
              # a bit narrower) or short (half as far, narrower); the mini map follows\n\
              guard_sight = {}\n\
+             # those guards take about a second to be sure they see you, with a mark over them\n\
+             # that fills: gradual, or instant (the original)\n\
+             guard_notice = {}\n\
+             # how their alarm spreads: shout (those in earshot, and whoever a guard runs into)\n\
+             # or all (the original: every guard in the area at once)\n\
+             guard_alarm = {}\n\
+             # the key or button that drops what Octavianus holds, on screen while he holds something: on/off\n\
+             drop_prompt = {}\n\
              # draw distance: how far models stay detailed and models and level parts stay drawn,\n\
              # original or a factor 1.5x, 2x, 3x, 4x (drawing only; the game itself is unchanged)\n\
              draw_distance = {}\n\
+             # people in the distance: full (always their detailed models) or original (the PS2's\n\
+             # simple ones from 7 to 11 metres on, times draw_distance)\n\
+             people_detail = {}\n\
              # shadow overlap: merge (a character's shadow does not darken ground already in a\n\
              # building's shade) or original (darkens it twice, as on the PS2)\n\
              shadow_overlap = {}\n\
@@ -1971,8 +2034,8 @@ impl Display {
              # maps; upscaled textures meet their neighbours like the game's own; forest ground\n\
              # grows together where two pieces meet) or original\n\
              texture_edges = {}\n\
-             # sky (Vulkan or DX12): off (the game's), physical (sun, scattering and moving clouds)\n\
-             # or blend (physical sky keeping the game's painted clouds)\n\
+             # sky (Vulkan or DX12): off (the game's painted ones) or modern (deep, slowly moving\n\
+             # clouds, a real sun, moon and stars, in each place's own mood and time of day)\n\
              sky = {}\n\
              # material shading on characters (native renderer, Vulkan or DX12, needs\n\
              # mods\\pbr-materials from Make materials.bat): on or off\n\
@@ -2035,7 +2098,7 @@ impl Display {
              graphics_api = {}\n\
              # debug tools (F2 panel, F3 pause, F4 step, F10 views, F12 draw list): on or off\n\
              debug_tools = {}\n\
-             # renderer timing lines in the log: auto (on with the native renderer), on or off\n\
+             # renderer timing lines in the log: auto (on with the debug tools), on or off\n\
              render_stats = {}\n\
              # (the five above apply from the next start; --renderer, --api, --debug override them)\n\
              # the game's full-screen effects: off, modern or original (as the game drew them),\n\
@@ -2078,6 +2141,7 @@ impl Display {
             if self.inbetween { "on" } else { "off" },
             if self.keep_speed { "on" } else { "off" },
             if self.even_pace { "on" } else { "off" },
+            if self.live_step { "smooth" } else { "60" },
             if self.free_frames { "free" } else { "fit" },
             if self.pc_frame { "pc" } else { "original" },
             sor_render::RT_LEVELS[self.ray_tracing.min(4) as usize],
@@ -2095,6 +2159,7 @@ impl Display {
             if self.fire_embers { "on" } else { "off" },
             if self.stable_lighting { "on" } else { "off" },
             self.lamp_bright,
+            if self.new_lights { "visible" } else { "before" },
             if self.fire_area { "on" } else { "off" },
             if self.dyn_shadows_full { "full" } else { "fast" },
             self.anti_aliasing.name(),
@@ -2132,7 +2197,11 @@ impl Display {
             crate::minimap::SIZES[(self.minimap_size as usize).min(2)].0,
             crate::minimap::RANGES[(self.minimap_range as usize).min(2)].0,
             self.guard_sight.as_str(),
+            if self.guard_notice { "gradual" } else { "instant" },
+            if self.guard_alarm { "shout" } else { "all" },
+            if self.drop_prompt { "on" } else { "off" },
             draw_distance_name(self.draw_distance),
+            if self.people_detail { "full" } else { "original" },
             if self.shadow_merge { "merge" } else { "original" },
             if self.meshlets { "on" } else { "off" },
             if self.texture_compression { "on" } else { "off" },
@@ -2142,7 +2211,7 @@ impl Display {
             if self.smoke_realistic { "realistic" } else { "original" },
             sor_mod::texpack::SET_NAMES[self.textures.min(2) as usize],
             if self.texture_edges { "smooth" } else { "original" },
-            sor_render::SKY_MODES[self.sky.min(2) as usize],
+            sor_render::SKY_MODES[self.sky.min(sor_render::SKY_MODERN) as usize],
             if self.materials { "on" } else { "off" },
             if self.hd_models { "on" } else { "off" },
             if !self.octavianus_model.is_empty() {
@@ -2364,8 +2433,20 @@ mod tests {
         assert_eq!(f.minimap, crate::minimap::Mode::Off);
         f.parse("minimap = stealth\nminimap_size = large\nminimap_range = near\n");
         assert_eq!(f.guard_sight, sor_machine::guard_sight::Level::Original);
+        assert!(f.people_detail);
+        f.parse("people_detail = original\n");
+        assert!(!f.people_detail);
         f.parse("guard_sight = short\n");
         assert_eq!(f.guard_sight, sor_machine::guard_sight::Level::Short);
+        assert!(f.guard_notice);
+        f.parse("guard_notice = instant\n");
+        assert!(!f.guard_notice);
+        assert!(f.guard_alarm);
+        f.parse("guard_alarm = all\n");
+        assert!(!f.guard_alarm);
+        assert!(f.drop_prompt);
+        f.parse("drop_prompt = off\n");
+        assert!(!f.drop_prompt);
         assert_eq!((f.minimap, f.minimap_size, f.minimap_range), (crate::minimap::Mode::Stealth, 2, 0));
     }
 
@@ -2419,7 +2500,11 @@ ambient_occlusion = ray-traced
         assert_eq!(e.textures, 1);
         let mut o = e;
         o.parse("sky = blend\n");
-        assert_eq!(o.sky, 2);
+        assert_eq!(o.sky, sor_render::SKY_MODERN, "an old choice of a new sky");
+        o.parse("sky = off\n");
+        assert_eq!(o.sky, 0);
+        o.parse("sky = modern\n");
+        assert_eq!(o.sky, sor_render::SKY_MODERN);
         assert!(o.texture_edges, "edges repaired by default");
         std::fs::create_dir_all(&dir).unwrap();
         o.parse("texture_edges = original\n");
@@ -2569,6 +2654,7 @@ ambient_occlusion = ray-traced
             inbetween: true,
             keep_speed: true,
             even_pace: false,
+            live_step: false,
             free_frames: true,
             pc_frame: true,
             ray_tracing: 0,
@@ -2581,6 +2667,7 @@ ambient_occlusion = ray-traced
             fire_embers: true,
             stable_lighting: true,
             lamp_bright: 100,
+            new_lights: true,
             fire_area: true,
             dyn_shadows_full: false,
             ray_reconstruction: true,
@@ -2625,7 +2712,11 @@ ambient_occlusion = ray-traced
             minimap_size: 1,
             minimap_range: 1,
             guard_sight: sor_machine::guard_sight::Level::Original,
+            guard_notice: true,
+            guard_alarm: true,
+            drop_prompt: true,
             draw_distance: 100,
+            people_detail: true,
             shadow_merge: false,
             meshlets: true,
             texture_compression: true,
@@ -2763,6 +2854,7 @@ impl Display {
     pub fn apply_world(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         sor_sim::ports::draw_distance::DRAW_DISTANCE.store(self.draw_distance.clamp(100, 1600), Relaxed);
+        sor_sim::ports::draw_distance::FULL_DETAIL.store(self.people_detail, Relaxed);
         // Character shadows: always cast by the full models with a soft
         // edge at screen resolution, never the PS2's small shadow map (the
         // user dropped the Original choice, Dec 20).
@@ -2778,6 +2870,7 @@ impl Display {
         sor_native::rt::pt::set_spec_reuse(self.reflection_reuse);
         sor_native::rt::pt::set_gi_half(self.bounce_half);
         sor_native::rt::pt::set_skin_sss(self.skin_sss);
+        sor_native::rt::relight::set_new_sources(self.new_lights);
         sor_native::rt::game::dynlights::set_fire_area(self.fire_area);
         sor_native::rt::game::dynlights::set_fire_brightness(self.lamp_bright.clamp(25, 200) as f32 / 100.0);
         sor_native::rt::game::dynlights::set_dyn_shadows_full(self.dyn_shadows_full);
@@ -2815,6 +2908,8 @@ impl Display {
     /// at once).
     pub fn apply_octavian(&self) {
         sor_machine::guard_sight::global().set(self.guard_sight);
+        sor_machine::guard_notice::global().set(self.guard_notice);
+        sor_machine::guard_alarm::global().set(self.guard_alarm);
         sor_machine::octavian::set_mode(self.octavian_mode());
         sor_machine::octavian::set_recap(self.octavian_recap);
         sor_machine::octavian::set_coins(self.octavian_coins);

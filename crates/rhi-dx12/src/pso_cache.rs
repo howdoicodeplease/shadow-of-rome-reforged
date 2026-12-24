@@ -62,10 +62,10 @@ impl Key {
 /// The base folder, or `None` when turned off.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn cache_dir() -> Option<PathBuf> {
-    if std::env::var("SOR_DX12_PIPE_CACHE").is_ok_and(|v| v.trim() == "0") {
+    if sor_fast::env::var("SOR_DX12_PIPE_CACHE").is_ok_and(|v| v.trim() == "0") {
         return None;
     }
-    let base = match std::env::var("SOR_SHADER_CACHE") {
+    let base = match sor_fast::env::var("SOR_SHADER_CACHE") {
         Ok(v) if v.eq_ignore_ascii_case("off") => return None,
         Ok(v) if !v.is_empty() => PathBuf::from(v),
         _ => std::env::current_exe().ok()?.parent()?.join("shader-cache"),

@@ -90,6 +90,9 @@ pub struct Gs {
     pub(crate) clut: [u16; 512],
     /// Bumped whenever `clut` is loaded.
     pub(crate) clut_gen: u64,
+    /// The last `clut_gen` handed out: a new buffer state always gets a
+    /// new one, also after `resolve_declared` put an older state back.
+    clut_serial: u64,
     /// Pages drawn to as a frame buffer at some point, and the FRAME and
     /// SCISSOR last marked. Uploads elsewhere (textures) need no pixels
     /// for the renderer.
@@ -101,6 +104,13 @@ pub struct Gs {
     /// up again for each was a large share of the frame.
     #[allow(clippy::type_complexity)]
     last_tex: Option<((u64, u64, u64, u32), Arc<TexRef>, u64, Option<Arc<[u32; 256]>>)>,
+    /// Textures resolved at marks (`resolve_declared`) by the same key as
+    /// `last_tex`: 2D lists name the same few pictures again and again.
+    #[allow(clippy::type_complexity)]
+    mark_tex: HashMap<(u64, u64, u64, u32), (Option<Arc<TexRef>>, u64, Option<Arc<[u32; 256]>>)>,
+    /// The last palette load (what it read from, memory's write count) and
+    /// `clut_gen` after it: the same load again changes nothing.
+    last_clut_load: Option<((u64, u8, u64, u32), u64)>,
     pub(crate) cbp0: u32,
     /// Which palettes `clut` holds.
     clut_from: crate::draw::ClutFrom,
@@ -213,9 +223,12 @@ impl Gs {
             fan_first: None,
             clut: [0; 512],
             clut_gen: 0,
+            clut_serial: 0,
             frame_pages: vec![false; crate::mem::PAGES],
             frame_marked: (u64::MAX, u64::MAX),
             last_tex: None,
+            mark_tex: HashMap::new(),
+            last_clut_load: None,
             cbp0: u32::MAX,
             clut_from: Default::default(),
             cbp1: u32::MAX,
@@ -300,6 +313,9 @@ vsyncs_seen: 0,
 
     /// Marks the end of a frame.
     pub fn vsync(&mut self, field: u8) {
+        // Memoised mark textures hold this frame's reads only.
+        self.mark_tex.clear();
+        self.last_clut_load = None;
         if std::env::var_os("SOR_FIELD_LOG").is_some() {
             let r = &self.priv_regs;
             let c = [r.circuit(0), r.circuit(1)];
@@ -1031,6 +1047,12 @@ vsyncs_seen: 0,
         if !load {
             return;
         }
+        // CBP, CPSM, CSM, CSA; the palette's width (T8 or T4); TEXCLUT for
+        // CSM2; memory as it is.
+        let lkey = (t.0 >> 37 & 0xff_ffff, t.psm(), if t.csm() == 1 { self.env.texclut.0 } else { 0 }, self.mem.write_count());
+        if self.last_clut_load == Some((lkey, self.clut_gen)) {
+            return;
+        }
         let eight = matches!(t.psm(), psm::T8 | psm::T8H);
         let n = if eight { 256 } else { 16 };
         let cpsm = if t.cpsm() == psm::CT32 || t.cpsm() == psm::CT24 {
@@ -1038,7 +1060,6 @@ vsyncs_seen: 0,
         } else {
             t.cpsm()
         };
-        self.clut_gen += 1;
         // The palette's rectangle, read from the texture store's copy when
         // it holds it.
         let rpsm = if t.csm() == 1 { psm::CT16 } else { cpsm };
@@ -1062,6 +1083,7 @@ vsyncs_seen: 0,
             eprintln!("tex-store: palette from GS memory: cbp {:#x} cpsm {:#x} csm {} psm {:#x} frame page {}", t.cbp(), t.cpsm(), t.csm(), t.psm(),
                 LocalMemory::pages_covered(rpsm, t.cbp(), sbw, sx, sy, sw, sh).iter().any(|&p| self.frame_pages[p % crate::mem::PAGES]));
         }
+        let mut changed = false;
         for i in 0..n {
             let (x, y, bw) = if t.csm() == 0 {
                 if eight {
@@ -1082,13 +1104,38 @@ vsyncs_seen: 0,
             if cpsm == psm::CT32 && t.csm() == 0 {
                 let off = if eight { 0 } else { (t.csa() & 15) * 16 };
                 let k = (off + i) as usize & 255;
+                changed |= self.clut[k] != v as u16 || self.clut[k + 256] != (v >> 16) as u16;
                 self.clut[k] = v as u16;
                 self.clut[k + 256] = (v >> 16) as u16;
             } else {
                 let off = if eight { 0 } else { t.csa() * 16 };
+                changed |= self.clut[(off + i) as usize & 511] != v as u16;
                 self.clut[(off + i) as usize & 511] = v as u16;
             }
         }
+        // A load of the colours the buffer already holds changes nothing
+        // (`clut_gen` keys the texture memos).
+        if changed {
+            self.clut_serial += 1;
+            self.clut_gen = self.clut_serial;
+        }
+        self.last_clut_load = Some((lkey, self.clut_gen));
+    }
+
+    /// `texture_and_palette` for a mark's texture, memoised.
+    #[allow(clippy::type_complexity)]
+    fn mark_texture(&mut self, c: &Context) -> (Option<Arc<TexRef>>, u64, Option<Arc<[u32; 256]>>) {
+        let key = (c.tex0.0, self.env.texa.0, self.clut_gen, self.mem.write_count());
+        if let Some(v) = self.mark_tex.get(&key) {
+            return v.clone();
+        }
+        let v = self.texture_and_palette(c, true);
+        if self.mark_tex.len() >= 4096 {
+            self.mark_tex.clear();
+        self.last_clut_load = None;
+        }
+        self.mark_tex.insert(key, v.clone());
+        v
     }
 
     /// The texture and palette a primitive with context `c` draws with.
@@ -1226,6 +1273,8 @@ vsyncs_seen: 0,
                 .any(|&p| hit[(p % crate::mem::PAGES) / 64] >> (p % 64) & 1 != 0)
         };
         self.last_tex = None;
+        self.mark_tex.clear();
+        self.last_clut_load = None;
         let mut freed = 0;
         self.tex_cache.retain(|_, t| {
             let stale = !t.is_decoded() && touches(t);
@@ -1276,6 +1325,8 @@ vsyncs_seen: 0,
         self.lazy.clear();
         self.lazy_epoch += 1;
         self.last_tex = None;
+        self.mark_tex.clear();
+        self.last_clut_load = None;
     }
 
     /// Decodes every texture still waiting (before memory is replaced).
@@ -1583,7 +1634,7 @@ vsyncs_seen: 0,
                 if c.tex0.0 == 0 || !valid_setup(&c, true) {
                     continue;
                 }
-                let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
+                let (texture, clut_hash, palette) = self.mark_texture(&c);
                 if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
                     let clut_from = self.clut_from.of(c.tex0);
                     if !ctx.textures.iter().any(|n| n.tex0 == c.tex0 && n.clut_hash == clut_hash) {
@@ -1613,7 +1664,7 @@ vsyncs_seen: 0,
                 if !valid_setup(&c, true) {
                     continue;
                 }
-                let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
+                let (texture, clut_hash, palette) = self.mark_texture(&c);
                 if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
                     let clut_from = self.clut_from.of(c.tex0);
                     if !ctx.textures.iter().any(|n| n.tex0 == c.tex0 && n.clut_hash == clut_hash) {
@@ -1645,7 +1696,7 @@ vsyncs_seen: 0,
                 continue;
             }
             self.clut_load(tex0);
-            let (texture, clut_hash, palette) = self.texture_and_palette(&c, true);
+            let (texture, clut_hash, palette) = self.mark_texture(&c);
             if let (Some(Command::Native { ctx, .. }), Some(tx)) = (self.commands.get_mut(i), texture) {
                 let clut_from = self.clut_from.of(tex0);
                 if !ctx.textures.iter().any(|n| n.tex0 == Tex0(t) && n.clut_hash == clut_hash) {

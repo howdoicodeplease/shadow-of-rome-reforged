@@ -383,6 +383,9 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
     let mut semis: Vec<Built> = Vec::new();
     // This call's `ot_semi_entry` packets (see `note_entry`).
     let entries = if refl.is_some() { Vec::new() } else { ENTRIES.with(|e| std::mem::take(&mut *e.borrow_mut())) };
+    // This call's clipped parts' scissor packets (see `note_scis`).
+    let scis = if refl.is_some() || !native_model_scis() { Vec::new() } else { SCIS.with(|e| std::mem::take(&mut *e.borrow_mut())) };
+    let scis_of = |part: u32| scis.iter().find(|&&(p, _)| p == part).map(|&(_, b)| b..b + super::stage::SCIS_SIZE);
     // Last part first: tag_make links each part in front of the last (the
     // OT link prepends), so the GS draws them in reverse, and layered
     // parts (armbands over arms) tie in depth the same way only in that
@@ -646,6 +649,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
         why(g, part, wb, "NATIVE");
         if semi {
             let mut claims = vec![start..end];
+            claims.extend(scis_of(part));
             if let Some((prog, Some(pkt))) = effect {
                 if let Some(e) = entries.iter().find(|e| e.0 == pkt) {
                     claims.insert(0, e.0..e.1);
@@ -665,6 +669,7 @@ pub(super) fn draw_entry(g: &mut dyn Guest, int: &[u64], seen: &Seen) -> Option<
             continue;
         }
         claims.push(start..end);
+        claims.extend(scis_of(part));
         if let Some(sp) = &sp {
             claims.push(sp.packet..sp.packet + super::spec::PACKET_SIZE);
         }
@@ -700,6 +705,32 @@ thread_local! {
     /// own (`ot_semi_entry` 0x149d30 / `ot_semi_entry_prim` 0x149c60:
     /// start, end) during the `draw_entry` call being captured.
     static ENTRIES: std::cell::RefCell<Vec<(u32, u32)>> = Default::default();
+}
+
+thread_local! {
+    /// `make_scis_parts_trans(this, pBuf, pParts, wb)` calls made inside
+    /// the `draw_entry` call being captured: (part, packet).
+    static SCIS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A clipped part's scissor packet (VU constants, then the part's chain
+/// called again through the clipping program) built inside a captured
+/// `draw_entry`: claimed with the part when the part is native, so the
+/// capture leaves it out (`SOR_NATIVE_MODEL_SCIS=0`: kept as before).
+pub(super) fn note_scis(int: &[u64]) {
+    if let (Some(&buf), Some(&part)) = (int.get(1), int.get(2)) {
+        SCIS.with(|s| s.borrow_mut().push((part as u32, buf as u32 & 0x0fff_ffff)));
+    }
+}
+
+/// A new `draw_entry` call: scissor packets of an earlier one are stale.
+pub(super) fn clear_scis() {
+    SCIS.with(|s| s.borrow_mut().clear());
+}
+
+fn native_model_scis() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_NATIVE_MODEL_SCIS").map_or(true, |v| v != "0"))
 }
 
 /// Notes an `ot_semi_entry`/`ot_semi_entry_prim` call made inside a

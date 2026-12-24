@@ -136,7 +136,7 @@ struct Pending {
     keep: Vec<Keep>,
     /// While the upload list ends in a barrier then `write_buffer` copies:
     /// the buffers they wrote.
-    copies: Option<std::collections::HashSet<usize>>,
+    copies: Option<sor_fast::HashSet<usize>>,
 }
 
 struct InFlight {
@@ -163,10 +163,12 @@ pub(crate) struct Shared {
     /// The debug layer is on: print its messages after each submit.
     validation: bool,
     /// Compiled shaders by key (see `compile`).
-    shaders: Mutex<std::collections::HashMap<u64, Vec<u8>>>,
+    shaders: Mutex<sor_fast::HashMap<u64, Vec<u8>>>,
     /// Upload memory for `write_buffer`/`write_texture`: chunks reused once
     /// nothing but the ring holds them (their submissions retired).
     ring: Mutex<Ring>,
+    /// The ring's next chunk, made ahead.
+    spare: crate::util::Spare<g::Buffer>,
     /// Device buffers no longer used, by (size rounded to 256, storage),
     /// handed out again by `create_buffer`.
     pool: Mutex<BufPool>,
@@ -177,7 +179,7 @@ const POOL_MAX: u64 = 256 << 20;
 
 #[derive(Default)]
 struct BufPool {
-    free: std::collections::HashMap<(u64, bool), Vec<g::Buffer>>,
+    free: sor_fast::HashMap<(u64, bool), Vec<g::Buffer>>,
     bytes: u64,
 }
 
@@ -247,8 +249,9 @@ pub(crate) fn open(opts: &Options) -> Result<Arc<Shared>, Error> {
         zeros: Mutex::new(None),
         sm6,
         validation: opts.validation,
-        shaders: Mutex::new(std::collections::HashMap::new()),
+        shaders: Mutex::new(sor_fast::HashMap::new()),
         ring: Mutex::new(Ring::default()),
+        spare: Default::default(),
         pool: Mutex::new(BufPool::default()),
     }))
 }
@@ -307,7 +310,14 @@ impl Shared {
                 cmds.push(c);
             }
             keep.extend(k);
-            signals.extend(s);
+            // One signal per fence, of its last value: each is a queue
+            // operation of its own.
+            for (f, v) in s {
+                match signals.iter_mut().find(|(g, _): &&mut (ID3D12Fence, u64)| *g == f) {
+                    Some(x) => x.1 = x.1.max(v),
+                    None => signals.push((f, v)),
+                }
+            }
         }
         if cmds.is_empty() && signals.is_empty() {
             return self.queue.last_submitted();
@@ -320,7 +330,7 @@ impl Shared {
         self.inflight.lock().unwrap().push_back(InFlight { value, cmds, _keep: keep });
         drop(p);
         self.retire();
-        if value % 1000 == 0 && std::env::var("SOR_DX12_STATS").is_ok_and(|v| v == "1") {
+        if value % 1000 == 0 && sor_fast::env::var("SOR_DX12_STATS").is_ok_and(|v| v == "1") {
             let ring = self.ring.lock().unwrap().chunks.len();
             let (pool_n, pool_b) = { let p = self.pool.lock().unwrap(); (p.free.values().map(Vec::len).sum::<usize>(), p.bytes >> 20) };
             let inflight = self.inflight.lock().unwrap().len();
@@ -331,10 +341,20 @@ impl Shared {
 
     /// Copies `data` into upload memory: (buffer, offset, a multiple of 512).
     fn stage(&self, data: &[u8]) -> (Arc<g::Buffer>, u64) {
-        let n = (data.len() as u64).max(1);
+        let (b, at) = self.reserve(data.len() as u64);
+        b.write(at, data);
+        (b, at)
+    }
+
+    /// `n` bytes of upload memory for the caller to fill: (buffer, offset,
+    /// a multiple of 512). The ring is only locked to hand them out, not
+    /// while they are written: a big picture uploaded by the main thread
+    /// held up the render thread's many small uploads. The buffer returned
+    /// keeps its chunk from being handed out again.
+    fn reserve(&self, n: u64) -> (Arc<g::Buffer>, u64) {
+        let n = n.max(1);
         if n > RING_CHUNK / 2 {
             let b = ok(g::Buffer::new(&self.ctx, n, g::BufferHeap::Upload, false, "staging"), "staging buffer");
-            b.write(0, data);
             return (Arc::new(b), 0);
         }
         let mut ring = self.ring.lock().unwrap();
@@ -345,7 +365,11 @@ impl Shared {
                 let i = match crate::util::free_chunk(&ring.chunks, ring.cur.map(|c| c.0)) {
                     Some(f) => f,
                     None => {
-                        let b = ok(g::Buffer::new(&self.ctx, RING_CHUNK, g::BufferHeap::Upload, false, "staging ring"), "staging ring");
+                        let t0 = std::time::Instant::now();
+                        let ahead = self.spare.take();
+                        let was = ahead.is_some();
+                        let b = ahead.unwrap_or_else(|| ok(g::Buffer::new(&self.ctx, RING_CHUNK, g::BufferHeap::Upload, false, "staging ring"), "staging ring"));
+                        crate::util::note_chunk(was, t0);
                         ring.chunks.push(Arc::new(b));
                         ring.chunks.len() - 1
                     }
@@ -354,9 +378,18 @@ impl Shared {
             }
         };
         ring.cur = Some((i, at + n));
-        let b = ring.chunks[i].clone();
-        b.write(at, data);
-        (b, at)
+        // Half full and nothing to go on with: the next one is made now.
+        if at + n > RING_CHUNK / 2 && !ring.chunks.iter().enumerate().any(|(k, c)| k != i && Arc::strong_count(c) == 1) {
+            let ctx = self.ctx.clone();
+            self.spare.want(move || {
+                let b = g::Buffer::upload_apart(&ctx, RING_CHUNK, "staging ring (ahead)").ok()?;
+                crate::util::pages(RING_CHUNK).for_each(|at| {
+                    b.write(at, &[0]);
+                });
+                Some(b)
+            });
+        }
+        (ring.chunks[i].clone(), at)
     }
 
     fn zeros(&self, size: u64) -> Arc<g::Buffer> {
@@ -701,7 +734,7 @@ pub(crate) fn write_buffer(s: &Arc<Shared>, buffer: &Buffer, offset: BufferAddre
     let key = rhi_dx12::windows::core::Interface::as_raw(&dst) as usize;
     if !copies.as_mut().is_some_and(|set| set.insert(key)) {
         r.barrier();
-        *copies = Some(std::collections::HashSet::from([key]));
+        *copies = Some(sor_fast::HashSet::from([key]));
     }
     r.copy_buffer(&staging.raw, at, &dst, offset, data.len() as u64);
     keep.push(staging);
@@ -721,16 +754,23 @@ pub(crate) fn write_texture(s: &Arc<Shared>, dst: TexelCopyTextureInfo, data: &[
     let row = (size.width * bpp) as usize;
     let pitch = pitch_of(row as u32) as usize;
     let slice = (pitch * size.height as usize).div_ceil(g::PLACE_ALIGN as usize) * g::PLACE_ALIGN as usize;
-    let mut packed = vec![0u8; slice * layers as usize];
+    // Straight into upload memory, row by row (no copy of the picture in
+    // between).
+    let (staging, at) = s.reserve((slice * layers as usize) as u64);
     for layer in 0..layers as usize {
         for y in 0..size.height as usize {
             let from = layout.offset as usize + layer * bpr * rows + y * bpr;
-            let to = layer * slice + y * pitch;
+            let to = at + (layer * slice + y * pitch) as u64;
             let n = row.min(data.len().saturating_sub(from));
-            packed[to..to + n].copy_from_slice(&data[from..from + n]);
+            if n > 0 {
+                staging.write(to, &data[from..from + n]);
+            }
+            if n < row {
+                // Rows the caller has no data for are black.
+                staging.write(to + n as u64, &vec![0u8; row - n]);
+            }
         }
     }
-    let (staging, at) = s.stage(&packed);
     let raw = tex.raw.clone();
     let format = tex.format;
     let subs: Vec<u32> = (0..layers).map(|l| tex.sub(dst.mip_level, dst.origin.z + l)).collect();
@@ -1573,12 +1613,15 @@ pub(crate) struct Surface {
     shared: Arc<Shared>,
     hwnd: isize,
     swapchain: Mutex<Option<rhi_dx12::swapchain::Swapchain>>,
+    /// What the queue waits for before a paced present (`present`), and the
+    /// last value asked for.
+    pace: Mutex<Option<(g::Gate, u64)>>,
 }
 
 impl Surface {
     pub fn new(shared: Arc<Shared>, window: WindowHandle) -> Result<Self, Error> {
         let hwnd = window.hwnd().ok_or_else(|| Error("Direct3D 12 presents to Win32 windows only".into()))?;
-        Ok(Surface { shared, hwnd, swapchain: Mutex::new(None) })
+        Ok(Surface { shared, hwnd, swapchain: Mutex::new(None), pace: Mutex::new(None) })
     }
 
     pub fn configure(&self, config: &SurfaceConfiguration) {
@@ -1629,7 +1672,9 @@ impl Surface {
         CurrentSurfaceTexture::Success(SurfaceTexture { texture, imp: SurfTexImp::Dx { surface: this.clone(), acquired: a } })
     }
 
-    pub fn present(&self, texture: &Texture, a: rhi_dx12::swapchain::Acquired) {
+    /// Presents; `due`: behind a queue wait until then (`crate::pace`).
+    /// Returns the submission the picture is finished with.
+    pub fn present(&self, texture: &Texture, a: rhi_dx12::swapchain::Acquired, due: Option<std::time::Instant>) -> u64 {
         let s = &self.shared;
         let raw = dx_tex(texture).raw.clone();
         s.with_pending(|r, keep| {
@@ -1637,12 +1682,33 @@ impl Surface {
             r.layouts(&[(&raw, None, g::Layout::Rest, g::Layout::Common)]);
             keep.push(texture.inner.clone());
         });
-        s.submit_inner(Vec::new());
+        let at = s.submit_inner(Vec::new());
+        if let Some(due) = due {
+            self.wait_until(due);
+        }
         let mut guard = self.swapchain.lock().unwrap();
         if let Some(sc) = guard.as_mut() {
             if let Err(e) = s.queue.present(sc, a) {
                 eprintln!("sor-gpu: Direct3D 12 present: {e}");
             }
         }
+        at
+    }
+
+    /// Everything given to the queue from here on waits until `due`.
+    fn wait_until(&self, due: std::time::Instant) {
+        let mut pace = self.pace.lock().unwrap();
+        if pace.is_none() {
+            *pace = g::Gate::new(&self.shared.ctx).ok().map(|f| (f, 0));
+        }
+        let Some((gate, last)) = pace.as_mut() else { return };
+        let value = *last + 1;
+        if self.shared.queue.wait_for(gate, value).is_err() {
+            return;
+        }
+        *last = value;
+        let gate = gate.clone();
+        // (Values only go up: the pacing thread runs these in order.)
+        crate::pace::at(due, Box::new(move || gate.open(value)));
     }
 }

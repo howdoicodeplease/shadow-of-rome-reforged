@@ -12,7 +12,7 @@
 //!
 //! The TLAS is rebuilt every frame from this frame's instances.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -243,10 +243,6 @@ impl Pool {
     }
 }
 
-/// Updates of a moving mesh's BLAS between builds from scratch (up to three
-/// more, so people do not all come due together).
-const UPDATES: u32 = 6;
-
 /// How this frame's acceleration structures are made (for comparing).
 #[derive(Clone, Copy)]
 struct Ways {
@@ -255,20 +251,23 @@ struct Ways {
     /// `SOR_RT_REFIT=0` turns it off: every moving mesh's BLAS built from
     /// scratch each frame it moves.
     refit: bool,
+    /// `SOR_RT_WHOLE=0` turns it off: every part of a person on its own.
+    whole: bool,
 }
 
 impl Ways {
-    /// `SOR_RT_ALTERNATE=N`: N frames of each mix in turn (neither, joined,
-    /// updated, both), so one run times them all under the same conditions.
+    /// `SOR_RT_ALTERNATE=N`: N frames of each in turn, each with one more
+    /// of these on (from none to all), so one run times them all under the
+    /// same conditions.
     fn at(frame: u64) -> Self {
         static SET: std::sync::OnceLock<(Ways, u64)> = std::sync::OnceLock::new();
         let (ways, turn) = *SET.get_or_init(|| {
-            let on = |name: &str| std::env::var(name).as_deref() != Ok("0");
+            let on = |name: &'static str| sor_fast::env::var(name).as_deref() != Ok("0");
             let turn = std::env::var("SOR_RT_ALTERNATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            (Ways { join: on("SOR_RT_JOIN"), refit: on("SOR_RT_REFIT") }, turn)
+            (Ways { join: on("SOR_RT_JOIN"), refit: on("SOR_RT_REFIT"), whole: on("SOR_RT_WHOLE") }, turn)
         });
         match frame.checked_div(turn) {
-            Some(n) => Ways { join: n & 1 != 0, refit: n & 2 != 0 },
+            Some(n) => Ways { join: n % 4 > 0, refit: n % 4 > 1, whole: n % 4 > 2 },
             None => ways,
         }
     }
@@ -293,6 +292,10 @@ struct MeshEntry {
     next_triangles: u64,
     /// The next build only moves its boxes.
     update: bool,
+    /// The model it is a part of (meshes skinned on the GPU), and whether it
+    /// was last built as part of it ([`super::person`]).
+    who: Option<u64>,
+    in_whole: bool,
     /// Frame the mesh was last submitted in (dynamic meshes not submitted
     /// this frame are dropped).
     frame: u64,
@@ -306,6 +309,8 @@ pub struct SceneStats {
     pub instances: u32,
     /// Of those, the level meshes traced as one joined piece.
     pub joined: u32,
+    /// People traced as one piece each.
+    pub whole: u32,
     pub triangles: u64,
     /// BLASes built in the last [`RtScene::build`].
     pub blas_builds: u32,
@@ -325,6 +330,8 @@ pub struct RtScene {
     meshes: HashMap<u64, MeshEntry>,
     /// The level's meshes joined into one BLAS.
     join: super::join::Join,
+    /// Each person's parts joined.
+    people: super::person::People,
     /// BLASes to free at the next build (meshes dropped since).
     dead: Vec<Blas>,
     instances: Vec<RtInstance>,
@@ -389,6 +396,7 @@ impl RtScene {
             placed_now: false,
             meshes: HashMap::new(),
             join: Default::default(),
+            people: Default::default(),
             dead: Vec::new(),
             instances: Vec::new(),
             tlas: None,
@@ -416,6 +424,7 @@ impl RtScene {
             self.dead.extend(m.blas);
         }
         self.dead.extend(self.join.clear());
+        self.dead.extend(self.people.clear());
         self.statics.reset();
         self.dynamics.reset();
         self.instances.clear();
@@ -438,7 +447,7 @@ impl RtScene {
         }
         let desc = Self::desc(mesh, false);
         let (first_vertex, first_index) = self.statics.push(mesh);
-        self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: false, dirty: true, shape: 0, triangles: 0, updates: 0, next_triangles: 0, update: false, frame: self.frame });
+        self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: false, dirty: true, shape: 0, triangles: 0, updates: 0, next_triangles: 0, update: false, who: None, in_whole: false, frame: self.frame });
     }
 
     /// Hands over this frame's shape of an animated mesh, vertices in world
@@ -472,7 +481,8 @@ impl RtScene {
     /// [`set_dynamic`](Self::set_dynamic) for a mesh skinned on the GPU
     /// ([`super::skin`]): its place in the buffers handed over with
     /// [`set_dynamic_buffers`](Self::set_dynamic_buffers) before the build.
-    pub fn set_dynamic_placed(&mut self, key: u64, at: &super::skin::Placed, opaque: bool, micromap: Option<super::gpu::Micromap>) {
+    /// `who`: the model it is a part of.
+    pub fn set_dynamic_placed(&mut self, key: u64, who: u64, at: &super::skin::Placed, opaque: bool, micromap: Option<super::gpu::Micromap>) {
         if at.indices < 3 {
             return;
         }
@@ -481,18 +491,19 @@ impl RtScene {
         // A mesh that did not move keeps its BLAS: only its vertices' place
         // changed, which the instance table tells the shaders.
         let still = match self.meshes.get(&key) {
-            Some(m) => m.dynamic && m.desc == desc && !m.dirty && m.shape == at.shape && m.blas.is_some(),
+            Some(m) => m.dynamic && m.desc == desc && !m.dirty && m.shape == at.shape && (m.blas.is_some() || m.in_whole),
             None => false,
         };
         self.dynamic_entry(key, desc, at.first_vertex, at.first_index);
         let m = self.meshes.get_mut(&key).expect("just made");
         m.shape = at.shape;
+        m.who = Some(who);
         m.dirty = !still;
         // A person takes a new pose every tick with the same triangles:
         // moving the boxes costs a fraction of building them, and they are
         // built afresh every few times (each in its own frame) so they
         // never grow loose.
-        m.update = m.desc.refit && m.blas.is_some() && m.triangles == at.triangles && m.updates < UPDATES + (key % 4) as u32;
+        m.update = m.desc.refit && m.blas.is_some() && m.triangles == at.triangles && m.updates < super::person::UPDATES + (key % 4) as u32;
         m.next_triangles = at.triangles;
     }
 
@@ -520,7 +531,7 @@ impl RtScene {
                 m.frame = frame;
             }
             _ => {
-                if let Some(old) = self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: true, dirty: true, shape: 0, triangles: 0, updates: 0, next_triangles: 0, update: false, frame }) {
+                if let Some(old) = self.meshes.insert(key, MeshEntry { blas: None, desc, first_vertex, first_index, dynamic: true, dirty: true, shape: 0, triangles: 0, updates: 0, next_triangles: 0, update: false, who: None, in_whole: false, frame }) {
                     self.dead.extend(old.blas);
                 }
             }
@@ -649,7 +660,47 @@ impl RtScene {
         let (dv, di) = self.dynamic_buffers();
         let mut builds = Vec::new();
         let at = std::time::Instant::now();
+        // People's parts go into one BLAS a person.
+        let mut dead = Vec::new();
+        let parts: Vec<Option<super::person::Part>> = if Ways::at(self.frame).whole {
+            placed
+                .iter()
+                .map(|i| {
+                    let m = &self.meshes[&i.mesh];
+                    let who = m.who.filter(|_| m.dynamic && m.desc.micromap.is_none() && !i.cutout && i.transform == RtInstance::IDENTITY)?;
+                    Some(super::person::Part { who, mesh: i.mesh, mask: i.mask, desc: m.desc, triangles: m.next_triangles, moved: m.dirty || !m.in_whole })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let whole = self.people.plan(&parts, |descs| gpu.create_joined_blas(descs), &mut dead);
         for m in self.meshes.values_mut() {
+            m.in_whole = false;
+        }
+        for w in &whole {
+            for &s in &w.slots {
+                let m = self.meshes.get_mut(&placed[s].mesh).expect("placed");
+                dead.extend(m.blas.take());
+                (m.in_whole, m.dirty, m.update, m.updates) = (true, false, false, 0);
+                m.triangles = m.next_triangles;
+                if let Some(update) = w.build {
+                    builds.push(BlasBuild {
+                        blas: w.blas,
+                        vertices: dv,
+                        first_vertex: m.first_vertex,
+                        vertex_stride: VERTEX_STRIDE as u32,
+                        indices: di,
+                        first_index: m.first_index,
+                        update,
+                    });
+                }
+            }
+        }
+        for b in dead {
+            gpu.destroy_blas(b);
+        }
+        for m in self.meshes.values_mut().filter(|m| !m.in_whole) {
             if m.blas.is_none() {
                 m.blas = Some(gpu.create_blas(&m.desc));
                 m.dirty = true;
@@ -722,7 +773,15 @@ impl RtScene {
             let first = slots.iter().map(|&s| row(&placed[s])).min().expect("a piece has parts");
             tlas_instances.push(TlasInstance { blas: piece.blas, transform: piece.transform, custom_index: first, mask: piece.mask, cutout: false });
         }
-        for &s in &plan.alone {
+        let mut in_whole = vec![false; placed.len()];
+        for w in &whole {
+            let first = w.slots.iter().map(|&s| row(&placed[s])).min().expect("a person has parts");
+            tlas_instances.push(TlasInstance { blas: w.blas, transform: RtInstance::IDENTITY, custom_index: first, mask: w.mask, cutout: false });
+            for &s in &w.slots {
+                in_whole[s] = true;
+            }
+        }
+        for &s in plan.alone.iter().filter(|&&s| !in_whole[s]) {
             let inst = &placed[s];
             let slot = row(inst);
             tlas_instances.push(TlasInstance { blas: self.meshes[&inst.mesh].blas.expect("made"), transform: inst.transform, custom_index: slot, mask: inst.mask, cutout: inst.cutout });
@@ -749,8 +808,9 @@ impl RtScene {
             instances: placed.len() as u32,
             joined: plan.use_pieces.iter().map(|p| p.1.len() as u32).sum(),
             triangles,
-            blas_builds: (builds.len() + plan.build.len()) as u32,
-            blas_updates: builds.iter().filter(|b| b.update).count() as u32,
+            whole: whole.len() as u32,
+            blas_builds: (builds.chunk_by(|a, b| a.blas == b.blas).count() + plan.build.len()) as u32,
+            blas_updates: builds.chunk_by(|a, b| a.blas == b.blas).filter(|b| b[0].update).count() as u32,
         };
         // Next frame's dynamic meshes start a fresh pool.
         self.dynamics.reset();

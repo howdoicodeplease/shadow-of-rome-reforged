@@ -3,7 +3,7 @@
 //! and level geometry around them, with `fx.wgsl` (vertex buffer input, GS
 //! blend with `FIX` as the blend constant).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_vk::ash::vk;
@@ -48,11 +48,13 @@ fn factor(f: Factor) -> vk::BlendFactor {
 }
 
 impl FxState {
-    fn new(ctx: &Arc<Context>) -> rhi_vk::Result<Self> {
+    /// `kept`: the persistent path, one set for all draws of a draw buffer.
+    fn new(ctx: &Arc<Context>, kept: bool) -> rhi_vk::Result<Self> {
+        let kind = if kept { vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC } else { vk::DescriptorType::UNIFORM_BUFFER };
         Ok(FxState {
             vs: Shader::from_wgsl(ctx, FX_WGSL, Stage::Vertex, "vs")?,
             fs: Shader::from_wgsl(ctx, FX_WGSL, Stage::Fragment, "fs")?,
-            set: SetLayout::new(ctx, &[super::uniform()])?,
+            set: SetLayout::new(ctx, &[rhi_vk::pipeline::Binding { kind, ..super::uniform() }])?,
             pipes: HashMap::new(),
             decal_set: SetLayout::new(
                 ctx,
@@ -208,7 +210,7 @@ impl VkNative {
             return;
         }
         if self.fx.is_none() {
-            match FxState::new(ctx) {
+            match FxState::new(ctx, self.persist.is_some()) {
                 Ok(s) => self.fx = Some(s),
                 Err(e) => {
                     eprintln!("native vk: fx shaders: {e}");
@@ -229,16 +231,27 @@ impl VkNative {
             if !self.fx.as_mut().expect("made above").pipeline(ctx, &self.parts.tex_set, r.key) {
                 continue;
             }
-            let set0 = self.alloc_set(Kind3::Fx);
-            let set1 = self.alloc_set(Kind3::Tex);
-            let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(&r.params));
-            w.bufs.push((
-                set0,
-                0,
-                vk::DescriptorType::UNIFORM_BUFFER,
-                vk::DescriptorBufferInfo { buffer: u.0, offset: u.1, range: std::mem::size_of_val(&r.params) as u64 },
-            ));
-            w.imgs.push((set1, view, self.samplers[r.sampler]));
+            let set1 = self.tex_group(view, r.sampler, &mut w.imgs);
+            let size = std::mem::size_of_val(&r.params) as u64;
+            let (set0, dyn0) = if self.persist.is_some() {
+                let buf = self.draw_reserve(size);
+                let at = self.draw_put(bytemuck::bytes_of(&r.params));
+                let set0 = match self.persist.as_ref().and_then(|p| p.fx.get(&buf).copied()) {
+                    Some(s) => s,
+                    None => {
+                        let s = self.keep_set(Kind3::Fx);
+                        w.bufs.push((s, 0, vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, vk::DescriptorBufferInfo { buffer: buf, offset: 0, range: size }));
+                        self.persist.as_mut().expect("persistent").fx.insert(buf, s);
+                        s
+                    }
+                };
+                (set0, ([at, 0, 0], 1))
+            } else {
+                let set0 = self.alloc_set(Kind3::Fx);
+                let u = self.slots[self.cur].arena.alloc(ctx, bytemuck::bytes_of(&r.params));
+                w.bufs.push((set0, 0, vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorBufferInfo { buffer: u.0, offset: u.1, range: size }));
+                (set0, ([0; 3], 0))
+            };
             out.push(Draw {
                 mat: None,
                 pipe: DrawPipe::Fx(r.key),
@@ -250,9 +263,9 @@ impl VkNative {
                 shadow: None,
                 indirect: None,
                 index: None,
-                dyn0: ([0; 3], 0),
+                dyn0,
                 dyn_mat: None,
-            instances: 1,
+                instances: 1,
             });
         }
         // Realistic blood and smoke, after the item's other draws.
@@ -275,7 +288,7 @@ impl VkNative {
             let verts = &prepared.decal_vertices[r.verts];
             let vb = self.slots[self.cur].arena.alloc(ctx, bytemuck::cast_slice(verts));
             let set0 = self.alloc_set(Kind3::FxDecal);
-            let set1 = self.alloc_set(Kind3::Tex);
+            let set1 = self.tex_group(view, r.sampler, &mut w.imgs);
             let params = r.uniform();
             let u = self.slots[self.cur].arena.alloc(ctx, &params);
             w.bufs.push((
@@ -286,7 +299,6 @@ impl VkNative {
             ));
             w.raw_imgs.push((set0, 1, depth_view));
             w.raw_imgs.push((set0, 2, view2));
-            w.imgs.push((set1, view, self.samplers[r.sampler]));
             out.push(Draw {
                 mat: None,
                 pipe: DrawPipe::Decal(r.kind),

@@ -235,6 +235,17 @@ const SLIPS: &[(&str, &str)] = &[
     ("who's hits the finish line", "who hits the finish line"),
     ("Talk of the games are on", "Talk of the games is on"),
     ("less speeches", "fewer speeches"),
+    ("news of Caesars' untimely", "news of Caesar's untimely"),
+    ("everything single item", "every single item"),
+    // The names of salvos and records, as in the list and as announced.
+    ("Sillent", "Silent"),
+    ("SILLENT", "SILENT"),
+    ("Humter", "Hunter"),
+    ("HUMTER", "HUNTER"),
+    ("Gladiater", "Gladiator"),
+    ("GLADIATER", "GLADIATOR"),
+    ("ACHILLIES", "ACHILLES"),
+    ("SAGGITTARIUS", "SAGITTARIUS"),
 ];
 
 fn blank(c: char) -> bool {

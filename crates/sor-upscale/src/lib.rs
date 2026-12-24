@@ -30,6 +30,15 @@ pub use dlss::{device_extensions, instance_extensions, Dlss, Inputs, Sdk};
 
 pub use rr::*;
 
+/// Whether DLSS and Ray Reconstruction give a feature's video memory back when
+/// it is released. NGX's own default keeps it for the next feature, so
+/// every size left behind (a menu, a window, another preset) stayed
+/// allocated until the game closed. `SOR_DLSS_KEEP_MEMORY=1`: NGX's default.
+#[cfg(feature = "dlss")]
+pub(crate) fn free_on_release() -> bool {
+    !std::env::var("SOR_DLSS_KEEP_MEMORY").is_ok_and(|v| v.trim() == "1")
+}
+
 mod vendor;
 pub mod ffx;
 pub mod xess;

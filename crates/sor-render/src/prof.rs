@@ -87,7 +87,7 @@ fn on() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let v = std::env::var_os("SOR_RENDER_STATS").is_some() || std::env::var_os("SOR_PERF_SLOW_MS").is_some();
+            let v = sor_fast::env::var_os("SOR_RENDER_STATS").is_some() || sor_fast::env::var_os("SOR_PERF_SLOW_MS").is_some();
             ON.store(v as u8, Ordering::Relaxed);
             v
         }
@@ -156,7 +156,7 @@ fn slow_on() -> bool {
         0 => false,
         1 => true,
         _ => {
-            let v = std::env::var_os("SOR_PERF_SLOW_MS").is_some();
+            let v = sor_fast::env::var_os("SOR_PERF_SLOW_MS").is_some();
             SLOW_ON.store(v as u8, Ordering::Relaxed);
             v
         }

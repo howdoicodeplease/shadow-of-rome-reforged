@@ -97,7 +97,7 @@ pub enum VrShown {
 #[derive(Default)]
 pub(crate) struct VrState {
     /// While an eye is drawn: the eye and its settings.
-    eye: Option<(VrEye, f32, bool)>,
+    pub(crate) eye: Option<(VrEye, f32, bool)>,
     /// The shown picture's rectangle in PC picture pixels (x, y, w, h).
     region: [f32; 4],
     /// The camera moves (Ws, Wc) of the eye being drawn, from the first
@@ -112,6 +112,10 @@ pub(crate) struct VrState {
     pub(crate) last_vp: Option<[f32; 4]>,
     /// When the newest tick was kept (alpha of a VR frame).
     kept_at: Option<Instant>,
+    /// See [`VrAhead`].
+    pub(crate) ahead: VrAheadSlot,
+    /// Headset frames drawn with it.
+    pub ahead_frames: u64,
     /// VR is on (`set_vr`): the newest flat picture is kept for the
     /// screen panel.
     on: bool,
@@ -137,6 +141,31 @@ pub(crate) struct VrState {
     /// Pictures drawn split.
     pub split_frames: u64,
 }
+
+/// What goes with a [`crate::Heading`] for a headset frame.
+pub struct Around {
+    /// The effect list the way starts from and the one it goes to.
+    pub fx: (std::sync::Arc<sor_native::live_fx::Fx>, std::sync::Arc<sor_native::live_fx::Fx>),
+    pub hud: crate::LiveHud,
+    /// See [`Renderer::set_live_cloth`].
+    pub cloth: f64,
+}
+
+/// Where the game is heading between its steps, for the headset: it draws
+/// at its own rate, on its own thread, so it works out itself which moment
+/// each of its frames shows.
+pub struct VrAhead {
+    /// When the last step's own moment is on show.
+    pub start: Instant,
+    /// Everything's place at a share of the way to the next step, and the
+    /// effect lists and HUD around it. Called once per headset frame.
+    pub at: Box<dyn FnMut(f32) -> (crate::Heading, Option<Around>) + Send>,
+}
+
+/// The newest steps' ways, oldest first: a frame shows the last one that
+/// has started. Empty: the headset moves between the last two game frames,
+/// as without the game run ahead.
+pub type VrAheadSlot = std::sync::Arc<std::sync::Mutex<Vec<VrAhead>>>;
 
 /// The parts of the screen for `n` split views (shares of the picture:
 /// x, y, width, height): 2 side by side, 3 or 4 in quarters (the 3rd
@@ -220,7 +249,7 @@ impl Renderer {
     /// While a VR eye is drawn, the kept tick's GS-path draws are left out
     /// (`pc_replay`; `SOR_VR_GS_DRAWS=1` keeps them, for comparing).
     pub(crate) fn vr_drops_gs_draws(&self) -> bool {
-        self.vr.eye.is_some() && std::env::var_os("SOR_VR_GS_DRAWS").is_none()
+        self.vr.eye.is_some() && sor_fast::env::var_os("SOR_VR_GS_DRAWS").is_none()
     }
 
     /// The field of view (left, right, up, down) of the game's own camera
@@ -236,10 +265,8 @@ impl Renderer {
         if self.vr.pipes.is_none() {
             self.vr.pipes = Some(Pipes::new(&self.device));
         }
-        let alpha = self
-            .vr
-            .kept_at
-            .map_or(1.0, |t| (t.elapsed().as_secs_f32() / (1.0 / 60.0)).clamp(0.0, 1.0));
+        let since = |t: Instant| (t.elapsed().as_secs_f32() / (1.0 / 60.0)).clamp(0.0, 1.0);
+        let mut alpha = self.vr.kept_at.map_or(1.0, since);
         let region = if self.pc_can_replay() { self.vr_region() } else { None };
         let Some(region) = region else {
             // The newest flat picture, whole, on the panel (a menu, a
@@ -265,6 +292,30 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         self.vr.hud_written = false;
         self.vr_want_ratio(view, targets.eyes[0].height());
+        // The game run ahead to this headset frame's own moment, once for
+        // both eyes.
+        let ahead = self.vr.ahead.clone();
+        if self.replay.cam_drawn.is_some() {
+            let mut ways = ahead.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let i = ways.iter().rposition(|w| w.start <= now).unwrap_or(0);
+            let newest = i + 1 == ways.len();
+            if let Some(h) = ways.get_mut(i) {
+                let a = since(h.start);
+                let (heading, around) = (h.at)(a);
+                // What the heading does not name moves between the kept
+                // frame's last two states, and that frame is the newest
+                // step's.
+                alpha = if newest { a } else { 0.0 };
+                self.set_heading(Some(heading));
+                if let Some(w) = around {
+                    self.set_live_fx(Some(w.fx), Some(a));
+                    self.set_live_hud(Some(w.hud));
+                    self.set_live_cloth(Some(w.cloth));
+                }
+                self.vr.ahead_frames += 1;
+            }
+        }
         for (i, eye) in view.eyes.iter().enumerate() {
             let t = &targets.eyes[i];
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -275,6 +326,10 @@ impl Renderer {
             enc.vk_layout(t, L::GENERAL, L::COLOR_ATTACHMENT_OPTIMAL);
             self.queue.submit([enc.finish()]);
         }
+        self.set_heading(None);
+        self.set_live_fx(None, None);
+        self.set_live_hud(None);
+        self.set_live_cloth(None);
         let hud = self.vr.hud_written;
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.vk_layout(&targets.panel, L::GENERAL, L::COLOR_ATTACHMENT_OPTIMAL);
@@ -430,7 +485,7 @@ impl Renderer {
                 self.vr.moves = eye_moves(&ws, &wc, region, &eye, upm, pitch).and_then(|(ls, lc)| {
                     Some((mul(&mul(&invert(&kw)?, &ls), &kw), mul(&mul(&invert(&kc)?, &lc), &kc)))
                 });
-                if std::env::var_os("SOR_VR_DEBUG").is_some() {
+                if sor_fast::env::var_os("SOR_VR_DEBUG").is_some() {
                     eprintln!("vr: ws {:?} offset {:?} shift {shift:?} k ({kx}, {ky}) region {:?} game fov {:?}", ws, ctx.offset, region, self.vr.game_fov.map(|g| g.map(f32::to_degrees)));
                 }
             }
@@ -458,6 +513,9 @@ impl Renderer {
                     if !matches!(d, sor_native::fx::FxDraw::Screen(_)) {
                         mv(d.camera_mut());
                     }
+                    if let (sor_native::fx::FxDraw::Particles(p), None) = (d, self.vr.split_now) {
+                        p.billboard = facing(&p.billboard, &p.camera.ws, p.mode);
+                    }
                 }
                 Item::Fx(s)
             }
@@ -481,9 +539,36 @@ impl Renderer {
         }
     }
 
+    /// Whether one player's view of a split screen is being drawn.
+    pub(crate) fn split_view(&self) -> bool {
+        self.vr.split_now.is_some()
+    }
+
+    /// Whether the view being drawn hands the HUD on: for the whole split
+    /// picture, or for the headset's panel.
+    pub(crate) fn view_shows_hud(&self) -> bool {
+        self.vr_eye() && self.vr.hud_to.is_some()
+    }
+
+    /// The game's world-to-screen matrix `ws` as the split view or the eye
+    /// being drawn has it, once its first model has said where that is.
+    pub(crate) fn aside_ws(&self, ws: &Mat4) -> Option<Mat4> {
+        self.vr.moves.filter(|_| self.vr_eye()).map(|(ls, _)| mul(&ls, ws))
+    }
+
     /// Split screen views for the pictures from now on (empty: off).
     pub fn set_split(&mut self, views: Vec<SplitView>) {
         self.vr.split = views;
+    }
+
+    /// Where the headset's frames look for the game run ahead.
+    pub fn set_vr_ahead(&mut self, slot: VrAheadSlot) {
+        self.vr.ahead = slot;
+    }
+
+    /// [`Self::set_split`], handing back the views it had.
+    pub fn replace_split(&mut self, views: Vec<SplitView>) -> Vec<SplitView> {
+        std::mem::replace(&mut self.vr.split, views)
     }
 
     /// Pictures drawn split so far.
@@ -724,6 +809,28 @@ fn view_matrix(r: [f32; 3], d: [f32; 3], f: [f32; 3], eye: [f32; 3]) -> Mat4 {
     ]
 }
 
+/// The particles' axes `b` (rows, in the world) turned to face the eye of
+/// `ws`. The particle program divides all corners by one's depth, so cards
+/// that still face the game's camera came out stretched and out of place.
+/// Those the program can turn (`mode` 2 and up) stay upright when the head
+/// leans; the others are upright on the screen.
+fn facing(b: &Mat4, ws: &Mat4, mode: u8) -> Mat4 {
+    let row = |i: usize| [b[i][0], b[i][1], b[i][2]];
+    let col = |c: usize| [ws[0][c], ws[1][c], ws[2][c]];
+    let flat = |v: [f32; 3], f: [f32; 3]| norm(sub(v, scale(f, dot(v, f))));
+    let Some(f) = norm(col(3)) else { return *b };
+    let side = if mode >= 2 { row(0) } else { scale(col(0), dot(col(0), row(0)).signum()) };
+    let Some(x) = flat(side, f) else { return *b };
+    let y = cross(f, x);
+    let y = if dot(y, row(1)) < 0.0 { scale(y, -1.0) } else { y };
+    let z = scale(f, dot(f, row(2)).signum());
+    let mut out = *b;
+    for (o, v) in out.iter_mut().zip([x, y, z]) {
+        o[..3].copy_from_slice(&v);
+    }
+    out
+}
+
 /// The game camera's axes: eye, right, down (screen), forward.
 fn game_axes(ws: &Mat4) -> Option<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> {
     let (eye, f, r) = camera_axes(ws)?;
@@ -748,7 +855,7 @@ fn split_eye(ge: [f32; 3], r: [f32; 3], d: [f32; 3], f: [f32; 3], pos: [f32; 3],
     // Where this view's eye is: the player minus the kept offset.
     let at = sub(pos, [r[0] * or + d[0] * od + f[0] * of, r[1] * or + d[1] * od + f[1] * of, r[2] * or + d[2] * od + f[2] * of]);
     let m = sub(at, ge);
-    if std::env::var_os("SOR_SPLIT_DEBUG").is_some() {
+    if sor_fast::env::var_os("SOR_SPLIT_DEBUG").is_some() {
         let p = sub(pos, ge);
         eprintln!(
             "split eye: game eye {ge:?} followed at r {:.1} d {:.1} f {:.1} (kept r {or:.1}); player at r {:.1} d {:.1} f {:.1}; tans {tans:?}",
@@ -1004,7 +1111,7 @@ pub(crate) struct Pipes {
     blit: gpu::ShaderModule,
     hud: gpu::ShaderModule,
     sampler: gpu::Sampler,
-    made: std::collections::HashMap<(Shader, gpu::TextureFormat), gpu::RenderPipeline>,
+    made: sor_fast::HashMap<(Shader, gpu::TextureFormat), gpu::RenderPipeline>,
 }
 
 impl Pipes {
@@ -1155,6 +1262,31 @@ mod tests {
         // Height kept (eye position up = -down).
         let e = split_eye(ge, r, d, f, [0.0, 10.0, 100.0], [0.0, 0.0, 100.0], [-0.4, 0.4]);
         assert_eq!(e, [0.0, -10.0, 0.0]);
+    }
+
+    #[test]
+    fn particles_face_the_eye() {
+        // The game's camera looks along z, the eye down by 0.3 and leaning.
+        let b: Mat4 = [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let (s, c) = 0.3f32.sin_cos();
+        let (f, d) = ([0.0, -s, c], [0.0, c, s]);
+        let (rs, rc) = 0.4f32.sin_cos();
+        let (r, d) = ([rc, rs * d[1], rs * d[2]], [-rs, rc * d[1], rc * d[2]]);
+        let ws = view_matrix(r, d, f, [0.0; 3]);
+        let ws: Mat4 = std::array::from_fn(|i| [ws[i][0], ws[i][1], 0.0, ws[i][2]]);
+        for mode in [1, 3] {
+            let t = facing(&b, &ws, mode);
+            let row = |i: usize| [t[i][0], t[i][1], t[i][2]];
+            for i in 0..2 {
+                assert!(dot(row(i), f).abs() < 1e-5 && (dot(row(i), row(i)) - 1.0).abs() < 1e-5, "{mode} {t:?}");
+            }
+            assert!(dot(row(0), row(1)).abs() < 1e-5 && t[0][0] < -0.8 && t[1][1] < -0.8);
+            // Upright in the world, or on the eye's screen.
+            assert!(if mode == 3 { row(0)[1].abs() < 1e-5 } else { dot(row(0), d).abs() < 1e-5 }, "{mode} {t:?}");
+        }
+        // Where it faces already, it stays.
+        let own: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 4]];
+        assert_eq!(facing(&b, &own, 3), b);
     }
 
     /// A game-like camera: at `eye`, looking along +z with y down on

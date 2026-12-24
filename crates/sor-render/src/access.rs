@@ -51,7 +51,7 @@ pub(crate) fn ghosting_effect(e: &sor_native::items::PostEffect) -> bool {
 
 fn ghosting(e: &sor_native::items::PostEffect) -> bool {
     use sor_native::items::PostEffect as P;
-    let id = std::env::var("SOR_PHOTO_SKIP").ok();
+    let id = sor_fast::env::var("SOR_PHOTO_SKIP").ok();
     if let (Some(list), P::Id(n)) = (id.as_deref(), e) {
         return list
             .split(',')
@@ -84,7 +84,7 @@ pub fn set_hud_scale(s: f32) {
     HUD_SCALE.store(s.clamp(0.5, 2.0).to_bits(), Ordering::Relaxed);
 }
 
-pub(crate) fn hud_scale() -> f32 {
+pub fn hud_scale() -> f32 {
     f32::from_bits(HUD_SCALE.load(Ordering::Relaxed))
 }
 

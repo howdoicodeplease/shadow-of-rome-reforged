@@ -9,7 +9,7 @@
 //! and says when the setting changed so every pack slot is uploaded again
 //! the new way.
 
-use std::collections::{HashMap, HashSet};
+use sor_fast::{HashMap, HashSet};
 
 use sor_texcomp::{Compressed, Layer};
 
@@ -71,7 +71,7 @@ impl Fetch {
 /// `SOR_TEXCOMP_SYNC=1`: a cached copy is read in [`PackTex::take`] and
 /// uploaded at once (the old way; read per call so tests can switch).
 fn sync_reads() -> bool {
-    std::env::var("SOR_TEXCOMP_SYNC").is_ok_and(|v| v.trim() == "1")
+    sor_fast::env::var("SOR_TEXCOMP_SYNC").is_ok_and(|v| v.trim() == "1")
 }
 
 /// What [`PackTex::poll`] found.
@@ -185,7 +185,7 @@ impl PackTex {
         let mut out = Polled::default();
         self.frames += 1;
         // SOR_TEXCOMP_LOG=1 (every 600 frames) or =N frames.
-        let every = std::env::var("SOR_TEXCOMP_LOG").ok().map(|v| {
+        let every = sor_fast::env::var("SOR_TEXCOMP_LOG").ok().map(|v| {
             v.trim()
                 .parse::<u64>()
                 .ok()

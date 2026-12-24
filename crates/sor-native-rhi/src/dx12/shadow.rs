@@ -3,7 +3,7 @@
 //! hand-over's target is left as it was found (render target state, bound
 //! again afterwards).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_dx12::cmd::{transition_raw, Targets, Use};
@@ -323,11 +323,12 @@ impl Dx12Native {
         }
         let ctx = self.ctx.clone();
         let mut casters = Vec::with_capacity(prepared.casters.len());
+        let mut poses = HashMap::new();
         for (rec, key) in &prepared.casters {
             if !self.caster_pipe(*key) {
                 continue;
             }
-            if let Some(Draw::Scene { sets, count, roots, .. }) = self.scene_draw(&ctx, std::slice::from_ref(rec), &[0]) {
+            if let Some(Draw::Scene { sets, count, roots, .. }) = self.scene_draw(&ctx, std::slice::from_ref(rec), &[0], &mut poses) {
                 casters.push((*key, sets, count, roots));
             }
         }

@@ -331,6 +331,20 @@ impl std::fmt::Debug for Elide {
     }
 }
 
+/// Whether whole tags of claimed lines are left out of the capture (on;
+/// `SOR_DMA_SKIP_OWNED=0`: only their vertex payloads, as before).
+pub fn skip_owned() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_DMA_SKIP_OWNED").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Tags that carry nothing are left out of the capture;
+/// `SOR_DMA_SKIP_EMPTY=0` keeps them.
+pub fn skip_empty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_DMA_SKIP_EMPTY").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The tag's upper half with its second VIFcode, an `UNPACK` whose data is
 /// exactly the tag's `qwc` quadwords, made a `NOP`; `None` when the codes
 /// are anything else (the payload is then captured as usual). The first
@@ -438,6 +452,15 @@ impl Hardware {
 
     pub fn reg(&self, addr: u32) -> u64 {
         self.regs.get(&addr).copied().unwrap_or(0)
+    }
+
+    /// `CSR` as it reads now, and a copy of another machine's (a machine
+    /// beside the game sees the same field of the picture).
+    pub fn csr(&self) -> u64 {
+        self.reg(GS_CSR)
+    }
+    pub fn set_csr(&mut self, v: u64) {
+        self.regs.insert(GS_CSR, v);
     }
 
     /// A load from a hardware register.
@@ -571,6 +594,9 @@ impl Hardware {
         let mut tadr = self.chan_reg(ch, TADR);
         let mut asp = (chcr >> 4) & 3;
         let mut asr = [self.chan_reg(ch, ASR0), self.chan_reg(ch, ASR1)];
+        // Inside a chain called from a left-out line: the call depth it
+        // returns to, and the calling tag.
+        let mut called: Option<(u32, u32)> = None;
         for _ in 0..MAX_TAGS {
             if out.len() > MAX_PAYLOAD {
                 return DmaEnd::Fault;
@@ -582,7 +608,25 @@ impl Hardware {
             // Bit 31 (the tag's bit 63) selects scratchpad: keep it.
             let addr = ((lo >> 32) as u32) & 0x8fff_fff0;
             let chunk_start = out.len();
-            if tte {
+            // A whole tag of a claimed line (`Elide::skip_owned`): nothing
+            // is captured, only an empty chunk where it was (the item's
+            // place in the order); the chain is followed as before.
+            // So is what such a line calls, whoever owns it: its setup
+            // (matrices, constants, program) was in the lines left out, and
+            // without it the data draws as noise. The player's shadow map
+            // calls the ground parts around them this way, also those no
+            // stage item draws this frame.
+            let owned = tte && self.track && ch == Channel::Vif1 && skip_owned() && self.elide.covers(tadr);
+            let skip = owned || called.is_some();
+            let mark = called.filter(|_| !owned).map_or(tadr, |c| c.1);
+            // A tag that carries nothing (no data, two NOP VIFcodes without
+            // the interrupt bit), such as an empty ordering-table slot:
+            // nothing to capture, and no chunk.
+            let empty = tte && qwc == 0 && hi == 0 && ch == Channel::Vif1 && matches!(id, 1 | 2 | 3 | 4) && skip_empty();
+            if skip {
+                self.elide.bytes += 16 + u64::from(qwc) * 16;
+            } else if empty {
+            } else if tte {
                 // The VIF skips the tag's lower half and reads its upper
                 // half as two VIFcodes, whose data starts with the next
                 // quadword. Zeros (NOPs) stand in for the lower half so the
@@ -596,45 +640,55 @@ impl Hardware {
             match id {
                 0 => {
                     // refe
-                    copy_qw(mem, addr, qwc, out);
+                    if !skip {
+                        copy_qw(mem, addr, qwc, out);
+                    }
                     next = None;
                 }
                 1 => {
                     // cnt
-                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
+                    if !skip && !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
                         copy_qw(mem, after, qwc, out);
                     }
                     next = Some(after.wrapping_add(qwc * 16));
                 }
                 2 => {
                     // next
-                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
+                    if !skip && !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
                         copy_qw(mem, after, qwc, out);
                     }
                     next = Some(addr);
                 }
                 3 | 4 => {
                     // ref / refs
-                    if !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
+                    if !skip && !self.elide_payload(ch, tte, tadr, qwc, hi, out) && !self.elide_direct(mem, ch, tte, tadr, qwc, out) {
                         copy_qw(mem, addr, qwc, out);
                     }
                     next = Some(after);
                 }
                 5 => {
                     // call
-                    copy_qw(mem, after, qwc, out);
+                    if !skip {
+                        copy_qw(mem, after, qwc, out);
+                    }
                     if asp >= 2 {
                         return DmaEnd::Fault;
                     }
                     asr[asp as usize] = after.wrapping_add(qwc * 16);
+                    if skip && called.is_none() {
+                        called = Some((asp, tadr));
+                    }
                     asp += 1;
                     next = Some(addr);
                 }
                 6 => {
                     // ret
-                    copy_qw(mem, after, qwc, out);
+                    if !skip {
+                        copy_qw(mem, after, qwc, out);
+                    }
                     if asp > 0 {
                         asp -= 1;
+                        called = called.filter(|c| c.0 < asp);
                         next = Some(asr[asp as usize]);
                     } else {
                         next = None;
@@ -642,11 +696,17 @@ impl Hardware {
                 }
                 _ => {
                     // end
-                    copy_qw(mem, after, qwc, out);
+                    if !skip {
+                        copy_qw(mem, after, qwc, out);
+                    }
                     next = None;
                 }
             }
-            self.chunk(chunks, tadr, chunk_start, out.len());
+            if skip {
+                chunks.push(DmaChunk { tag_addr: mark, start: chunk_start, end: chunk_start });
+            } else {
+                self.chunk(chunks, tadr, chunk_start, out.len());
+            }
             if irq && tie {
                 self.finish_chain(ch, tadr, asp, asr);
                 return DmaEnd::TagIrq;
@@ -982,6 +1042,53 @@ mod tests {
         for i in 0..qwc * 16 {
             m.write_u8(at + i, byte);
         }
+    }
+
+    #[test]
+    fn empty_tags_are_left_out() {
+        let mut m = PagedMem::new();
+        // next (empty) -> cnt with one qword -> end.
+        m.write_u64(0x1000, (2 << 28) | (0x1010u64 << 32));
+        m.write_u64(0x1008, 0);
+        m.write_u64(0x1010, (1 << 28) | 1);
+        m.write_u64(0x1018, 0);
+        fill(&mut m, 0x1020, 1, 0xcd);
+        m.write_u64(0x1030, 7 << 28);
+        m.write_u64(0x1038, 0);
+        let mut hw = Hardware::new();
+        hw.set_tracking(true);
+        hw.write(&mut m, 0x1000_9030, 0x1000);
+        hw.write(&mut m, 0x1000_9000, 0x145); // chain, TTE, STR
+        let p = hw.take_packets().remove(0);
+        // The cnt tag's codes and qword, then the end tag; no empty chunk.
+        assert_eq!(p.data.len(), 16 + 16 + 16);
+        assert_eq!(p.chunks.first().map(|c| c.tag_addr), Some(0x1010));
+    }
+
+    #[test]
+    fn what_a_left_out_line_calls_goes_with_it() {
+        let mut m = PagedMem::new();
+        // A claimed line calls a chain nobody claimed; a kept line follows.
+        tag(&mut m, 0x1000, 5, 0, 0x2000, false);
+        tag(&mut m, 0x1010, 1, 1, 0, false);
+        fill(&mut m, 0x1020, 1, 0xc3);
+        // The same chain called from a kept line is captured.
+        tag(&mut m, 0x1030, 5, 0, 0x2000, false);
+        tag(&mut m, 0x1040, 7, 0, 0, false);
+        tag(&mut m, 0x2000, 1, 1, 0, false);
+        fill(&mut m, 0x2010, 1, 0xd4);
+        tag(&mut m, 0x2020, 6, 0, 0, false);
+        let mut hw = Hardware::new();
+        hw.set_tracking(true);
+        hw.elide.set([(0x1000, 0x1010)]);
+        hw.write(&mut m, 0x1000_9030, 0x1000);
+        hw.write(&mut m, 0x1000_9000, 0x145); // chain, TTE, STR
+        let p = hw.take_packets().remove(0);
+        assert_eq!(p.data.iter().filter(|&&b| b == 0xd4).count(), 16);
+        assert_eq!(p.data.iter().filter(|&&b| b == 0xc3).count(), 16);
+        // The chain's empty chunks carry the calling line's address.
+        let left: Vec<u32> = p.chunks.iter().filter(|c| c.start == c.end).map(|c| c.tag_addr).collect();
+        assert_eq!(left, [0x1000, 0x1000, 0x1000]);
     }
 
     #[test]

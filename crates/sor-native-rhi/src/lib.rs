@@ -16,12 +16,12 @@
 //! The parameter and vertex layouts below mirror `sor_native::backend`
 //! field for field; `tests` checks them against the WGSL sizes.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use sor_native::backend::band_clip;
 use sor_native::items::*;
-use sor_native::reference::{depth_scale, stage_back_face, stage_lit, stage_strip, strip_indices, strip_indices_continuous};
+use sor_native::reference::{depth_scale, stage_back_face, stage_lit, stage_strip, strip_indices};
 
 pub mod fs;
 pub mod packtex;
@@ -205,7 +205,7 @@ impl Materials {
     /// (numbers, e.g. `1,1.5,1,1`) turns it on with those strengths;
     /// unset or `0` is off.
     pub fn from_env() -> Materials {
-        Self::parse(std::env::var("SOR_MATERIALS").ok().as_deref())
+        Self::parse(sor_fast::env::var("SOR_MATERIALS").ok().as_deref())
     }
 
     pub fn parse(v: Option<&str>) -> Materials {
@@ -430,9 +430,9 @@ pub enum Rec {
         params: ModelParams,
         mesh: MeshKey,
         /// Shared with the motion history (one copy per part and frame).
-        joints: std::sync::Arc<[Mat4]>,
+        joints: Joints,
         /// Last frame's joints (the current ones when there is no history).
-        prev_joints: Option<std::sync::Arc<[Mat4]>>,
+        prev_joints: Option<Joints>,
         /// An in-between frame blended on the GPU: `joints` are the newest
         /// tick's, `prev_joints` the tick before's, drawn this far between
         /// them (see [`Prep::set_motion_from`]).
@@ -502,8 +502,9 @@ pub struct ModelMeshData {
     pub tris: Vec<u8>,
     pub tri_count: u32,
     /// The strip carried across batches, for the clipping programs
-    /// (`strip_indices_continuous`).
-    pub tris_cont: Vec<u8>,
+    /// (`strip_indices_continuous`). `None`: the same list as `tris` (the
+    /// two strips are built the same way now), so no second buffer.
+    pub tris_cont: Option<Vec<u8>>,
     pub tri_count_cont: u32,
 }
 
@@ -525,9 +526,29 @@ pub struct StageMeshData {
     pub indices: Vec<u8>,
 }
 
+/// [`model_mesh_data`] for the mesh sent under `key`, with each different
+/// corner once (`sor_native::weld`) unless the mesh is made anew all the
+/// time.
+pub fn model_mesh_data_for(key: MeshKey, mesh: &ModelMesh) -> ModelMeshData {
+    mesh_data(mesh, sor_native::weld::on() && !sor_native::weld::remade(key))
+}
+
 pub fn model_mesh_data(mesh: &ModelMesh) -> ModelMeshData {
-    let verts: Vec<GpuModelVertex> = mesh
-        .vertices
+    mesh_data(mesh, false)
+}
+
+fn mesh_data(mesh: &ModelMesh, weld: bool) -> ModelMeshData {
+    // What `model.wgsl` reads of `h`: the weights and which way the corner
+    // turns. The bit above says where a strip breaks, which `tris` holds.
+    const H_BITS: u32 = 0x7ff;
+    let mut tris: Vec<u32> = strip_indices(mesh).into_iter().flatten().collect();
+    let welded;
+    let mut vertices = &mesh.vertices;
+    if weld {
+        (welded, tris) = sor_native::weld::weld(&mesh.vertices, &tris, H_BITS);
+        vertices = &welded;
+    }
+    let verts: Vec<GpuModelVertex> = vertices
         .iter()
         .map(|v| GpuModelVertex {
             pos: v.pos,
@@ -539,17 +560,26 @@ pub fn model_mesh_data(mesh: &ModelMesh) -> ModelMeshData {
             _pad: [0; 2],
         })
         .collect();
-    let tris: Vec<u32> = strip_indices(mesh).into_iter().flatten().collect();
     let tri_count = tris.len() as u32 / 3;
-    let tris_cont: Vec<u32> = strip_indices_continuous(mesh).into_iter().flatten().collect();
-    let tri_count_cont = tris_cont.len() as u32 / 3;
     ModelMeshData {
         verts: nonempty(bytemuck::cast_slice(&verts), 16),
         tris: nonempty(bytemuck::cast_slice(&tris), 16),
         tri_count,
-        tris_cont: nonempty(bytemuck::cast_slice(&tris_cont), 16),
-        tri_count_cont,
+        tris_cont: None,
+        tri_count_cont: tri_count,
     }
+}
+
+/// A model mesh with the processor's part of its upload done, on any
+/// thread ([`make_mesh`]): the backends' `upload_made_mesh` only copies it.
+pub struct MadeMesh {
+    data: ModelMeshData,
+    boxes: indexed::JointBoxes,
+}
+
+/// For a detailed model's mesh read from a file (never cloth).
+pub fn make_mesh(mesh: &ModelMesh) -> MadeMesh {
+    MadeMesh { data: mesh_data(mesh, sor_native::weld::on()), boxes: indexed::JointBoxes::of(mesh) }
 }
 
 pub fn stage_mesh_data(mesh: &StageMesh) -> StageMeshData {
@@ -660,31 +690,9 @@ pub fn texture_levels(width: u32, height: u32, rgba: &[u8], mips: bool) -> Vec<(
     let mut out = vec![(width, height, rgba.to_vec())];
     for _ in 1..levels {
         let (w, h, l) = out.last().unwrap();
-        out.push(downsample(*w, *h, l));
+        out.push(sor_native::mean4::down(*w, *h, l));
     }
     out
-}
-
-/// One mip level down: 2x2 box filter on RGBA8 texels (edges repeat), as
-/// the wgpu backend and the GS path build smooth-texture mips.
-fn downsample(w: u32, h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
-    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
-    for y in 0..nh {
-        for x in 0..nw {
-            let mut acc = [0u32; 4];
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let sx = (x * 2 + dx).min(w - 1);
-                let sy = (y * 2 + dy).min(h - 1);
-                let at = ((sy * w + sx) * 4) as usize;
-                for (c, a) in acc.iter_mut().enumerate() {
-                    *a += src[at + c] as u32;
-                }
-            }
-            out.extend(acc.map(|a| ((a + 2) / 4) as u8));
-        }
-    }
-    (nw, nh, out)
 }
 
 /// Whether every draw of `item` is one this crate draws exactly as the
@@ -753,15 +761,15 @@ pub struct Prep {
     pub smooth_textures: bool,
     pub pixel_shift: [f32; 2],
     pub jitter: [f32; 2],
-    history: HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>,
-    current: HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>,
+    history: HashMap<PartKey, (Joints, Mat4)>,
+    current: HashMap<PartKey, (Joints, Mat4)>,
     /// Motion history as `sor_native::backend::Backend` keeps it: the
     /// history the last real frame drew against, the real frame's own
     /// matrices while an in-between frame is drawn, and the poses one tick
     /// back from the in-between frame's (`set_motion_prev`).
-    before: HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>,
-    replay_kept: Option<HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>>,
-    replay_prev: Option<HashMap<PartKey, (std::sync::Arc<[Mat4]>, Mat4)>>,
+    before: HashMap<PartKey, (Joints, Mat4)>,
+    replay_kept: Option<HashMap<PartKey, (Joints, Mat4)>>,
+    replay_prev: Option<HashMap<PartKey, (Joints, Mat4)>>,
     /// Parts of the in-between frame being drawn whose joints the GPU
     /// blends, and how far ([`Self::set_motion_from`]).
     replay_lerp: HashMap<PartKey, f32>,
@@ -786,6 +794,8 @@ pub struct Prep {
     /// it takes to know which draws can be ([`indexed`]).
     pub indexed: bool,
     pub model_boxes: HashMap<MeshKey, indexed::JointBoxes>,
+    /// This picture's poses, by [`Joints::id`].
+    pub pose_bounds: HashMap<usize, indexed::PoseBounds>,
     pub stage_spheres: HashMap<MeshKey, Vec<[f32; 4]>>,
     pub textures: HashMap<u64, [u32; 2]>,
     /// Parallax relief depth of native textures that carry a height in
@@ -794,14 +804,25 @@ pub struct Prep {
     /// Textures that are natural ground (`sor_native::seams::GROUNDS` row),
     /// by the key they are drawn with; empty while its joins are left alone.
     pub grounds: HashMap<u64, u8>,
+    /// The modern sky's clouds by texture key, with what its shader takes as
+    /// `lc` and `lv` ([`sor_native::sky::params`]).
+    pub skies: HashMap<u64, (Mat4, Mat4)>,
+    /// Painted skies whose land is laid over the modern sky, by the key
+    /// they are drawn with: only that part of them shows
+    /// ([`sor_native::sky::land`]).
+    pub lands: HashMap<u64, Mat4>,
     /// Material shading (off: every draw exactly as before).
     pub materials: Materials,
     /// The draws the path tracer will draw its own light over: they take the
     /// plain texture (their depth and motion still count), no material
     /// shading or parallax search. Empty without path tracing.
     pub covered: sor_native::rt::game::Covered,
+    /// Nobody sees what the next `encode` draws (a game frame kept only for
+    /// the pictures between): what it uploads and remembers for the frames
+    /// to come is done as always, the draws themselves are left out.
+    pub unseen: bool,
     /// Textures (native keys) whose material maps the backend holds.
-    pub material_maps: std::collections::HashSet<u64>,
+    pub material_maps: sor_fast::HashSet<u64>,
     /// How hurt each character is, by model instance (`NativeFrame::blood`),
     /// for blood on skin.
     pub blood: HashMap<u32, f32>,
@@ -847,6 +868,14 @@ impl Prep {
         }
     }
 
+    /// As [`Self::note_model`], for a mesh made ready beforehand.
+    pub fn note_made(&mut self, key: MeshKey, m: &MadeMesh) {
+        self.model_tris.insert(key, (m.data.tri_count, m.data.tri_count_cont));
+        if self.indexed && indexed::on() {
+            self.model_boxes.insert(key, m.boxes.clone());
+        }
+    }
+
     /// A level mesh was uploaded under `key`.
     pub fn note_stage(&mut self, key: MeshKey, d: StageMeshData) {
         self.stage_ranges.insert(key, d.ranges);
@@ -866,6 +895,7 @@ impl Prep {
     pub fn begin_frame(&mut self, jitter: [f32; 2], camera_cut: bool) {
         self.jitter = jitter;
         self.camera_back = None;
+        self.pose_bounds.clear();
         if camera_cut {
             self.history.clear();
         }
@@ -873,7 +903,7 @@ impl Prep {
 
     /// The pose `part` had one tick before the in-between frame being
     /// drawn (see [`Self::replay_begin`]).
-    pub fn set_motion_prev(&mut self, part: PartKey, joints: Vec<Mat4>, ws: Mat4) {
+    pub fn set_motion_prev(&mut self, part: PartKey, joints: impl Into<Joints>, ws: Mat4) {
         if let Some(m) = self.replay_prev.as_mut() {
             m.insert(part, (joints.into(), ws));
         }
@@ -924,14 +954,14 @@ impl Prep {
     /// joints; `prev` are the tick before's (same count), drawn `t` of
     /// the way between them, and `ws` is its matrix one tick before the
     /// moment drawn (as [`Self::set_motion_prev`] takes it).
-    pub fn set_motion_from(&mut self, part: PartKey, prev: std::sync::Arc<[Mat4]>, ws: Mat4, t: f32) {
+    pub fn set_motion_from(&mut self, part: PartKey, prev: Joints, ws: Mat4, t: f32) {
         if let Some(m) = self.replay_prev.as_mut() {
             m.insert(part, (prev, ws));
             self.replay_lerp.insert(part, t);
         }
     }
 
-    fn prev_of(&self, part: &PartKey) -> Option<&(std::sync::Arc<[Mat4]>, Mat4)> {
+    fn prev_of(&self, part: &PartKey) -> Option<&(Joints, Mat4)> {
         self.replay_prev.as_ref().unwrap_or(&self.history).get(part)
     }
 
@@ -940,12 +970,12 @@ impl Prep {
     /// to have stood still while the camera moved: with no motion at all it
     /// smeared for a frame, and a ray traced picture looked its light up in
     /// the wrong place. SOR_NEW_PART_MOTION=0 = that.
-    fn prev_or_camera(&self, part: &PartKey, joints: &[Mat4], ws: &Mat4) -> Option<(std::sync::Arc<[Mat4]>, Mat4)> {
+    fn prev_or_camera(&self, part: &PartKey, joints: &Joints, ws: &Mat4) -> Option<(Joints, Mat4)> {
         if let Some((j, w)) = self.prev_of(part) {
-            return Some((std::sync::Arc::clone(j), *w));
+            return Some((j.clone(), *w));
         }
         let back = self.camera_back.flatten()?;
-        Some((std::sync::Arc::from(joints), mul_wide(ws, &back)))
+        Some((joints.clone(), mul_wide(ws, &back)))
     }
 
     /// Finds [`Self::camera_back`] from the first part of `items` that was
@@ -1064,7 +1094,10 @@ impl Prep {
             Ok(x) => x,
             Err(why) => return skip(&mut self.stats, why),
         };
-        let prev = self.prev_or_camera(&d.part, &d.joints, &d.camera.ws);
+        // Only for motion vectors (and the poses blended on the GPU): a
+        // target without them has every vertex worked out once, not twice.
+        let blend = self.replay_lerp.get(&d.part).copied();
+        let prev = if self.motion || blend.is_some() { self.prev_or_camera(&d.part, &d.joints, &d.camera.ws) } else { None };
         let mut params = ModelParams {
             wc: d.camera.wc,
             ws: d.camera.ws,
@@ -1128,9 +1161,9 @@ impl Prep {
             *self.stats.skipped.entry("material shading (drawn)").or_default() += 1;
         }
         self.stats.triangles += tri_count as u64;
-        let jlerp = self.replay_lerp.get(&d.part).copied().filter(|_| prev_joints.as_ref().is_some_and(|p| p.len() == d.joints.len()));
-        let joints: std::sync::Arc<[Mat4]> = std::sync::Arc::from(&d.joints[..]);
-        self.current.insert(d.part, (std::sync::Arc::clone(&joints), d.camera.ws));
+        let jlerp = blend.filter(|_| prev_joints.as_ref().is_some_and(|p| p.len() == d.joints.len()));
+        let joints = d.joints.clone();
+        self.current.insert(d.part, (joints.clone(), d.camera.ws));
         if covered_left_out() && self.covers(d.part, d.mesh, 0, m) {
             return;
         }
@@ -1177,7 +1210,7 @@ impl Prep {
         if ranges.len() != d.groups.len() {
             return skip(&mut self.stats, "stage mesh groups differ from the draw's");
         }
-        let prev = self.prev_or_camera(&d.part, &[], &d.camera.ws).map(|p| p.1);
+        let prev = if self.motion { self.prev_or_camera(&d.part, &Joints::none(), &d.camera.ws).map(|p| p.1) } else { None };
         // All groups or none, as the wgpu backend does.
         let mut recs = Vec::new();
         for (g, (m, &(first, count))) in d.groups.iter().zip(ranges).enumerate() {
@@ -1198,15 +1231,17 @@ impl Prep {
                 Ok(x) => x,
                 Err(why) => return skip(&mut self.stats, why),
             };
+            let sky = if let Tex::Native(k) = tex { self.skies.get(&k) } else { None };
+            let land = if let Tex::Native(k) = tex { self.lands.get(&k).filter(|_| m.blend == Blend::Alpha) } else { None };
             let params = StageParams {
                 wc: d.camera.wc,
                 ws: d.camera.ws,
-                lc: d.lights.lc,
-                lv: d.lights.lv,
+                lc: sky.map(|s| s.0).or(land.copied()).unwrap_or(d.lights.lc),
+                lv: sky.map_or(d.lights.lv, |s| s.1),
                 offset_size: [d.camera.offset[0], d.camera.offset[1], t.gs_size[0], t.gs_size[1]],
                 misc: [d.alpha as f32, depth_scale(t.zpsm), m.alpha_param(), d.camera.fog_scale],
                 flags: [
-                    stage_back_face(d.program) as u32 | (stage_lit(d.program) as u32) << 1 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (self.relit_now() as u32) << 6 | self.ground_flags(m, overlay),
+                    stage_back_face(d.program) as u32 | ((stage_lit(d.program) && sky.is_none() && land.is_none()) as u32) << 1 | (sky.is_some() as u32) << 12 | (land.is_some() as u32) << 13 | (d.clip as u32) << 2 | sor_native::items::stage_light_tag_bit() | (band as u32) << 4 | (sor_native::reference::stage_mirror(d.program) as u32) << 5 | (self.relit_now() as u32) << 6 | self.ground_flags(m, overlay),
                     textured as u32,
                     m.tfx as u32,
                     m.tcc as u32,
@@ -1264,7 +1299,7 @@ impl Prep {
                 self.stats.triangles += *count as u64;
             }
         }
-        self.current.insert(d.part, (std::sync::Arc::from(&[][..]), d.camera.ws));
+        self.current.insert(d.part, (Joints::none(), d.camera.ws));
         out.extend(recs);
     }
 }
@@ -1388,6 +1423,23 @@ mod tests {
 }
 
 #[cfg(test)]
+mod made_mesh_tests {
+    use super::*;
+    use sor_native::items::ModelVertex;
+
+    /// [`ModelMeshData::tris_cont`] is `None`, and `upload_made_mesh` leaves the second index buffer out: only right
+    /// while both strips are the same list.
+    #[test]
+    fn both_strips_are_one_list() {
+        for n in [0usize, 1, 2, 3, 24, 100] {
+            let vertices = (0..n).map(|i| ModelVertex { h: if i % 7 == 3 { 1 << 11 } else { 0 }, ..Default::default() }).collect();
+            let m = ModelMesh { vertices, batches: vec![n as u32], ..Default::default() };
+            assert_eq!(strip_indices(&m), sor_native::reference::strip_indices_continuous(&m), "{n} vertices");
+        }
+    }
+}
+
+#[cfg(test)]
 mod meshlet_tests {
     use super::*;
 
@@ -1419,4 +1471,50 @@ pub fn dx12_pipelines_made() -> (u64, u64) {
     return rhi_dx12::pso_cache::made();
     #[cfg(not(windows))]
     (0, 0)
+}
+
+#[cfg(test)]
+mod weld_tests {
+    use super::*;
+    use sor_native::items::ModelVertex;
+
+    #[test]
+    fn a_welded_mesh_draws_the_same_corners() {
+        // Three corners per triangle, as the detailed models have them.
+        let vertices: Vec<ModelVertex> = (0..300u32)
+            .map(|i| ModelVertex { pos: [(i * 7 % 40) as f32, 0.0, 1.0], uv: [(i * 7 % 40) as u16, 3], h: 31 | (i & 1) << 10 | if i % 3 < 2 { 0x800 } else { 0 }, ..Default::default() })
+            .collect();
+        let m = ModelMesh { vertices, batches: vec![300] };
+        let (a, b) = (mesh_data(&m, false), mesh_data(&m, true));
+        assert_eq!((a.tri_count, a.tri_count_cont), (b.tri_count, b.tri_count_cont));
+        assert!(b.verts.len() * 3 < a.verts.len());
+        let corners = |d: &ModelMeshData| -> Vec<Vec<u32>> {
+            let v: &[[u32; 12]] = bytemuck::cast_slice(&d.verts);
+            let t: &[u32] = bytemuck::cast_slice(&d.tris);
+            t[..d.tri_count as usize * 3].iter().map(|&i| v[i as usize].iter().enumerate().map(|(k, w)| if k == 9 { w & 0x7ff } else { *w }).collect()).collect()
+        };
+        assert_eq!(corners(&a), corners(&b));
+    }
+
+    /// `cargo test --release -p sor-native-rhi weld_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn weld_bench() {
+        // A wave of fighters: 43 meshes, 367,000 corners, one in four new.
+        let meshes: Vec<ModelMesh> = (0..43u32)
+            .map(|k| {
+                let vertices = (0..8535u32)
+                    .map(|i| ModelVertex { pos: [((i / 3 / 2 + i % 3 * 17) % 2100) as f32, k as f32, 0.5], h: if i % 3 < 2 { 0x800 } else { 0 }, ..Default::default() })
+                    .collect();
+                ModelMesh { vertices, batches: vec![] }
+            })
+            .collect();
+        for _ in 0..4 {
+            for w in [false, true] {
+                let t = std::time::Instant::now();
+                let b: usize = meshes.iter().map(|m| mesh_data(m, w).verts.len()).sum();
+                println!("weld {w}: {:?}, {} KB", t.elapsed(), b / 1024);
+            }
+        }
+    }
 }

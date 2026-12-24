@@ -67,6 +67,13 @@ struct SpRes {
     p: f32,
 }
 
+// The reservoir as next frame reads it (all zero: none).
+struct SpKeep {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+}
+
 fn sp_add(r: ptr<function, SpRes>, pos: vec3<f32>, n: vec3<f32>, lo: vec3<f32>, w: f32, m: f32, p: f32) {
     let ww = select(0.0, w, w > 0.0 && pt_finite(w));
     (*r).w_sum += ww;
@@ -137,7 +144,8 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
     var hit_dist = 0.0;
     let reuse = pt_flag(PT_SPEC_REUSE) && s.rough >= 0.1 && s.rough <= pt.reuse.w;
     var res = SpRes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0, 0.0);
-    if reuse {
+    var keep = SpKeep(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    if s.rough <= pt.reuse.w {
         let r = clamp(s.rough, PBR_MIN_ROUGHNESS, 1.0);
         let a = r * r;
         let n_dot_v = max(abs(dot(s.n, s.v)), 1e-4);
@@ -146,7 +154,8 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // (`last.p` 0: it holds no path).
         var last = SpRes(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0, 0.0);
         var last_m = 0.0;
-        if pt.counts2.w == 0u {
+        var paths = max(pt.counts2.x, 1u);
+        if reuse && pt.counts2.w == 0u {
             let mv = textureLoad(s_motion, p, 0).xy;
             let pp = vec2<i32>(floor(pt_prev_pixel(p, mv)));
             if pt_in_bounds(pp) {
@@ -178,7 +187,16 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
         }
-        let paths = select(max(pt.counts2.x, 1u), 0u, spec_keeps(p, s, origin, last, last_m));
+        if reuse {
+            if spec_keeps(p, s, origin, last, last_m) {
+                paths = 0u;
+            }
+        }
+        // Mirrors (added up) and glossy surfaces (through the reservoir) side
+        // by side trace together, from the one path here.
+        var sum = vec3<f32>(0.0);
+        var dist = 0.0;
+        var dist_n = 0.0;
         for (var k = 0u; k < paths; k += 1u) {
             let dir = rt_ggx_reflect(s.n, s.v, a, pt_blue2());
             let n_dot_l = dot(s.n, dir);
@@ -192,61 +210,41 @@ fn spec_main(@builtin(global_invocation_id) id: vec3<u32>) {
             // f cos / pdf of the visible-normal sampling = F G2 / G1.
             let weight = f * clamp(g2 / max(smith_g1(n_dot_v, a), 1e-4), 0.0, 1.0);
             let path = pt_trace_path(origin, dir);
-            let p_hat = rt_luma(path.lo * spec_f_cos(s, dir, a, n_dot_v));
-            sp_add(&res, path.pos, path.n, path.lo, rt_luma(path.lo * weight), 1.0, p_hat);
-        }
-        if last_m > 0.0 {
-            sp_add(&res, last.pos, last.n, last.lo, last.w_sum, last_m, last.p);
-        }
-        var w = 0.0;
-        if res.m > 0.0 && res.p > 0.0 {
-            w = res.w_sum / (res.m * res.p);
-            w = select(0.0, w, pt_finite(w));
-        }
-        let d = res.pos - s.pos;
-        let dl = length(d);
-        hit_dist = select(0.0, dl, res.w_sum > 0.0);
-        if w > 0.0 && dl > 1e-3 {
-            ind = (res.lo * spec_f_cos(s, d / dl, a, n_dot_v) * w) / max(sa, vec3<f32>(1e-3));
-        }
-        textureStore(sp_out_a, p, vec4<f32>(res.pos, w));
-        textureStore(sp_out_b, p, vec4<f32>(res.lo, res.m));
-        textureStore(sp_out_c, p, vec4<f32>(res.n, res.p));
-    } else {
-        textureStore(sp_out_a, p, vec4<f32>(0.0));
-        textureStore(sp_out_b, p, vec4<f32>(0.0));
-        textureStore(sp_out_c, p, vec4<f32>(0.0));
-    }
-    if reuse {
-    } else if s.rough <= pt.reuse.w {
-        let r = clamp(s.rough, PBR_MIN_ROUGHNESS, 1.0);
-        let a = r * r;
-        let n_dot_v = max(abs(dot(s.n, s.v)), 1e-4);
-        let origin = s.pos + s.n * ray_bias(s.pos);
-        let paths = max(pt.counts2.x, 1u);
-        var sum = vec3<f32>(0.0);
-        var dist = 0.0;
-        var dist_n = 0.0;
-        for (var k = 0u; k < paths; k += 1u) {
-            let dir = rt_ggx_reflect(s.n, s.v, a, pt_blue2());
-            let n_dot_l = dot(s.n, dir);
-            if n_dot_l <= 1e-4 {
-                continue;
+            if reuse {
+                let p_hat = rt_luma(path.lo * spec_f_cos(s, dir, a, n_dot_v));
+                sp_add(&res, path.pos, path.n, path.lo, rt_luma(path.lo * weight), 1.0, p_hat);
+            } else {
+                sum += path.lo * weight;
+                dist += length(path.pos - origin);
+                dist_n += 1.0;
             }
-            let h = normalize(s.v + dir);
-            let f = pbr_f_schlick(s.f0, clamp(dot(s.v, h), 0.0, 1.0));
-            let g2 = pbr_v_smith(n_dot_l, n_dot_v, a) * 4.0 * n_dot_l * n_dot_v;
-            let weight = f * clamp(g2 / max(smith_g1(n_dot_v, a), 1e-4), 0.0, 1.0);
-            let path = pt_trace_path(origin, dir);
-            sum += path.lo * weight;
-            dist += length(path.pos - origin);
-            dist_n += 1.0;
         }
-        hit_dist = select(0.0, dist / max(dist_n, 1.0), dist_n > 0.0);
-        ind = (sum / f32(paths)) / max(sa, vec3<f32>(1e-3));
+        if reuse {
+            if last_m > 0.0 {
+                sp_add(&res, last.pos, last.n, last.lo, last.w_sum, last_m, last.p);
+            }
+            var w = 0.0;
+            if res.m > 0.0 && res.p > 0.0 {
+                w = res.w_sum / (res.m * res.p);
+                w = select(0.0, w, pt_finite(w));
+            }
+            let d = res.pos - s.pos;
+            let dl = length(d);
+            hit_dist = select(0.0, dl, res.w_sum > 0.0);
+            if w > 0.0 && dl > 1e-3 {
+                ind = (res.lo * spec_f_cos(s, d / dl, a, n_dot_v) * w) / max(sa, vec3<f32>(1e-3));
+            }
+            keep = SpKeep(vec4<f32>(res.pos, w), vec4<f32>(res.lo, res.m), vec4<f32>(res.n, res.p));
+        } else {
+            hit_dist = select(0.0, dist / max(dist_n, 1.0), dist_n > 0.0);
+            ind = (sum / f32(paths)) / max(sa, vec3<f32>(1e-3));
+        }
     } else {
         ind = textureLoad(gi_irr, p, 0).rgb;
     }
+    textureStore(sp_out_a, p, keep.a);
+    textureStore(sp_out_b, p, keep.b);
+    textureStore(sp_out_c, p, keep.c);
     let spec = pt_clamp_luma(textureLoad(sig_s, p, 0).rgb + pt_clamp_luma(ind, pt.misc.x * 4.0), pt.misc.x * 16.0);
     let diff = textureLoad(diff_illum, p, 0).rgb;
     textureStore(out_spec_illum, p, vec4<f32>(spec, 1.0));

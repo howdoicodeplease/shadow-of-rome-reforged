@@ -22,7 +22,7 @@
 //! the WGSL is tested against (`tests/pbr_gpu.rs`), in the same way
 //! [`crate::reference`] specifies the VU1 maths.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use serde::{Deserialize, Serialize};
 

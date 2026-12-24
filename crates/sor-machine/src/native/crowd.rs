@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sor_native::crowd::{self as cr, Assets, Card, Mood, Rig};
-use sor_native::items::{Blend, DepthTest, Filter, Mat4, Material, MeshKey, ModelDraw, ModelProgram, PartKey, StageMesh, TexFunc, TexRef};
+use sor_native::items::{Blend, DepthTest, Filter, Joints, Mat4, Material, MeshKey, ModelDraw, ModelProgram, PartKey, StageMesh, TexFunc, TexRef};
 use sor_native::{Item, NativeFrame};
 use sor_native::frame::mesh_forget;
 
@@ -239,22 +239,16 @@ fn pose_card(ready: &Ready, show: &Show, s: &Seen, picks: &[usize]) -> Vec<Mat4>
 /// One card's joints this frame: posed anew, or its last pose again.
 enum Todo {
     Pose(Seen, Vec<usize>),
-    Copy(Arc<Vec<Mat4>>),
-}
-
-/// A card's joints: the frame's own and the ones kept for the next frame.
-struct Posed {
-    joints: Vec<Mat4>,
-    keep: Arc<Vec<Mat4>>,
+    Copy(Joints),
 }
 
 impl Todo {
-    fn run(&self, ready: &Ready, show: &Show) -> Posed {
-        let keep = match self {
-            Todo::Pose(s, picks) => Arc::new(pose_card(ready, show, s, picks)),
-            Todo::Copy(last) => Arc::clone(last),
-        };
-        Posed { joints: (*keep).clone(), keep }
+    /// The card's joints, shared with the ones kept for the next frame.
+    fn run(&self, ready: &Ready, show: &Show) -> Joints {
+        match self {
+            Todo::Pose(s, picks) => pose_card(ready, show, s, picks).into(),
+            Todo::Copy(last) => last.clone(),
+        }
     }
 }
 
@@ -341,7 +335,7 @@ fn mesh_slot(k: MeshKey) -> u64 {
 struct CardMesh {
     key: MeshKey,
     picks: Vec<usize>,
-    joints: Arc<Vec<Mat4>>,
+    joints: Joints,
 }
 
 /// Frames a card mesh key rests before it is used again. The renderer
@@ -965,7 +959,7 @@ impl CrowdPass {
             .map(|(si, range, fresh)| {
                 let (s, picks) = (seen[*si], &picks[range.clone()]);
                 match self.card_meshes.get(&(s.mesh, s.first)) {
-                    Some(c) if !*fresh && c.picks == picks && !c.joints.is_empty() => Todo::Copy(Arc::clone(&c.joints)),
+                    Some(c) if !*fresh && c.picks == picks && !c.joints.is_empty() => Todo::Copy(c.joints.clone()),
                     _ => Todo::Pose(s, picks.to_vec()),
                 }
             })
@@ -973,7 +967,7 @@ impl CrowdPass {
         // Posing (hundreds of people): a few cards at a time, shared with
         // the persistent workers (no thread starts a frame).
         let show = Show { centre, roar, t };
-        let posed: Vec<Option<Posed>> = if todo.len() < tune::SHARE || !sor_native::pool::on() {
+        let posed: Vec<Option<Joints>> = if todo.len() < tune::SHARE || !sor_native::pool::on() {
             todo.iter().map(|c| Some(c.run(&ready, &show))).collect()
         } else {
             let n = todo.len();
@@ -1009,7 +1003,7 @@ impl CrowdPass {
                 self.card_meshes.values().map(|c| c.key).collect()
             };
             let (next, free, gone) = (&mut self.next_card, &mut self.free_keys, &mut self.gone);
-            let cm = self.card_meshes.entry(id).or_insert_with(|| CardMesh { key: card_key(next, free, now, &live), picks: Vec::new(), joints: Arc::default() });
+            let cm = self.card_meshes.entry(id).or_insert_with(|| CardMesh { key: card_key(next, free, now, &live), picks: Vec::new(), joints: Joints::none() });
             let send = if cm.picks != picks {
                 // Never replace a mesh under a key in use: a new key.
                 if !cm.picks.is_empty() {
@@ -1019,7 +1013,7 @@ impl CrowdPass {
                 // A reused key may still be marked from its last card.
                 self.card_sent.remove(&cm.key);
                 cm.picks = picks.to_vec();
-                cm.joints = Arc::default();
+                cm.joints = Joints::none();
                 true
             } else {
                 // Not sent yet (a later frame of the first send), or again
@@ -1036,7 +1030,7 @@ impl CrowdPass {
                 }
             }
             let Some(posed) = posed else { continue };
-            cm.joints = posed.keep;
+            cm.joints = posed.clone();
             if warming {
                 continue;
             }
@@ -1048,7 +1042,7 @@ impl CrowdPass {
                 part: PartKey { instance: cm.key.addr, part: 0 },
                 mesh: cm.key,
                 program: ModelProgram::Base,
-                joints: posed.joints.into(),
+                joints: posed,
                 camera: rd.camera,
                 lights,
                 alpha: alpha.unwrap_or(rd.alpha),

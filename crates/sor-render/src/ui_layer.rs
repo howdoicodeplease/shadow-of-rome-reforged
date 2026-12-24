@@ -28,7 +28,7 @@
 //! scene only. The one visible difference is that the PS2's motion blur no
 //! longer drags a faint copy of the previous frame's HUD across the scene.
 
-use std::collections::{HashMap, HashSet};
+use sor_fast::{HashMap, HashSet};
 
 use sor_gs::draw::{Command, Draw, DrawState};
 
@@ -40,6 +40,30 @@ pub(crate) struct Layer {
     pub view: gpu::TextureView,
     /// Frame it was started in.
     pub frame: u64,
+    /// Layer pixels per pixel of the target it belongs to: above 1 while an
+    /// upscaler is on, when the scene is drawn smaller than the screen but
+    /// the HUD at the screen's size (`Renderer::hud_up`).
+    pub up: [f32; 2],
+}
+
+/// The size of a layer with `up` pixels per pixel of a target of `size`.
+pub(crate) fn scaled(size: gpu::Extent3d, up: [f32; 2]) -> gpu::Extent3d {
+    if up == [1.0, 1.0] {
+        return size;
+    }
+    gpu::Extent3d {
+        width: (size.width as f32 * up[0]).round() as u32,
+        height: (size.height as f32 * up[1]).round() as u32,
+        depth_or_array_layers: 1,
+    }
+}
+
+impl Layer {
+    /// Whether it lies over a target of `size` pixel for pixel (at its own
+    /// scale).
+    pub fn fits(&self, size: gpu::Extent3d) -> bool {
+        self.tex.size() == scaled(size, self.up)
+    }
 }
 
 pub(crate) struct UiLayers {
@@ -215,8 +239,8 @@ impl UiLayers {
         UiLayers {
             fold_max,
             fold_min,
-            on: std::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "1" || v == "scene"),
-            hide: std::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "scene"),
+            on: sor_fast::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "1" || v == "scene"),
+            hide: sor_fast::env::var("SOR_UI_LAYER").is_ok_and(|v| v == "scene"),
             route: false,
             lines: None,
             stopped: None,
@@ -232,6 +256,11 @@ impl UiLayers {
         }
     }
 
+    /// The layers kept, and the spare one.
+    pub fn live_views(&self) -> impl Iterator<Item = &gpu::TextureView> {
+        self.layers.values().chain(self.spare.as_ref()).map(|l| &l.view)
+    }
+
     /// Drops every layer (a rescale, or the layer turned off).
     pub fn clear(&mut self) {
         self.layers.clear();
@@ -239,7 +268,7 @@ impl UiLayers {
         self.route = false;
     }
 
-    /// A layer of `size` for target `key`, started (cleared) if it was not
+    /// A layer of `size` (`up` pixels per target pixel) for target `key`, started (cleared) if it was not
     /// already in `frame`. A layer started earlier in the frame keeps its
     /// contents, copied over if the target grew.
     pub fn begin(
@@ -248,12 +277,13 @@ impl UiLayers {
         enc: &mut gpu::CommandEncoder,
         key: u32,
         size: gpu::Extent3d,
+        up: [f32; 2],
         frame: u64,
     ) {
         let old = self.layers.remove(&key);
         let keep = old.as_ref().is_some_and(|l| l.frame == frame);
         if let (true, Some(l)) = (keep, &old) {
-            if l.tex.size() == size {
+            if l.tex.size() == size && l.up == up {
                 self.layers.insert(key, old.unwrap());
                 return;
             }
@@ -278,7 +308,7 @@ impl UiLayers {
                     texture_binding_view_dimension: None,
                 });
                 let view = tex.create_view(&Default::default());
-                Layer { tex, view, frame }
+                Layer { tex, view, frame, up }
             }
         };
         {
@@ -311,7 +341,7 @@ impl UiLayers {
                 },
             );
         }
-        self.layers.insert(key, Layer { frame, ..l });
+        self.layers.insert(key, Layer { frame, up, ..l });
     }
 
     /// Takes target `key`'s layer away (its picture is being redrawn).
@@ -323,13 +353,15 @@ impl UiLayers {
 
     /// Draws target `key`'s layer into the scene (`view`) and drops it.
     /// `bounds`: the HUD renderer's floor and ceiling for the layer
-    /// (`sor_ui`), applied after it.
+    /// (`sor_ui`), applied after it. `small`: the layer at the target's
+    /// size, for one of another size.
     pub fn fold(
         &mut self,
         device: &gpu::Device,
         enc: &mut gpu::CommandEncoder,
         key: u32,
         view: &gpu::TextureView,
+        small: Option<gpu::TextureView>,
         bounds: Option<(gpu::TextureView, gpu::TextureView)>,
     ) {
         let Some(l) = self.layers.remove(&key) else {
@@ -342,7 +374,7 @@ impl UiLayers {
                 entries: &[gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(v) }],
             })
         };
-        let bind = bind_of(&l.view);
+        let bind = bind_of(small.as_ref().unwrap_or(&l.view));
         let bounds = bounds.map(|(m, c)| (bind_of(&m), bind_of(&c)));
         {
             let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
@@ -394,6 +426,11 @@ impl UiLayers {
             }
         }
         self.spare = pool.pop();
+    }
+
+    /// Layer pixels per target pixel of `key`'s layer (1 without one).
+    pub fn up(&self, key: u32) -> [f32; 2] {
+        self.layers.get(&key).filter(|_| !self.hide).map_or([1.0, 1.0], |l| l.up)
     }
 
     /// The layer's view for target `key`, or the one that changes nothing.

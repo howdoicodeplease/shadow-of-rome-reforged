@@ -75,10 +75,13 @@ use std::sync::{Arc, Mutex};
 
 use sor_sim::guest::Guest;
 
+use sor_native::items::Mat4;
+
 use crate::hooks::{Call, CallHook, HookCx};
 
 /// `classHIT_MAN::hit_check(this)`: every queued work against the others.
 pub const HIT_CHECK: u32 = 0x0017_2af0;
+use crate::coop::PLAYER_MOVE;
 /// `classHIT_MAN::hit_check_main(this, pQue_main, pQue_sub)`: one pair.
 pub const HIT_CHECK_MAIN: u32 = 0x0017_2550;
 /// `classHIT_MAN::hit_entry(this, pHit)`: queues a `classHIT`'s live works.
@@ -170,6 +173,8 @@ pub struct Input {
 
 #[derive(Default)]
 struct Shared {
+    /// An online game runs: the hands stay out of it (see `set_online`).
+    online: AtomicBool,
     sword: AtomicBool,
     props: AtomicBool,
     /// Hands only: the player's body hidden, the hands (and what they
@@ -191,6 +196,15 @@ struct Shared {
 pub struct Handle(Arc<Shared>);
 
 impl Handle {
+    /// Online: this PC's hands reach only this PC's copy of the game, so
+    /// the real blade, grabbed props and the hidden body would make the
+    /// games drift apart. The sword is swung by gesture (a button) then.
+    pub fn set_online(&self, on: bool) {
+        self.0.online.store(on, Ordering::Relaxed);
+    }
+    fn offline(&self) -> bool {
+        !self.0.online.load(Ordering::Relaxed)
+    }
     pub fn set_sword(&self, on: bool) {
         self.0.sword.store(on, Ordering::Relaxed);
     }
@@ -198,17 +212,17 @@ impl Handle {
         self.0.props.store(on, Ordering::Relaxed);
     }
     pub fn sword(&self) -> bool {
-        self.0.sword.load(Ordering::Relaxed)
+        self.offline() && self.0.sword.load(Ordering::Relaxed)
     }
     pub fn props(&self) -> bool {
-        self.0.props.load(Ordering::Relaxed)
+        self.offline() && self.0.props.load(Ordering::Relaxed)
     }
     /// Hands only (body hidden) or the full body with arms that reach.
     pub fn set_hands_only(&self, on: bool) {
         self.0.hands_only.store(on, Ordering::Relaxed);
     }
     pub fn hands_only(&self) -> bool {
-        self.0.hands_only.load(Ordering::Relaxed)
+        self.offline() && self.0.hands_only.load(Ordering::Relaxed)
     }
     /// Turns the drawn sword about its blade (degrees), in case the
     /// controller's grip and the gladius's flat disagree on a headset.
@@ -220,6 +234,10 @@ impl Handle {
         let mut g = self.0.input.lock().unwrap_or_else(|e| e.into_inner());
         g.0 += 1;
         g.1 = input;
+    }
+    /// Counts the feeds: another number means newer hands.
+    pub fn fed(&self) -> u64 {
+        self.0.input.lock().unwrap_or_else(|e| e.into_inner()).0
     }
     /// Blows the real blade has landed (for a buzz on each).
     pub fn hits(&self) -> u32 {
@@ -634,6 +652,17 @@ struct PhysHook {
     /// the weapon on it, by a sphere round the hips, which a first-person
     /// eye is inside of or above, so the hands in front would not draw.
     widened: Option<(u32, u32)>,
+    /// While a trial runs ([`crate::live`]): what it changes, from before.
+    trial: Option<Box<Kept>>,
+    /// In a trial: the props are still where the step left them.
+    ahead: bool,
+}
+
+/// See [`PhysHook::trial`].
+struct Kept {
+    input: Option<Input>,
+    widened: Option<(u32, u32)>,
+    flying: Vec<Flying>,
 }
 
 /// Installs the hook (it does nothing without hand poses).
@@ -657,6 +686,8 @@ pub fn install(m: &mut crate::Machine, sh: Handle) {
         grip_was: [0.0; 2],
         turn: None,
         widened: None,
+        trial: None,
+        ahead: false,
     }));
 }
 
@@ -666,6 +697,13 @@ fn player(g: &mut dyn Guest) -> Option<u32> {
         return None;
     }
     Some(pl)
+}
+
+/// A prop's place (`DIR_MAT` and `POS`) as one matrix.
+fn prop_mat(g: &mut dyn Guest, obj: u32) -> Mat4 {
+    let row = |v: V3, w: f32| [v[0], v[1], v[2], w];
+    let r = [0, 16, 32].map(|i| row(read_v3(g, obj + DIR_MAT + i), 0.0));
+    [r[0], r[1], r[2], row(read_v3(g, obj + POS), 1.0)]
 }
 
 fn joint(g: &mut dyn Guest, pl: u32, j: u32) -> Option<V3> {
@@ -690,7 +728,7 @@ fn agrippa(g: &mut dyn Guest, pl: u32) -> bool {
 
 impl PhysHook {
     fn log(&self, s: String) {
-        if self.sh.0.log_on.load(Ordering::Relaxed) {
+        if self.trial.is_none() && self.sh.0.log_on.load(Ordering::Relaxed) {
             self.sh.0.log.lock().unwrap_or_else(|e| e.into_inner()).push(s);
         }
     }
@@ -705,7 +743,7 @@ impl PhysHook {
         } else {
             self.stale = self.stale.saturating_add(1);
         }
-        if self.stale >= STALE {
+        if self.stale >= STALE || !self.sh.offline() {
             self.input = None;
         }
     }
@@ -1057,6 +1095,29 @@ impl PhysHook {
         out
     }
 
+    /// The props in the hands and in the air, and where each is.
+    fn props_at(&self, g: &mut dyn Guest) -> Vec<(u32, Mat4)> {
+        let objs = self.held.iter().flatten().map(|h| h.obj).chain(self.flying.iter().map(|f| f.obj));
+        objs.map(|o| (o, prop_mat(g, o))).collect()
+    }
+
+    /// `props_step`, noting where it takes the props. The game drew them
+    /// earlier in this step, where the last one left them.
+    fn props_moved(&mut self, cx: &mut HookCx<'_>) {
+        let mut was = self.props_at(cx.guest());
+        self.props_step(cx);
+        let now = self.props_at(cx.guest());
+        // One just taken was drawn where it lay.
+        let new: Vec<_> = now.into_iter().filter(|n| was.iter().all(|w| w.0 != n.0)).collect();
+        was.extend(new);
+        let g = cx.guest();
+        let moved: Vec<_> = was.into_iter().map(|(o, w)| (o, w, prop_mat(g, o))).collect();
+        cx.with_machine(|mut m| {
+            m.live_props = moved;
+            (m, ())
+        });
+    }
+
     fn props_step(&mut self, cx: &mut HookCx<'_>) {
         let inp = self.input.filter(|_| self.sh.props());
         let pl = player(cx.guest());
@@ -1138,7 +1199,11 @@ impl PhysHook {
             self.grip_was[side] = grip;
             self.sh.0.holding[side].store(self.held[side].is_some(), Ordering::Relaxed);
         }
-        // Thrown props.
+        self.fly(g, world, pl);
+    }
+
+    /// One tick of the thrown props' flight.
+    fn fly(&mut self, g: &mut dyn Guest, world: Option<World>, pl: Option<u32>) {
         let gravity = 9.8 * world.map_or(100.0, |w| w.units) / 3600.0;
         let ground = pl.map(|p| read_v3(g, p + POS)[1]).unwrap_or(0.0);
         let mut done = Vec::new();
@@ -1217,13 +1282,69 @@ fn slerp_ident(r: &M3, t: f32) -> M3 {
     }
 }
 
+impl PhysHook {
+    /// In a trial, before the players move: the props in the hands go where
+    /// the hands are by now, thrown ones fly on. Nothing is picked up, let
+    /// go or hit: that waits for the next step.
+    fn props_ahead(&mut self, cx: &mut HookCx<'_>) {
+        if self.held.iter().all(Option::is_none) && self.flying.is_empty() {
+            return;
+        }
+        let pl = player(cx.guest());
+        let world = match (self.input.filter(|_| self.sh.props()), pl) {
+            (Some(i), Some(p)) => self.world(cx, p, &i).map(|w| (w, i)),
+            _ => None,
+        };
+        let g = cx.guest();
+        if let Some((w, inp)) = world {
+            for side in 0..2 {
+                let (Some(h), Some(hand)) = (self.held[side], inp.hands[side]) else { continue };
+                if g.read_u32(h.obj + WEP_OWNER) != 0 || g.read_u8(h.obj) & 1 == 0 {
+                    continue;
+                }
+                let r = w.rot(hand.rot);
+                write_v3(g, h.obj + POS, add(w.point(hand.pos), vm(h.off, &r)));
+                Self::put_rot(g, h.obj, &m3_mul(&h.rot, &r));
+            }
+        }
+        self.fly(g, world.map(|w| w.0), pl);
+    }
+}
+
 impl CallHook for PhysHook {
     fn name(&self) -> &str {
         "vr physical"
     }
 
+    /// Arms, sword and props follow the hands at the headset's rate.
+    fn trial(&self) -> bool {
+        true
+    }
+
+    /// No hands, and nothing in them or in the air.
+    fn resting(&self) -> bool {
+        self.input.is_none() && self.held.iter().all(Option::is_none) && self.flying.is_empty() && self.widened.is_none()
+    }
+
+    fn trial_begin(&mut self) {
+        self.trial = Some(Box::new(Kept { input: self.input, widened: self.widened, flying: self.flying.clone() }));
+        // The newest hands, unless the last step had none (they went
+        // stale, and the step let everything go).
+        if self.input.is_some() {
+            if let (_, Some(i)) = *self.sh.0.input.lock().unwrap_or_else(|e| e.into_inner()) {
+                self.input = Some(i);
+            }
+        }
+    }
+
+    fn trial_end(&mut self) {
+        if let Some(k) = self.trial.take() {
+            (self.input, self.widened, self.flying) = (k.input, k.widened, k.flying);
+        }
+    }
+
     fn addrs(&self) -> Vec<u32> {
-        let mut v = vec![HIT_CHECK, HIT_CHECK_MAIN, UPDATE_MATRIX];
+        let mut v = vec![HIT_CHECK, HIT_CHECK_MAIN, UPDATE_MATRIX, PLAYER_MOVE];
         v.extend_from_slice(&WEAPON_STATES);
         v
     }
@@ -1231,6 +1352,20 @@ impl CallHook for PhysHook {
     fn before(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         let a0 = call.int.first().copied().unwrap_or(0) as u32;
         match call.addr {
+            PLAYER_MOVE => {
+                if self.trial.is_some() {
+                    // Their places wait for the player's new one, below.
+                    let props: Vec<u32> = self.props_at(cx.guest()).into_iter().map(|p| p.0).collect();
+                    self.ahead = !props.is_empty();
+                    cx.with_machine(|mut m| {
+                        m.live_weapons.extend(props);
+                        (m, ())
+                    });
+                }
+            }
+            // (A whole step as a trial, in tests, hits nothing with the
+            // real blade.)
+            HIT_CHECK | HIT_CHECK_MAIN if self.trial.is_some() => {}
             HIT_CHECK => {
                 if let Some((model, r)) = self.widened.take() {
                     cx.guest().write_u32(model + CENTER_R, r);
@@ -1252,7 +1387,7 @@ impl CallHook for PhysHook {
                     _ => None,
                 };
                 *self.sh.0.world.lock().unwrap_or_else(|e| e.into_inner()) = w;
-                self.props_step(cx);
+                self.props_moved(cx);
                 self.sword_before_check(cx, a0);
             }
             HIT_CHECK_MAIN => {
@@ -1265,6 +1400,9 @@ impl CallHook for PhysHook {
             _ => {
                 // A prop in a hand or in the air: its own state is skipped.
                 if WEAPON_STATES.contains(&call.addr) && self.controlled(a0) {
+                    if self.trial.is_some() && std::mem::take(&mut self.ahead) {
+                        self.props_ahead(cx);
+                    }
                     call.ret = Some((0, sor_ps2::Ps2F32::ZERO));
                 }
             }
@@ -1273,6 +1411,8 @@ impl CallHook for PhysHook {
 
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
         match call.addr {
+            PLAYER_MOVE => {}
+            HIT_CHECK | HIT_CHECK_MAIN if self.trial.is_some() => {}
             HIT_CHECK => self.sword_after_check(cx),
             // The player's joints are posed: arms and hands go to the
             // controllers before anything draws or rides on them.

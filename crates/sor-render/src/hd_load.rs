@@ -12,7 +12,7 @@
 //!   the detailed one is ready (`SOR_HD_SYNC=1`: read on the render thread
 //!   as before).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -140,6 +140,23 @@ pub(crate) fn hd_sync() -> bool {
     *S.get_or_init(|| std::env::var("SOR_HD_SYNC").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `SOR_HD_MADE=0`: a detailed mesh is turned into the graphics card's
+/// layout and ray tracing's lists on the render thread (the old way).
+fn made_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("SOR_HD_MADE").as_deref() != Ok("0"))
+}
+
+/// A detailed mesh with the processor's part of its upload done on the
+/// worker that read it: 6 to 12 ms of the picture it arrived in before.
+pub(crate) struct HdMade {
+    /// The mesh it was made from (compared by address).
+    pub mesh: Arc<ModelMesh>,
+    pub rhi: sor_native_rhi::MadeMesh,
+    /// None: ray tracing was off when it was read.
+    pub rt: Option<sor_native::rt::game::PreparedModel>,
+}
+
 /// One mesh to read: the game's mesh under `key` (content hash `hash`) and
 /// the files a mod has for it.
 pub(crate) struct HdJob {
@@ -151,6 +168,10 @@ pub(crate) struct HdJob {
     pub hd: Option<PathBuf>,
     pub has_look: bool,
     pub look: Option<PathBuf>,
+    /// Detailed meshes are drawn (a look's is in any case), and ray
+    /// tracing wants them too: what [`HdMade`] is made for.
+    pub hd_on: bool,
+    pub rt_on: bool,
 }
 
 /// A finished [`HdJob`].
@@ -163,11 +184,31 @@ pub(crate) struct HdDone {
     pub hd: Option<Arc<ModelMesh>>,
     pub has_look: bool,
     pub look: Option<Arc<ModelMesh>>,
+    /// The one of the two that will be drawn, made ready.
+    pub made: Option<Arc<HdMade>>,
 }
 
 /// Decoded mesh files by path (None: unreadable or damaged), shared by the
 /// workers so a mesh sent again is not read again.
 type FileCache = Arc<Mutex<HashMap<PathBuf, Option<Arc<ModelMesh>>>>>;
+
+/// What was made of them, by the mesh's address (kept alive by `mesh`).
+type MadeCache = Arc<Mutex<HashMap<usize, Arc<HdMade>>>>;
+
+fn make(cache: &MadeCache, mesh: &Arc<ModelMesh>, rt_on: bool) -> Arc<HdMade> {
+    let at = Arc::as_ptr(mesh) as usize;
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = lock().get(&at).filter(|m| m.rt.is_some() || !rt_on) {
+        return Arc::clone(m);
+    }
+    let m = Arc::new(HdMade {
+        mesh: Arc::clone(mesh),
+        rhi: sor_native_rhi::make_mesh(mesh),
+        rt: rt_on.then(|| sor_native::rt::game::prepare_model_mesh(mesh)),
+    });
+    lock().insert(at, Arc::clone(&m));
+    m
+}
 
 fn read_mesh(cache: &FileCache, p: &PathBuf) -> Option<Arc<ModelMesh>> {
     if let Some(m) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(p) {
@@ -190,10 +231,12 @@ fn read_mesh(cache: &FileCache, p: &PathBuf) -> Option<Arc<ModelMesh>> {
     m
 }
 
-fn run(job: HdJob, cache: &FileCache) -> HdDone {
+fn run(job: HdJob, cache: &FileCache, made: &MadeCache) -> HdDone {
     let hd = job.hd.as_ref().and_then(|p| read_mesh(cache, p));
     let look = job.look.as_ref().and_then(|p| read_mesh(cache, p));
-    HdDone { key: job.key, ticket: job.ticket, hash: job.hash, looks: job.looks, game: job.game, hd, has_look: job.has_look, look }
+    let drawn = look.as_ref().or(hd.as_ref().filter(|_| job.hd_on)).filter(|_| made_on());
+    let made = drawn.map(|m| make(made, m, job.rt_on));
+    HdDone { made, key: job.key, ticket: job.ticket, hash: job.hash, looks: job.looks, game: job.game, hd, has_look: job.has_look, look }
 }
 
 /// Worker threads reading mesh files, plus which keys still wait for
@@ -210,6 +253,7 @@ pub(crate) struct HdLoader {
     inline: bool,
     inline_done: Vec<HdDone>,
     cache: FileCache,
+    made: MadeCache,
 }
 
 const HD_THREADS: usize = 2;
@@ -225,13 +269,13 @@ impl HdLoader {
         for i in 0..HD_THREADS {
             let jobs = Arc::clone(&jobs);
             let done = done_tx.clone();
-            let cache = Arc::clone(&self.cache);
+            let (cache, made) = (Arc::clone(&self.cache), Arc::clone(&self.made));
             let ok = std::thread::Builder::new()
                 .name(format!("detailed models {i}"))
                 .spawn(move || loop {
                     let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok(job) = job else { break };
-                    if done.send(run(job, &cache)).is_err() {
+                    if done.send(run(job, &cache, &made)).is_err() {
                         break;
                     }
                 })
@@ -253,7 +297,7 @@ impl HdLoader {
         let key = job.key;
         if self.inline {
             self.waiting.insert(key, job.ticket);
-            let d = run(job, &self.cache);
+            let d = run(job, &self.cache, &self.made);
             self.inline_done.push(d);
             return Ok(());
         }
@@ -283,26 +327,43 @@ impl HdLoader {
         self.waiting.contains_key(key)
     }
 
+    /// Lets go of the decoded meshes nothing uses any more.
+    pub(crate) fn trim(&mut self) {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.retain(|_, m| Arc::strong_count(m) > 1);
+        drop(made);
+        let mut files = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        files.retain(|_, m| m.as_ref().is_none_or(|m| Arc::strong_count(m) > 1));
+    }
+
+    /// Bytes of the decoded meshes and what was made of them (about: twice
+    /// the vertices for the graphics card's and ray tracing's copies).
+    pub(crate) fn bytes(&self) -> usize {
+        let one = |m: &ModelMesh| m.vertices.len() * std::mem::size_of::<sor_native::items::ModelVertex>();
+        let files: usize = self.cache.lock().unwrap_or_else(|e| e.into_inner()).values().flatten().map(|m| one(m)).sum();
+        files + self.made.lock().unwrap_or_else(|e| e.into_inner()).values().map(|m| 2 * one(&m.mesh)).sum::<usize>()
+    }
+
     /// Answers that arrived for keys still waiting for them.
     /// Meshes being read now.
     pub(crate) fn busy(&self) -> usize {
         self.waiting.len()
     }
 
-    pub(crate) fn finished(&mut self) -> Vec<HdDone> {
-        let mut all = std::mem::take(&mut self.inline_done);
-        if let Some(rx) = &self.rx {
-            all.extend(rx.try_iter());
-        }
-        all.retain(|d| {
+    /// The next one (the others stay for a later call).
+    pub(crate) fn next_finished(&mut self) -> Option<HdDone> {
+        loop {
+            let d = if self.inline_done.is_empty() { self.rx.as_ref()?.try_recv().ok()? } else { self.inline_done.remove(0) };
             if self.waiting.get(&d.key) == Some(&d.ticket) {
                 self.waiting.remove(&d.key);
-                true
-            } else {
-                false
+                return Some(d);
             }
-        });
-        all
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finished(&mut self) -> Vec<HdDone> {
+        std::iter::from_fn(|| self.next_finished()).collect()
     }
 
     #[cfg(test)]
@@ -360,7 +421,7 @@ mod tests {
     }
 
     fn job(k: MeshKey, hd: Option<PathBuf>) -> HdJob {
-        HdJob { key: k, ticket: 0, hash: 7, looks: 0, game: Arc::new(mesh(3)), hd, has_look: false, look: None }
+        HdJob { key: k, ticket: 0, hash: 7, looks: 0, game: Arc::new(mesh(3)), hd, has_look: false, look: None, hd_on: true, rt_on: true }
     }
 
     #[test]
@@ -384,6 +445,8 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].hd.as_ref().map(|m| m.vertices.len()), Some(12));
         assert_eq!(got[0].game.vertices.len(), 3);
+        let made = got[0].made.as_ref().expect("made on the worker");
+        assert!(made.rt.is_some() && Arc::ptr_eq(&made.mesh, got[0].hd.as_ref().unwrap()));
 
         let mut l = HdLoader::inline_for_tests();
         // Forgotten before the answer is taken: dropped.

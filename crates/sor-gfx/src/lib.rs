@@ -145,7 +145,13 @@ impl Frontend {
                     x.0 += t.elapsed().as_nanos() as u64;
                 }
                 let mut own: Option<((u64, u32), bool)> = None;
+                // Items left out of the capture whole: their marks go
+                // where they were, before the data that follows.
+                let mut skipped = self.native.skipped(p).into_iter().peekable();
                 for (at, out) in outs {
+                    while let Some((_, o)) = skipped.next_if(|s| s.0 <= at) {
+                        self.mark_skipped(o);
+                    }
                     let owned = self.native.vif_owner(p, at);
                     let t0 = self.gs_prof.is_some().then(std::time::Instant::now);
                     if let Some((o, true)) = owned {
@@ -207,6 +213,9 @@ impl Frontend {
                     }
                     self.gs.draws_enabled = true;
                 }
+                for (_, o) in skipped {
+                    self.mark_skipped(o);
+                }
             }
             Channel::Gif => {
                 if let Some(r) = self.recorder.as_mut() {
@@ -236,6 +245,16 @@ impl Frontend {
                 }
             }
             other => self.submit_one(other, &p.data),
+        }
+    }
+
+    /// The mark of an item the capture left out whole, the first time.
+    fn mark_skipped(&mut self, o: sor_native::ownership::Owner) {
+        if self.native.place(o) {
+            self.gs.mark_native(o.frame, o.anchor.0);
+            if let Some(t) = sor_native::declared::at_mark_textures(o.frame, o.anchor.0) {
+                self.gs.resolve_declared(&t.tex0s, t.own_sampler, t.env_tex, &t.regs, t.regs_before);
+            }
         }
     }
 

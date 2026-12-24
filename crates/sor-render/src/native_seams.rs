@@ -8,7 +8,8 @@
 //! render thread at once (tests).
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use sor_fast::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -173,7 +174,7 @@ impl Seams {
                 let t = std::time::Instant::now();
                 let (keys, parts): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
                 let made = seams::build(&parts);
-                if std::env::var_os("SOR_RENDER_STATS").is_some() {
+                if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
                     let v: usize = made.iter().map(|o| o.mesh.vertices.len()).sum();
                     eprintln!("ground joins: {} parts, {} with overlays, {} triangles, {:.0} ms", parts.len(), made.len(), v / 3, t.elapsed().as_secs_f32() * 1e3);
                 }
@@ -194,7 +195,7 @@ impl Seams {
 
     fn take(&mut self, (keys, made): Made) {
         self.queue.clear();
-        let mut kept = std::collections::HashSet::new();
+        let mut kept = sor_fast::HashSet::new();
         for o in made {
             let (part, h) = (keys[o.part], hash(&o));
             kept.insert(part);
@@ -202,13 +203,14 @@ impl Seams {
                 self.queue.push_back((part, o, h));
             }
         }
-        let over: Vec<MeshKey> = self.live.keys().filter(|k| !kept.contains(k)).copied().collect();
+        let over: Vec<MeshKey> = self.live.keys().filter(|k| !kept.contains(*k)).copied().collect();
         self.gone.extend(over.iter().filter_map(|k| self.live.remove(k)).map(|l| l.key));
     }
 }
 
 /// A group nothing is drawn for.
-fn nothing() -> Material {
+/// A group that draws nothing.
+pub(crate) fn nothing() -> Material {
     Material { texture: Some(TexRef::Gs { tex0: 0, texa: 0 }), ..Default::default() }
 }
 

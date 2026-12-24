@@ -3,7 +3,7 @@
 //! copy that names a destroyed buffer (with both places, when the build has
 //! symbols). Off: one cached env check per call.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use ash::vk;

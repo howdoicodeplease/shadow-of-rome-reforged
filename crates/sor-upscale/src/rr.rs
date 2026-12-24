@@ -770,6 +770,7 @@ mod real {
             let inner = VkInner { params, device: dev.device, wait_idle, _disc: disc };
             // On failure `inner` drops: parameters destroyed, NGX shut down.
             availability(inner.params)?;
+            set_i(inner.params, name::FREE_MEM_ON_RELEASE, crate::free_on_release() as i32);
             Ok(RrSdkVk { inner: Arc::new(Mutex::new(inner)) })
         }
 
@@ -1018,6 +1019,7 @@ mod real {
                 }
                 let inner = Dx12Inner { params, device: device.clone(), _disc: disc };
                 availability(inner.params)?;
+                set_i(inner.params, name::FREE_MEM_ON_RELEASE, crate::free_on_release() as i32);
                 Ok(RrSdkDx12 { inner: Arc::new(Mutex::new(inner)) })
             }
 

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use sor_native::crowd as cr;
 use sor_native::items::{
-    Blend, Camera, DepthTest, Filter, Mat4, Material, MeshKey, ModelDraw, ModelMesh, ModelProgram, ModelSet, PartKey, StageDraw, StageMesh, TexFunc, TexRef, STAGE_UNSEEN,
+    Blend, Camera, DepthTest, Filter, Joints, Mat4, Material, MeshKey, ModelDraw, ModelMesh, ModelProgram, ModelSet, PartKey, StageDraw, StageMesh, TexFunc, TexRef, STAGE_UNSEEN,
 };
 use sor_native::street::{self as st, Assets, Block, Picture};
 use sor_native::{Item, NativeFrame};
@@ -66,10 +66,11 @@ const CUT_GEN: u32 = 0xc210_c210;
 const ARENA_STAGE: u16 = 0x7;
 
 /// Blocks whose nearest point is this close are drawn in full detail, until
-/// they are `FAR_AGAIN` away; their mesh is made from `PREPARE` on.
-const NEAR: f32 = 1200.0;
-const FAR_AGAIN: f32 = 1400.0;
-const PREPARE: f32 = 1800.0;
+/// they are `FAR_AGAIN` away; their mesh is made from `PREPARE` on. At `NEAR`
+/// a person is about 220 lines tall on a 4K screen (330 at the 1200 before).
+const NEAR: f32 = 1800.0;
+const FAR_AGAIN: f32 = 2100.0;
+const PREPARE: f32 = 2700.0;
 /// Blocks further than this move every fourth frame (a quarter of them each).
 const SLOW: f32 = 1800.0;
 /// Meshes sent a frame, at most (each costs the render thread an upload).
@@ -115,7 +116,7 @@ struct Group {
     near: Mesh,
     close: bool,
     /// Its people's joints, as last posed.
-    joints: Vec<Mat4>,
+    joints: Joints,
 }
 
 /// What a level part's people became.
@@ -432,7 +433,7 @@ impl StreetPass {
                         continue;
                     }
                     if away < SLOW || g.joints.is_empty() || (now + i as u64) % 4 == 0 {
-                        g.joints = st::pose(&g.block, &assets, t);
+                        g.joints = st::pose(&g.block, &assets, t).into();
                     }
                     let (Mesh::Sent(meshes), near) = (if g.close { (&g.near, true) } else { (&g.far, false) }) else { continue };
                     counts.people += g.block.spots.len();
@@ -452,7 +453,7 @@ impl StreetPass {
                         part: PartKey { instance: k.addr, part: 0 },
                         mesh: k,
                         program: ModelProgram::Base,
-                        joints: g.joints.clone().into(),
+                        joints: g.joints.clone(),
                         camera: *camera,
                         lights,
                         alpha,
@@ -534,7 +535,7 @@ fn advance(p: &mut Part, assets: &Arc<Assets>, focus: Option<st::Focus>, frame: 
                 let spots = st::people(&mesh, &pics, focus);
                 let groups = st::blocks(&spots, &assets)
                     .into_iter()
-                    .map(|b| Group { far: Mesh::Made(st::join(&b, &assets, false), Vec::new()), near: Mesh::None, block: Arc::new(b), close: false, joints: Vec::new() })
+                    .map(|b| Group { far: Mesh::Made(st::join(&b, &assets, false), Vec::new()), near: Mesh::None, block: Arc::new(b), close: false, joints: Joints::none() })
                     .collect();
                 (groups, st::without(&mesh, &pics))
             };

@@ -23,11 +23,22 @@ const FRAME_PAGES: usize = ((FRAMES_END - FRAMES_BASE) >> 12) as usize;
 /// a third of a gameplay tick).
 struct FramePages {
     pages: Vec<Option<Box<[u8; 4096]>>>,
+    /// A read met a page of a guest thread's region that is not there
+    /// (it read as zeros): on a machine beside the game, which is not
+    /// given those pages, that answer cannot be trusted.
+    missed: std::sync::atomic::AtomicBool,
+    /// The guest thread whose pages it is given: one that is not there is
+    /// not there in the game either.
+    given: u32,
+    /// While a trial runs ([`Ram::undo_begin`]): each page it wrote, as it
+    /// was before (`None`: not there), and which those are.
+    before: Option<Vec<(u32, Option<Box<[u8; 4096]>>)>>,
+    kept: Vec<u64>,
 }
 
 impl FramePages {
     fn new() -> Self {
-        FramePages { pages: (0..FRAME_PAGES).map(|_| None).collect() }
+        FramePages { pages: (0..FRAME_PAGES).map(|_| None).collect(), missed: Default::default(), given: 0, before: None, kept: vec![0; (FRAME_PAGES as usize).div_ceil(64)] }
     }
     #[inline]
     fn index(a: u32) -> usize {
@@ -35,11 +46,47 @@ impl FramePages {
     }
     #[inline]
     fn get(&self, a: u32) -> Option<&[u8; 4096]> {
-        self.pages[Self::index(a)].as_deref()
+        let p = self.pages[Self::index(a)].as_deref();
+        if p.is_none() {
+            self.miss(a);
+        }
+        p
+    }
+    #[cold]
+    #[inline(never)]
+    fn miss(&self, a: u32) {
+        let tid = (a - FRAMES_BASE) / FRAME_REGION;
+        if tid != 0 && tid != self.given {
+            self.missed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     #[inline]
     fn get_mut(&mut self, a: u32) -> &mut [u8; 4096] {
-        self.pages[Self::index(a)].get_or_insert_with(|| Box::new([0; 4096]))
+        let i = Self::index(a);
+        if self.before.is_some() {
+            self.keep(i);
+        }
+        self.pages[i].get_or_insert_with(|| Box::new([0; 4096]))
+    }
+
+    /// Keeps page `i` as it was before a trial's first write to it.
+    #[inline(never)]
+    fn keep(&mut self, i: usize) {
+        if self.kept[i >> 6] >> (i & 63) & 1 == 0 {
+            self.kept[i >> 6] |= 1 << (i & 63);
+            if let Some(b) = self.before.as_mut() {
+                b.push((i as u32, self.pages[i].clone()));
+            }
+        }
+    }
+
+    /// Puts back the pages a trial wrote.
+    fn undo(&mut self) {
+        for (i, p) in self.before.take().unwrap_or_default() {
+            let i = i as usize;
+            self.kept[i >> 6] &= !(1 << (i & 63));
+            self.pages[i] = p;
+        }
     }
 }
 
@@ -89,6 +136,21 @@ pub struct Ram {
     /// into `main` must mark (code outside this file that writes `main`
     /// directly calls [`Ram::mark`]).
     pub dirty: Box<[u64; RAM_PAGES / 64]>,
+    /// What each of the two readers of the marks still has to see: pages
+    /// the other one took ([`Ram::take_dirty`], [`Ram::take_side_dirty`]).
+    owed: Box<[u64; RAM_PAGES / 64]>,
+    side_owed: Box<[u64; RAM_PAGES / 64]>,
+    /// While a trial runs ([`crate::live`]): what each write replaced.
+    undo: Option<Box<Undo>>,
+    /// The last trial's log, for its memory.
+    undo_spare: Option<Box<Undo>>,
+}
+
+/// The bytes main RAM held before each write, in order.
+#[derive(Default)]
+pub struct Undo {
+    /// (offset, length up to 8, what was there).
+    small: Vec<(u32, u32, u64)>,
 }
 
 impl Default for Ram {
@@ -106,6 +168,10 @@ impl Ram {
             faults: Vec::new(),
             fault_count: 0,
             dirty: Box::new([u64::MAX; RAM_PAGES / 64]),
+            owed: Box::new([0; RAM_PAGES / 64]),
+            side_owed: Box::new([0; RAM_PAGES / 64]),
+            undo: None,
+            undo_spare: None,
         }
     }
 
@@ -120,6 +186,21 @@ impl Ram {
             .enumerate()
             .filter_map(|(i, p)| p.as_deref().map(|p| (base + i as u32, p)))
             .collect()
+    }
+
+    /// One guest thread's frame pages, by page number: what a trial that
+    /// runs where that thread does can meet of the game's own locals.
+    pub fn thread_frames(&self, tid: u32) -> impl Iterator<Item = (u32, &[u8; 4096])> {
+        let n = FRAME_REGION >> 12;
+        let first = tid * n;
+        let pages = &self.frames.pages[first as usize..(first + n) as usize];
+        pages.iter().zip((FRAMES_BASE >> 12) + first..).filter_map(|(p, i)| p.as_deref().map(|p| (i, p)))
+    }
+
+    /// On a machine beside the game: guest thread `tid`'s frame pages come
+    /// with every packet.
+    pub fn given_frames(&mut self, tid: u32) {
+        self.frames.given = tid;
     }
 
     /// Replaces every frame-region page (snapshot load).
@@ -147,6 +228,49 @@ impl Ram {
         }
     }
 
+    /// Before main-RAM bytes `a..a + n` are written: marks them, and logs
+    /// what they hold while a trial runs.
+    #[inline(always)]
+    pub fn touch(&mut self, a: usize, n: usize) {
+        self.mark(a, n);
+        if self.undo.is_some() {
+            self.log_undo(a, n);
+        }
+    }
+
+    #[inline(never)]
+    fn log_undo(&mut self, a: usize, n: usize) {
+        let Some(u) = self.undo.as_mut() else { return };
+        for (i, b) in self.main[a..(a + n).min(RAM_SIZE)].chunks(8).enumerate() {
+            let mut v = [0u8; 8];
+            v[..b.len()].copy_from_slice(b);
+            u.small.push(((a + i * 8) as u32, b.len() as u32, u64::from_le_bytes(v)));
+        }
+    }
+
+    /// From here every write to main RAM and the frame regions is logged
+    /// until [`Ram::undo_all`].
+    pub fn undo_begin(&mut self) {
+        let mut u = self.undo_spare.take().unwrap_or_default();
+        u.small.clear();
+        self.undo = Some(u);
+        self.frames.before = Some(Vec::new());
+    }
+
+    /// Puts back what every write since [`Ram::undo_begin`] replaced,
+    /// newest first; how many there were.
+    pub fn undo_all(&mut self) -> usize {
+        let Some(u) = self.undo.take() else { return 0 };
+        self.frames.undo();
+        for &(a, n, v) in u.small.iter().rev() {
+            let (a, n) = (a as usize, n as usize);
+            self.main[a..a + n].copy_from_slice(&v.to_le_bytes()[..n]);
+        }
+        let writes = u.small.len();
+        self.undo_spare = Some(u);
+        writes
+    }
+
     /// Marks all of main RAM as written (a whole-RAM load).
     pub fn mark_all(&mut self) {
         self.dirty.fill(u64::MAX);
@@ -155,14 +279,37 @@ impl Ram {
     /// The written main-RAM pages since the last call, by page number;
     /// clears the marks.
     pub fn take_dirty(&mut self, out: &mut Vec<u32>) {
-        out.clear();
-        for (i, w) in self.dirty.iter_mut().enumerate() {
-            let mut b = std::mem::take(w);
-            while b != 0 {
-                let t = b.trailing_zeros();
-                out.push((i as u32) << 6 | t);
-                b &= b - 1;
-            }
+        take_marks(&mut self.dirty[..], &mut self.owed[..], &mut self.side_owed[..], out);
+    }
+
+    /// [`Ram::take_dirty`] for the machines beside the game
+    /// ([`crate::live_cost`]): neither call takes marks from the other.
+    pub fn take_side_dirty(&mut self, out: &mut Vec<u32>) {
+        take_marks(&mut self.dirty[..], &mut self.side_owed[..], &mut self.owed[..], out);
+    }
+
+    /// The next [`Ram::take_side_dirty`] gives every page.
+    pub fn side_all(&mut self) {
+        self.side_owed.fill(u64::MAX);
+    }
+
+    /// The guest threads' frame-region pages in use, for a machine beside
+    /// the game.
+    pub fn copy_frame_pages(&self) -> Vec<(u32, Box<[u8; 4096]>)> {
+        let own = (FRAMES_BASE + FRAME_REGION) >> 12;
+        self.frame_pages().into_iter().filter(|p| p.0 >= own).map(|(n, d)| (n, Box::new(*d))).collect()
+    }
+
+    /// Whether a read met a guest thread's frame page that is not there
+    /// since the last call.
+    pub fn take_frame_miss(&mut self) -> bool {
+        std::mem::take(self.frames.missed.get_mut())
+    }
+
+    /// Writes frame-region pages from [`Ram::copy_frame_pages`].
+    pub fn put_frame_pages(&mut self, pages: &[(u32, Box<[u8; 4096]>)]) {
+        for (n, d) in pages {
+            self.frames.get_mut(n << 12).copy_from_slice(&d[..]);
         }
     }
 
@@ -190,8 +337,8 @@ impl Ram {
     pub fn wr(&mut self, addr: u32, v: u8) {
         match classify(addr) {
             Region::Ram(a) => {
+                self.touch(a as usize, 1);
                 self.main[a as usize] = v;
-                self.mark(a as usize, 1);
             }
             Region::Spr(a) => self.spr[a as usize] = v,
             Region::Frame(a) => self.frames.get_mut(a)[(a & 0xfff) as usize] = v,
@@ -255,9 +402,10 @@ impl Ram {
     #[inline(always)]
     pub fn plain_write<const N: usize>(&mut self, addr: u32, b: &[u8; N]) -> bool {
         let a = addr as usize;
-        if let Some(to) = self.main.get_mut(a..a + N) {
-            to.copy_from_slice(b);
-            self.mark(a, N);
+        if a + N <= RAM_SIZE {
+            // Logged for a trial before it is written over.
+            self.touch(a, N);
+            self.main[a..a + N].copy_from_slice(b);
             return true;
         }
         self.frame_write(addr, *b)
@@ -326,8 +474,8 @@ impl Ram {
         match classify(addr) {
             Region::Ram(a) if a as usize + N <= RAM_SIZE => {
                 let a = a as usize;
+                self.touch(a, N);
                 self.main[a..a + N].copy_from_slice(&b);
-                self.mark(a, N);
                 return;
             }
             Region::Frame(a) if (a & 0xfff) as usize + N <= 4096 => {
@@ -343,6 +491,21 @@ impl Ram {
         }
         for (i, x) in b.iter().enumerate() {
             self.wr(addr.wrapping_add(i as u32), *x);
+        }
+    }
+}
+
+/// Pages marked in `dirty` or owed to this reader, by number; both are
+/// cleared, and what `dirty` held is owed to the other reader.
+fn take_marks(dirty: &mut [u64], mine: &mut [u64], other: &mut [u64], out: &mut Vec<u32>) {
+    out.clear();
+    for (i, ((d, m), o)) in dirty.iter_mut().zip(mine).zip(other).enumerate() {
+        let new = std::mem::take(d);
+        *o |= new;
+        let mut b = std::mem::take(m) | new;
+        while b != 0 {
+            out.push((i as u32) << 6 | b.trailing_zeros());
+            b &= b - 1;
         }
     }
 }
@@ -399,8 +562,8 @@ impl GuestMem for Ram {
         match classify(addr) {
             Region::Ram(a) if a as usize + data.len() <= RAM_SIZE => {
                 let a = a as usize;
+                self.touch(a, data.len());
                 self.main[a..a + data.len()].copy_from_slice(data);
-                self.mark(a, data.len());
                 return;
             }
             Region::Spr(a) if a as usize + data.len() <= SPR_SIZE => {
@@ -486,5 +649,18 @@ mod tests {
             assert_eq!(a.dirty, b.dirty);
             assert_eq!(a.plain_read::<64>(at), Some(b.read_n::<64>(at)));
         }
+    }
+    /// The quick stores are taken back after a trial like all others.
+    #[test]
+    fn plain_writes_are_undone() {
+        let mut r = Ram::new();
+        let at = 0x0030_0ff8;
+        assert!(r.plain_write(at, &[1u8; 16]));
+        r.undo_begin();
+        assert!(r.plain_write(at, &[2u8; 16]));
+        assert!(r.plain_write(at - 32, &[3u8; 64]));
+        r.undo_all();
+        assert_eq!(r.plain_read::<16>(at), Some([1u8; 16]));
+        assert_eq!(r.plain_read::<16>(at - 32), Some([0u8; 16]));
     }
 }

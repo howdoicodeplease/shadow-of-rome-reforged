@@ -4,6 +4,19 @@ use crate::{Context, Error, Result, VkCtx};
 use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
 pub use gpu_allocator::MemoryLocation;
+
+/// Where data waits to be copied into a mesh or texture: main memory, as on
+/// Direct3D 12. (`CpuToGpu` is video memory the processor writes to straight
+/// away, meant for what the graphics card reads every frame.)
+/// `SOR_VK_UPLOAD_VRAM=1`: there, as before.
+pub fn upload_memory() -> MemoryLocation {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OLD.get_or_init(|| std::env::var("SOR_VK_UPLOAD_VRAM").is_ok_and(|v| v.trim() == "1")) {
+        MemoryLocation::CpuToGpu
+    } else {
+        MemoryLocation::GpuToCpu
+    }
+}
 use std::sync::Arc;
 
 /// A buffer and its memory.
@@ -61,7 +74,8 @@ impl Buffer {
 
     /// A host-visible buffer filled with `data`.
     pub fn with_data(ctx: &Arc<Context>, data: &[u8], usage: vk::BufferUsageFlags, name: &str) -> Result<Self> {
-        let mut b = Self::new(ctx, data.len() as u64, usage, MemoryLocation::CpuToGpu, name)?;
+        let location = if usage == vk::BufferUsageFlags::TRANSFER_SRC { upload_memory() } else { MemoryLocation::CpuToGpu };
+        let mut b = Self::new(ctx, data.len() as u64, usage, location, name)?;
         b.write(0, data);
         Ok(b)
     }

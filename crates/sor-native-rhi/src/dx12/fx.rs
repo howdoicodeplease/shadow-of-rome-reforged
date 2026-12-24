@@ -3,7 +3,7 @@
 //! models and level geometry around them, drawn with `fx.wgsl` (vertex buffer input,
 //! GS blend with the `FIX` constant as the blend factor).
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use rhi_dx12::pipeline::{
     self as p, Binding, DescriptorSet, Kind as BindKind, Pipeline, SetLayout,
@@ -303,7 +303,7 @@ impl Dx12Native {
                 }
             }
             let set0 = self.alloc_set(3);
-            let set1 = self.alloc_set(2);
+            let set1 = self.tex_group(r.tex, r.sampler);
             let slot = &mut self.slots[self.cur];
             let u = slot.arena.alloc(&ctx, bytemuck::bytes_of(&r.params));
             let pool = &slot.pools[slot.pool_at];
@@ -315,12 +315,6 @@ impl Dx12Native {
                 u.1,
                 std::mem::size_of_val(&r.params) as u64,
             );
-            let img = match r.tex {
-                Tex::Dummy => &self.dummy,
-                Tex::Native(k) => &self.textures[&k],
-            };
-            pool.write_image(&set1, 0, 0, BindKind::Texture, img);
-            pool.write_sampler(&set1, 1, &self.samplers[r.sampler]);
             out.push(Draw::Fx(FxDraw {
                 key: r.key,
                 sets: [set0, set1],
@@ -351,7 +345,7 @@ impl Dx12Native {
                 StrideInBytes: DECAL_STRIDE,
             };
             let set0 = self.alloc_set(9);
-            let set1 = self.alloc_set(2);
+            let set1 = self.tex_group(r.tex, r.sampler);
             let Some(depth_img) = depth_key.and_then(|k| self.depths.get(&k)).map(|w| &w.color) else { return };
             let slot = &mut self.slots[self.cur];
             let params = r.uniform();
@@ -371,12 +365,6 @@ impl Dx12Native {
                 Tex::Dummy => &self.dummy,
             };
             pool.write_image(&set0, 2, 0, BindKind::Texture, img2);
-            let img = match r.tex {
-                Tex::Dummy => &self.dummy,
-                Tex::Native(k) => &self.textures[&k],
-            };
-            pool.write_image(&set1, 0, 0, BindKind::Texture, img);
-            pool.write_sampler(&set1, 1, &self.samplers[r.sampler]);
             out.push(Draw::Fx(FxDraw {
                 key: FxKey { mask: 1, blend: None, depth: None },
                 sets: [set0, set1],

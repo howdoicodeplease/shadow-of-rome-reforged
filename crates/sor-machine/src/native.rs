@@ -45,6 +45,7 @@ pub mod crowd;
 pub mod street;
 pub(crate) mod frame;
 mod fx;
+pub(crate) use fx::particle_draw;
 pub mod hud;
 mod model;
 pub mod post;
@@ -344,6 +345,9 @@ pub struct Capture {
     street: street::StreetPass,
     /// The level as drawn, for the orbit camera.
     pub walls: camera_walls::CameraWalls,
+    /// Whether player 1 stands under a roof (`walls`), and the area that
+    /// was found in: looked up twice a second.
+    roof: (u16, Option<bool>),
     /// This frame's model parts out of the picture, for the rays alone
     /// (`model::host_unseen`).
     unseen: Vec<sor_native::items::ModelDraw>,
@@ -352,6 +356,8 @@ pub struct Capture {
     /// payloads need not be captured (`sor_platform::hw::Elide`).
     elide: Vec<(u64, Range<u32>)>,
     elide_dirty: bool,
+    /// The last frame a level or character was noted in `elide`.
+    elide_scene: Option<u64>,
     /// How many of `elide` the capture has, while it is not dirty.
     elide_sent: usize,
 }
@@ -362,10 +368,31 @@ pub struct Capture {
 fn elide_ok(item: &sor_native::Item) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SOR_DMA_ELIDE").map_or(true, |v| v != "0"))
-        && matches!(item, sor_native::Item::Models(_) | sor_native::Item::Stage(_) | sor_native::Item::Shadows(_))
+        && elide_kind(item)
         && sor_native::declared::at_mark()
         && sor_native::declared::own_state(item)
         && sor_native::declared::textures(item).is_some()
+}
+
+/// Levels, characters and shadows take the textures the texture table
+/// holds from it alone (`SOR_TEX_BY_ID=0`: also copied from PS2 memory).
+fn tex_by_id() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_TEX_BY_ID").map_or(true, |v| v != "0"))
+}
+
+/// Item kinds whose packets the capture may leave out: levels, characters
+/// and shadow casters; with `SOR_DMA_SKIP_MORE` (default on) also screen
+/// effects, the HUD and 2D lists, and effects, whose native draws take
+/// nothing from their packets (they keep no GS-path fallback).
+fn elide_kind(item: &sor_native::Item) -> bool {
+    use sor_native::Item;
+    static MORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match item {
+        Item::Models(_) | Item::Stage(_) | Item::Shadows(_) => true,
+        Item::Post(_) | Item::Hud(_) | Item::Ui(_) | Item::Fx(_) => *MORE.get_or_init(|| std::env::var("SOR_DMA_SKIP_MORE").map_or(true, |v| v != "0")),
+        _ => false,
+    }
 }
 
 impl Capture {
@@ -393,9 +420,11 @@ impl Capture {
             crowd: crowd::CrowdPass::default(),
             street: street::StreetPass::default(),
             walls: Default::default(),
+            roof: (0, None),
             unseen: Vec::new(),
             elide: Vec::new(),
             elide_dirty: false,
+            elide_scene: None,
             elide_sent: 0,
         }
     }
@@ -415,6 +444,7 @@ impl Capture {
     /// the run being replaced; the loaded memory holds other packets there.
     pub fn forget_elide(&mut self) {
         self.elide.clear();
+        self.elide_scene = None;
         self.elide_dirty = true;
     }
 
@@ -422,13 +452,16 @@ impl Capture {
     /// table (their vertex lines are left out, see [`elide_ok`]): the
     /// GS-memory copies of the area's textures then have no reader.
     pub fn textures_native(&self) -> bool {
-        !self.elide.is_empty()
+        self.elide_scene.is_some_and(|f| f + 1 >= self.frame)
             && self.switches.get(sor_native::System::Model) != Mode::Gs
             && self.switches.get(sor_native::System::Stage) != Mode::Gs
     }
 
     fn note_elide(&mut self, item: &sor_native::Item, ranges: &[Range<u32>]) {
         if elide_ok(item) && !ranges.is_empty() {
+            if matches!(item, sor_native::Item::Models(_) | sor_native::Item::Stage(_) | sor_native::Item::Shadows(_)) {
+                self.elide_scene = Some(self.frame);
+            }
             self.elide.extend(ranges.iter().map(|r| (self.frame, r.clone())));
         }
     }
@@ -493,6 +526,9 @@ impl Capture {
         self.seen.water_native = self.switches.get(sor_native::System::Water) != Mode::Gs;
         match addr {
             MODEL_DRAW_ENTRY => {
+                if self.active.is_none() {
+                    model::clear_scis();
+                }
                 if let Some(&this) = int.first() {
                     let frame = self.frame;
                     self.seen.models.insert(this as u32, frame);
@@ -518,6 +554,8 @@ impl Capture {
             stage::MAKE_SCIS => {
                 if self.active.as_ref().is_some_and(|a| a.hook.addr == 0x223e30) {
                     stage::note_scis(int);
+                } else if self.active.as_ref().is_some_and(|a| a.hook.addr == MODEL_DRAW_ENTRY) {
+                    model::note_scis(int);
                 }
             }
             SHADOW_OBJ_DRAW | SHADOW_SCR_DRAW => {
@@ -689,6 +727,12 @@ impl Capture {
                 self.items.lights = time("lights", || lights::read(ram, log));
             }
             self.items.area = lights::area(ram);
+            let (area, known) = self.roof;
+            if area != self.items.area || known.is_none() || self.frame % 30 == 0 {
+                let roof = lights::players(ram).next().and_then(|p| self.walls.roofed(self.items.area, p));
+                self.roof = (self.items.area, roof);
+            }
+            self.items.roof = self.roof.1;
             if blood::enabled() {
                 self.items.blood = time("blood", || blood::read(ram));
             }
@@ -722,8 +766,16 @@ impl Capture {
         if sor_native::declared::enabled() {
             // Items that name their own textures: their data skips VU1 and
             // the GS model (`sor_native::declared`).
+            // Textures the table holds are looked up there by the
+            // renderer: the GS stage need not copy them out of PS2 memory
+            // (`SOR_TEX_BY_ID=0`: it still does).
+            let table = f.tex_table.clone().filter(|_| tex_by_id());
+            f.table_only = table.is_some();
             for (i, e) in f.entries.iter().enumerate() {
-                if let Some(t) = sor_native::declared::textures(&e.item) {
+                if let Some(mut t) = sor_native::declared::textures(&e.item) {
+                    if let (Some(tab), true) = (&table, matches!(e.item, Item::Models(_) | Item::Stage(_) | Item::Shadows(_))) {
+                        t.retain(|&x| tab.get(x).is_none());
+                    }
                     sor_native::declared::put(f.frame, i as u32, &e.item, t);
                 }
             }

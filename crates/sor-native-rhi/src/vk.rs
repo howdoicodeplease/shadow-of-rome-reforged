@@ -10,7 +10,7 @@
 //! same layouts and full memory barriers before and after, so wgpu's
 //! tracking stays right.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use rhi_vk::ash::vk;
@@ -62,6 +62,31 @@ const SETS_PER_POOL: u32 = 4096;
 /// Persistent path: room bound for one draw's joint matrices (dynamic
 /// storage range); a draw with more gets a set of its own.
 const JOINT_RANGE: u64 = 1024 * 64;
+
+/// The stretch of the draw buffer a draw's poses lie in.
+struct Reach(u32, u32);
+
+impl Default for Reach {
+    fn default() -> Self {
+        Reach(u32::MAX, 0)
+    }
+}
+
+impl Reach {
+    /// `n` matrices at `off`.
+    fn add(&mut self, off: u32, n: u32) {
+        self.0 = self.0.min(off);
+        self.1 = self.1.max(off + n * 64);
+    }
+    /// Where a binding of them starts.
+    fn start(&self) -> u32 {
+        self.0 / ALIGN as u32 * ALIGN as u32
+    }
+    /// One binding sees them all.
+    fn fits(&self) -> bool {
+        u64::from(self.1 - self.start()) <= JOINT_RANGE
+    }
+}
 /// Persistent path: most instances in one model draw.
 pub(crate) const MAX_INSTANCES: usize = 64;
 /// Persistent path: first size of a slot's draw buffer.
@@ -94,6 +119,8 @@ struct Persist {
     tex: HashMap<(vk::ImageView, usize), vk::DescriptorSet>,
     /// (material key, draw buffer) -> group 2.
     mat: HashMap<(u64, vk::Buffer), vk::DescriptorSet>,
+    /// Draw buffer -> effect draws' group 0.
+    fx: HashMap<vk::Buffer, vk::DescriptorSet>,
     /// Sets no cache entry points at any more.
     leaked: u32,
     /// Counts for tests and stats: sets made, draws bound from kept sets.
@@ -569,11 +596,11 @@ impl VkNative {
     }
 
     pub fn upload_mesh(&mut self, key: MeshKey, mesh: &ModelMesh) {
-        let d = crate::model_mesh_data(mesh);
+        let d = crate::model_mesh_data_for(key, mesh);
         let m = Mesh {
             verts: self.device_buffer(&d.verts, "native mesh vertices"),
             tris: self.device_buffer(&d.tris, "native mesh triangles"),
-            tris_cont: Some(self.device_buffer(&d.tris_cont, "native mesh triangles (continuous)")),
+            tris_cont: d.tris_cont.as_ref().map(|c| self.device_buffer(c, "native mesh triangles (continuous)")),
             clusters: None,
             indices: None,
         };
@@ -582,6 +609,23 @@ impl VkNative {
             self.forget_mesh(key);
         }
         self.prep.note_model(key, mesh, &d);
+    }
+
+    /// [`Self::upload_mesh`] with its data made beforehand. (No second index
+    /// buffer: both strips are the same list, see the test in lib.rs.)
+    pub fn upload_made_mesh(&mut self, key: MeshKey, made: &crate::MadeMesh) {
+        let m = Mesh {
+            verts: self.device_buffer(&made.data.verts, "native mesh vertices"),
+            tris: self.device_buffer(&made.data.tris, "native mesh triangles"),
+            tris_cont: None,
+            clusters: None,
+            indices: None,
+        };
+        if let Some(old) = self.meshes.insert(key, m) {
+            self.retire(old);
+            self.forget_mesh(key);
+        }
+        self.prep.note_made(key, made);
     }
 
     pub fn upload_stage_mesh(&mut self, key: MeshKey, mesh: &StageMesh) {
@@ -910,6 +954,7 @@ impl VkNative {
             Kind3::Stage => &self.parts.stage_set,
             Kind3::Tex => &self.parts.tex_set,
             Kind3::Material => &self.parts.mat_set,
+            Kind3::Fx => &self.fx.as_ref().expect("fx made before its sets").set,
             _ => unreachable!("only scene sets are kept"),
         };
         let p = self.persist.as_mut().expect("persistent path");
@@ -920,6 +965,21 @@ impl VkNative {
         p.in_pool += 1;
         p.made += 1;
         p.pools.last().expect("pushed").alloc(l).expect("native: descriptor set")
+    }
+
+    /// Group 1 of a draw, a texture and its sampler: kept on the persistent
+    /// path. `writes`: what is still to be written into new sets.
+    fn tex_group(&mut self, view: vk::ImageView, sampler: usize, writes: &mut Vec<(vk::DescriptorSet, vk::ImageView, vk::Sampler)>) -> vk::DescriptorSet {
+        let key = (view, sampler);
+        if let Some(s) = self.persist.as_ref().and_then(|p| p.tex.get(&key).copied()) {
+            return s;
+        }
+        let s = if self.persist.is_some() { self.keep_set(Kind3::Tex) } else { self.alloc_set(Kind3::Tex) };
+        writes.push((s, view, self.samplers[sampler]));
+        if let Some(p) = self.persist.as_mut() {
+            p.tex.insert(key, s);
+        }
+        s
     }
 
     /// Persistent path: a mesh's kept sets go (its buffers are retired).
@@ -950,11 +1010,12 @@ impl VkNative {
 
     fn forget_buffer(&mut self, buf: vk::Buffer) {
         if let Some(p) = self.persist.as_mut() {
-            let n = p.model.len() + p.stage.len() + p.mat.len();
+            let n = p.model.len() + p.stage.len() + p.mat.len() + p.fx.len();
             p.model.retain(|k, _| k.2 != buf);
             p.stage.retain(|k, _| k.1 != buf);
             p.mat.retain(|k, _| k.1 != buf);
-            p.leaked += (n - p.model.len() - p.stage.len() - p.mat.len()) as u32;
+            p.fx.remove(&buf);
+            p.leaked += (n - p.model.len() - p.stage.len() - p.mat.len() - p.fx.len()) as u32;
         }
     }
 
@@ -966,13 +1027,11 @@ impl VkNative {
         if p.leaked < LEAK_MAX {
             return;
         }
-        let pools = std::mem::take(&mut p.pools);
-        p.in_pool = 0;
-        p.model.clear();
-        p.stage.clear();
-        p.tex.clear();
-        p.mat.clear();
-        p.leaked = 0;
+        // Every table starts empty again, whichever there are: one that was
+        // forgotten here handed out sets of freed pools.
+        let old = std::mem::take(p);
+        (p.made, p.reused) = (old.made, old.reused);
+        let pools = old.pools;
         self.slots[self.cur].garbage.pools.extend(pools);
     }
 
@@ -1013,6 +1072,16 @@ impl VkNative {
         let b = slot.draw_buf.as_mut().expect("reserved");
         debug_assert!(off + data.len() as u64 + JOINT_RANGE <= b.size);
         b.write(off as usize, data);
+        slot.draw_at = off + data.len() as u64;
+        off as u32
+    }
+
+    /// `draw_put` right after what was written last (matrices after
+    /// matrices: at a multiple of 64 bytes).
+    fn draw_put_next(&mut self, data: &[u8]) -> u32 {
+        let slot = &mut self.slots[self.cur];
+        let off = slot.draw_at.next_multiple_of(64);
+        slot.draw_buf.as_mut().expect("reserved").write(off as usize, data);
         slot.draw_at = off + data.len() as u64;
         off as u32
     }
@@ -1123,7 +1192,12 @@ impl VkNative {
         }
         let n_draws = draws.len();
         let tc = std::time::Instant::now();
-        self.cull_sets(&mut w);
+        if self.prep.unseen {
+            draws.clear();
+            self.cull_jobs.clear();
+        } else {
+            self.cull_sets(&mut w);
+        }
         self.write_sets(&ctx, &w);
         let td = std::time::Instant::now();
         let cb = self.record(target, color_view, depth_view, draws);
@@ -1138,6 +1212,9 @@ impl VkNative {
         let buf_infos = &mut w.bufs;
         let img_infos = &mut w.imgs;
         let groups = if self.persist.is_some() { instance_groups(recs) } else { Groups::singles(recs.len()) };
+        // Where a pose is in the draw buffer: the parts of a model share
+        // theirs (`Joints`), so it is written once.
+        let mut poses: HashMap<(vk::Buffer, usize), u32> = HashMap::new();
         for g in groups.iter() {
             let r = &recs[g[0]];
             let pipe = match r {
@@ -1157,22 +1234,7 @@ impl VkNative {
                     None => continue,
                 },
             };
-            let set1 = if self.persist.is_some() {
-                let key = (view, sampler);
-                match self.persist.as_ref().and_then(|p| p.tex.get(&key).copied()) {
-                    Some(s) => s,
-                    None => {
-                        let s = self.keep_set(Kind3::Tex);
-                        img_infos.push((s, view, self.samplers[sampler]));
-                        self.persist.as_mut().expect("persistent").tex.insert(key, s);
-                        s
-                    }
-                }
-            } else {
-                let s = self.alloc_set(Kind3::Tex);
-                img_infos.push((s, view, self.samplers[sampler]));
-                s
-            };
+            let set1 = self.tex_group(view, sampler, img_infos);
             let mut dyn_mat = None;
             // Material draws: group 2 (constants, maps, sampler).
             let material = match r {
@@ -1226,12 +1288,9 @@ impl VkNative {
                             bytemuck::cast_slice(j)
                         }
                     }
-                    // Every instance's parameters, joints and last frame's
-                    // joints, each kind back to back (the group shares the
-                    // mesh, texture and pipeline).
                     let jlen = |k: usize| match &recs[k] {
                         Rec::Model { joints, prev_joints, .. } => {
-                            (mats(joints).len(), mats(prev_joints.as_deref().unwrap_or(&joints[..])).len())
+                            (mats(joints).len(), mats(prev_joints.as_ref().unwrap_or(joints)).len())
                         }
                         Rec::Stage { .. } => (0, 0),
                     };
@@ -1239,36 +1298,58 @@ impl VkNative {
                         let (j, p) = jlen(k);
                         (a.0 + j, a.1 + p)
                     });
-                    let (mut rps, mut jb, mut pb) = (Vec::with_capacity(g.len()), Vec::with_capacity(jn), Vec::with_capacity(pn));
-                    for &k in g {
-                        let Rec::Model { params, joints, prev_joints, .. } = &recs[k] else { unreachable!("grouped with a model") };
-                        let j = mats(joints);
-                        let p = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
-                        let jlerp = match &recs[k] {
-                            Rec::Model { jlerp, .. } => *jlerp,
-                            Rec::Stage { .. } => None,
-                        };
-                        rps.push(crate::RhiModelParams { p: *params, jcount: [(j.len() / 64) as u32, (p.len() / 64) as u32, (jb.len() / 64) as u32, (pb.len() / 64) as u32], jmix: crate::RhiModelParams::jmix(jlerp, *indexed) });
-                        jb.extend_from_slice(j);
-                        pb.extend_from_slice(p);
-                    }
+                    // Every instance's parameters back to back (the group
+                    // shares the mesh, texture and pipeline), its joints and
+                    // last frame's joints wherever they were written: all
+                    // within one binding's reach, or copied to be.
                     let psize = std::mem::size_of::<crate::RhiModelParams>() as u64;
+                    let buf = self.draw_reserve(psize * g.len() as u64 + 2 * (jn + pn) as u64 + (4 * g.len() as u64 + 3) * ALIGN);
+                    let mut rps = Vec::with_capacity(g.len());
+                    let (mut reach_j, mut reach_p) = (Reach::default(), Reach::default());
+                    let mut put = |j: &sor_native::items::Joints| *poses.entry((buf, j.id())).or_insert_with(|| self.draw_put(mats(j)));
+                    for &k in g {
+                        let Rec::Model { params, joints, prev_joints, jlerp, .. } = &recs[k] else { unreachable!("grouped with a model") };
+                        let prev = prev_joints.as_ref().unwrap_or(joints);
+                        let (jn, pn) = (joints.len().max(1) as u32, prev.len().max(1) as u32);
+                        let (oj, opj) = (put(joints), put(prev));
+                        reach_j.add(oj, jn);
+                        reach_p.add(opj, pn);
+                        rps.push(crate::RhiModelParams { p: *params, jcount: [jn, pn, oj, opj], jmix: crate::RhiModelParams::jmix(*jlerp, *indexed) });
+                    }
+                    if g.len() > 1 && !reach_j.fits() {
+                        reach_j = Reach::default();
+                        for (i, (rp, &k)) in rps.iter_mut().zip(g).enumerate() {
+                            let Rec::Model { joints, .. } = &recs[k] else { unreachable!("grouped with a model") };
+                            rp.jcount[2] = if i == 0 { self.draw_put(mats(joints)) } else { self.draw_put_next(mats(joints)) };
+                            reach_j.add(rp.jcount[2], rp.jcount[0]);
+                        }
+                    }
+                    if g.len() > 1 && !reach_p.fits() {
+                        reach_p = Reach::default();
+                        for (i, (rp, &k)) in rps.iter_mut().zip(g).enumerate() {
+                            let Rec::Model { joints, prev_joints, .. } = &recs[k] else { unreachable!("grouped with a model") };
+                            rp.jcount[3] = if i == 0 { self.draw_put(mats(prev_joints.as_ref().unwrap_or(joints))) } else { self.draw_put_next(mats(prev_joints.as_ref().unwrap_or(joints))) };
+                            reach_p.add(rp.jcount[3], rp.jcount[1]);
+                        }
+                    }
+                    let (oj, opj) = (reach_j.start(), reach_p.start());
+                    for rp in &mut rps {
+                        rp.jcount[2] = (rp.jcount[2] - oj) / 64;
+                        rp.jcount[3] = (rp.jcount[3] - opj) / 64;
+                    }
                     let all = bytemuck::cast_slice::<_, u8>(&rps);
-                    let buf = self.draw_reserve(all.len() as u64 + jb.len() as u64 + pb.len() as u64 + 3 * ALIGN);
                     let op = self.draw_put(all);
-                    let oj = self.draw_put(&jb);
-                    let opj = self.draw_put(&pb);
                     let psize_all = all.len() as u64;
                     let _ = params;
                     let info = |b: vk::Buffer, off: u64, size: u64| vk::DescriptorBufferInfo { buffer: b, offset: off, range: size };
-                    let (set0, dyn0) = if jb.len() as u64 > JOINT_RANGE || pb.len() as u64 > JOINT_RANGE {
+                    let (set0, dyn0) = if jn as u64 > JOINT_RANGE || pn as u64 > JOINT_RANGE {
                         // Too many joints for the kept range: a set of its own.
                         let s = self.alloc_set(Kind3::Model);
                         buf_infos.push((s, 0, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(op), psize_all)));
                         buf_infos.push((s, 1, vk::DescriptorType::STORAGE_BUFFER, info(verts, 0, vsize)));
                         buf_infos.push((s, 2, vk::DescriptorType::STORAGE_BUFFER, info(tris, 0, tsize)));
-                        buf_infos.push((s, 3, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(oj), jb.len() as u64)));
-                        buf_infos.push((s, 4, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(opj), pb.len() as u64)));
+                        buf_infos.push((s, 3, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(oj), jn as u64)));
+                        buf_infos.push((s, 4, vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, info(buf, u64::from(opj), pn as u64)));
                         (s, [0, 0, 0])
                     } else {
                         let key = (*mesh, *continuous, buf);
@@ -1308,7 +1389,7 @@ impl VkNative {
                         }
                     };
                     let jb = mats(joints);
-                    let pb = mats(prev_joints.as_deref().unwrap_or(&joints[..]));
+                    let pb = mats(prev_joints.as_ref().unwrap_or(joints));
                     let j = arena.alloc(ctx, &jb);
                     let pj = arena.alloc(ctx, &pb);
                     let info = |b: (vk::Buffer, u64), size: u64| vk::DescriptorBufferInfo { buffer: b.0, offset: b.1, range: size };
@@ -1904,12 +1985,13 @@ pub(crate) fn instance_groups(recs: &[Rec]) -> Groups {
         while i < recs.len() && key(&recs[i]).is_some() {
             i += 1;
         }
-        // Sort by a hash of the key (cheap: no strings); equal keys end up
+        // Sort by a hash of the key (cheap: no strings; each kept, as keys
+        // come back every picture); equal keys end up
         // next to each other in their original order, and the merge below
         // still compares the keys themselves.
-        let hash = |j: usize| {
+        let hash = |k: &Key| {
             use std::hash::{Hash, Hasher};
-            let (p, m, c, t, s) = key(&recs[j]).expect("sortable");
+            let (p, m, c, t, s) = k;
             let mut h = std::collections::hash_map::DefaultHasher::new();
             p.hash(&mut h);
             m.addr.hash(&mut h);
@@ -1919,7 +2001,18 @@ pub(crate) fn instance_groups(recs: &[Rec]) -> Groups {
             s.hash(&mut h);
             h.finish()
         };
-        let mut idx: Vec<(u64, usize)> = (start..i).map(|j| (hash(j), j)).collect();
+        thread_local!(static HASHES: std::cell::RefCell<HashMap<Key, u64>> = std::cell::RefCell::default());
+        let mut idx: Vec<(u64, usize)> = HASHES.with_borrow_mut(|kept| {
+            if kept.len() > 4096 {
+                kept.clear();
+            }
+            (start..i)
+                .map(|j| {
+                    let k = key(&recs[j]).expect("sortable");
+                    (*kept.entry(k).or_insert_with_key(hash), j)
+                })
+                .collect()
+        });
         idx.sort_by_key(|&(h, _)| h);
         let idx = idx.into_iter().map(|(_, j)| j);
         // The open group: its first record and size.

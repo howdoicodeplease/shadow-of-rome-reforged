@@ -125,7 +125,7 @@ impl Switches {
     /// `SOR_NATIVE`, or all-GS when unset. A bad value is reported and
     /// ignored, so a typo never changes what the game draws.
     pub fn from_env() -> Switches {
-        match std::env::var("SOR_NATIVE") {
+        match sor_fast::env::var("SOR_NATIVE") {
             Ok(v) => Switches::parse(&v).unwrap_or_else(|e| {
                 eprintln!("native: SOR_NATIVE ignored: {e}");
                 Switches::default()

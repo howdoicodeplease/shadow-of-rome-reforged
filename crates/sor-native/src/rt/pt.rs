@@ -37,6 +37,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use super::light_grid::LightGrid;
 use super::gpu::{uniform, Bind, Buffer, BufferUsage, Format, Image, ImageDesc, ImageUsage, Pipeline, Res, RtGpu};
 use super::{RtLight, RtLightKind, RtScene};
 use crate::items::Mat4;
@@ -137,7 +138,7 @@ impl Default for PtSettings {
 impl PtSettings {
     /// `base` with the `SOR_RT_TUNE` overrides of the keys above.
     pub fn from_env(base: PtSettings) -> Self {
-        match std::env::var("SOR_RT_TUNE") {
+        match sor_fast::env::var("SOR_RT_TUNE") {
             Ok(s) => base.with_tune(&s),
             Err(_) => base,
         }
@@ -223,6 +224,8 @@ pub struct PtFrameInput<'a> {
     pub depth_clear: f32,
     /// Every light, colours linear.
     pub lights: &'a [RtLight],
+    /// `lights` are all of the area's, not a pick of those around the player.
+    pub all_lights: bool,
     /// Sky radiance, linear.
     pub sky: [f32; 3],
     /// The area's own real lights, when it has them ([`super::relight`]).
@@ -348,8 +351,69 @@ const FLAG2_GI_QUAD: u32 = 8;
 /// (`gi_between_keep`).
 const FLAG2_GI_KEEP: u32 = 16;
 const FLAG2_SPEC_HALF: u32 = 32;
+const FLAG2_GI_GAIN: u32 = 1024;
+/// Lists of which lights reach where follow the lights ([`LightGrid`]).
+const FLAG2_LIGHT_GRID: u32 = 64;
+/// Last frame's light picks were not kept (`di_main`).
+const FLAG2_DI_NEW: u32 = 128;
 /// Bits 8-9: the turn of the frames that trace new bounce samples.
 const FLAG2_GI_TURN: u32 = 8;
+
+/// The flags that never change while the game runs, for the shaders to be
+/// built without the ways not taken: (never set, always set), of either word.
+/// `SOR_PT_SETTLED=0`: every way stays in, as before.
+fn settled() -> [(u32, u32); 2] {
+    static SET: std::sync::OnceLock<[(u32, u32); 2]> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        if std::env::var("SOR_PT_SETTLED").as_deref() == Ok("0") {
+            return [(0, 0); 2];
+        }
+        let mut one = (0, 0);
+        for (on, bit) in [(gi_vis_each(), FLAG_GI_VIS_EACH), (sharc_all(), FLAG_SHARC_ALL), (gi_half_pixel(), FLAG_GI_HALF_PIXEL), (sharc_old(), FLAG_SHARC_OLD), (gi_half_check(), FLAG_GI_HALF_CHECK)] {
+            if on {
+                one.1 |= bit;
+            } else {
+                one.0 |= bit;
+            }
+        }
+        let env = FLAG2_DI_EXACT | FLAG2_SHARC_LEAN | FLAG2_GI_QUAD | FLAG2_SPEC_HALF | FLAG2_GI_QUARTER;
+        [one, (env & !flags2(), flags2())]
+    })
+}
+
+/// How this frame is traced (for comparing; the picture is the same).
+#[derive(Clone, Copy)]
+pub(super) struct Ways {
+    /// `SOR_PT_ONE_DI=0`: direct light always in its two passes.
+    one_di: bool,
+    /// `SOR_PT_TOGETHER=0`: direct light and bounce rays one after the other.
+    together: bool,
+    /// `SOR_PT_LEVEL_ONCE=0`: the prepass works out the level's surfaces
+    /// wherever they are in front so far, not once a pixel.
+    pub level_once: bool,
+}
+
+impl Ways {
+    /// How many are on.
+    pub fn count(self) -> u32 {
+        [self.one_di, self.together, self.level_once].into_iter().map(u32::from).sum()
+    }
+}
+
+/// `SOR_PT_ALTERNATE=N`: N frames of each in turn, each with one more of
+/// [`Ways`] on (from none to all), to time them in one run.
+fn ways(frame: u32) -> Ways {
+    static SET: std::sync::OnceLock<(Ways, u32)> = std::sync::OnceLock::new();
+    let (ways, turn) = *SET.get_or_init(|| {
+        let on = |name: &str| std::env::var(name).as_deref() != Ok("0");
+        let turn = std::env::var("SOR_PT_ALTERNATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        (Ways { one_di: on("SOR_PT_ONE_DI"), together: on("SOR_PT_TOGETHER"), level_once: on("SOR_PT_LEVEL_ONCE") }, turn)
+    });
+    match frame.checked_div(turn) {
+        Some(n) => Ways { one_di: n % 4 > 0, together: n % 4 > 1, level_once: n % 4 > 2 },
+        None => ways,
+    }
+}
 
 /// The path tracer's cheaper methods, on by default; `NAME=0` turns one off
 /// for comparison:
@@ -360,16 +424,18 @@ const FLAG2_GI_TURN: u32 = 8;
 /// - `SOR_PT_GI_QUAD`: bounce-light neighbours one per quarter of the disc;
 /// - `SOR_PT_SPEC_HALF`: with "Bounce light rays" on Half, reflections on
 ///   rough-ish surfaces are traced anew in half of the blocks per frame, a
-///   quarter where rougher (`spec_keeps`).
+///   quarter where rougher (`spec_keeps`);
+/// - `SOR_PT_GI_GAIN`: a kept or borrowed bounce sample can't get much
+///   brighter because this surface faces it better (`pt_gi.wgsl`).
 ///
 /// `SOR_PT_GI_QUARTER=1` (off: about a fifth more noise) traces new bounce
 /// rays in a quarter of the blocks per frame instead of half.
 fn flags2() -> u32 {
     static ENV: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *ENV.get_or_init(|| {
-        let is = |name: &str, v: &str| std::env::var(name).is_ok_and(|x| x == v);
+        let is = |name: &'static str, v: &str| sor_fast::env::var(name).is_ok_and(|x| x == v);
         let mut f = 0;
-        for (name, bit) in [("SOR_PT_DI_EXACT", FLAG2_DI_EXACT), ("SOR_PT_SHARC_LEAN", FLAG2_SHARC_LEAN), ("SOR_PT_GI_QUAD", FLAG2_GI_QUAD), ("SOR_PT_SPEC_HALF", FLAG2_SPEC_HALF)] {
+        for (name, bit) in [("SOR_PT_DI_EXACT", FLAG2_DI_EXACT), ("SOR_PT_SHARC_LEAN", FLAG2_SHARC_LEAN), ("SOR_PT_GI_QUAD", FLAG2_GI_QUAD), ("SOR_PT_SPEC_HALF", FLAG2_SPEC_HALF), ("SOR_PT_GI_GAIN", FLAG2_GI_GAIN)] {
             if !is(name, "0") {
                 f |= bit;
             }
@@ -379,6 +445,12 @@ fn flags2() -> u32 {
         }
         f
     })
+}
+
+/// `SOR_PT_LIGHT_GRID=0`: every light is weighed everywhere, to compare.
+fn light_grid_on() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("SOR_PT_LIGHT_GRID").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SOR_PT_GI_BETWEEN` (on by default): in-between frames trace no new
@@ -482,7 +554,7 @@ pub fn set_blue_noise(on: bool) {
 }
 
 pub fn blue_noise_on() -> bool {
-    match std::env::var("SOR_PT_BLUE").as_deref() {
+    match sor_fast::env::var("SOR_PT_BLUE").as_deref() {
         Ok("0") | Ok("off") => false,
         Ok("1") | Ok("on") => true,
         _ => BLUE.load(std::sync::atomic::Ordering::Relaxed),
@@ -506,7 +578,7 @@ static SHARC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// radiance cache too (before Dec 21: a moving character's colour stayed
 /// in the world cells it passed and smeared onto walls and pillars).
 fn sharc_all() -> bool {
-    std::env::var("SOR_PT_SHARC_ALL").is_ok_and(|v| v == "1")
+    sor_fast::env::var("SOR_PT_SHARC_ALL").is_ok_and(|v| v == "1")
 }
 
 /// `SOR_PT_SHARC_CAP=old`: the radiance cache's bounce keeps the full
@@ -514,7 +586,7 @@ fn sharc_all() -> bool {
 /// light bouncing between cached cells grew without end in blue and red,
 /// which brightness barely counts, into a purple and yellow glow on walls).
 fn sharc_old() -> bool {
-    std::env::var("SOR_PT_SHARC_CAP").is_ok_and(|v| v == "old")
+    sor_fast::env::var("SOR_PT_SHARC_CAP").is_ok_and(|v| v == "old")
 }
 
 pub fn set_sharc(on: bool) {
@@ -522,7 +594,7 @@ pub fn set_sharc(on: bool) {
 }
 
 pub fn sharc_on() -> bool {
-    match std::env::var("SOR_PT_SHARC").as_deref() {
+    match sor_fast::env::var("SOR_PT_SHARC").as_deref() {
         Ok("0") | Ok("off") => false,
         Ok("1") | Ok("on") => true,
         _ => SHARC.load(std::sync::atomic::Ordering::Relaxed),
@@ -536,23 +608,51 @@ pub mod sources {
     const PT_COMMON: &str = concat!(include_str!("../backend/pt_common.wgsl"), "\n");
     const PT_LIGHT: &str = concat!(include_str!("../backend/pt_light.wgsl"), "\n");
 
-    fn traced(pass: &str) -> String {
-        format!("enable wgpu_ray_query;\n{COMMON}{TRACE}{PT_COMMON}{PT_LIGHT}{pass}")
+    /// `SOR_RT_SHADER_DIR=folder` (to time a change without a new build):
+    /// takes the traced passes from there instead, `pt_di.wgsl`,
+    /// `pt_gi.wgsl` and `pt_spec.wgsl`, each with all it includes.
+    fn from_dir(pass: &str) -> Option<String> {
+        static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let file = DIR.get_or_init(|| std::env::var_os("SOR_RT_SHADER_DIR").map(Into::into)).as_ref()?.join(pass);
+        match std::fs::read_to_string(&file) {
+            Ok(s) => {
+                eprintln!("ray tracing: shader from {}", file.display());
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("ray tracing: no shader {}, the built-in one instead: {e}", file.display());
+                None
+            }
+        }
     }
 
-    /// Direct light: entries `di_initial`, `di_spatial`.
+    fn traced(file: &str, pass: &str) -> String {
+        from_dir(file).unwrap_or_else(|| format!("enable wgpu_ray_query;\n{COMMON}{TRACE}{}{PT_LIGHT}{pass}", settled()))
+    }
+
+    /// `pt_common.wgsl` with the flags that never change filled in.
+    fn settled() -> String {
+        let [one, two] = super::settled();
+        let mut s = PT_COMMON.to_string();
+        for (name, bits) in [("PT_NEVER", one.0), ("PT_ALWAYS", one.1), ("PT2_NEVER", two.0), ("PT2_ALWAYS", two.1)] {
+            s = s.replace(&format!("const {name}: u32 = 0u;"), &format!("const {name}: u32 = {bits}u;"));
+        }
+        s
+    }
+
+    /// Direct light: entries `di_main`, or `di_initial` and `di_spatial`.
     pub fn di() -> String {
-        traced(include_str!("../backend/pt_di.wgsl"))
+        traced("pt_di.wgsl", include_str!("../backend/pt_di.wgsl"))
     }
 
     /// Bounce light: entries `gi_initial`, `gi_spatial`.
     pub fn gi() -> String {
-        traced(include_str!("../backend/pt_gi.wgsl"))
+        traced("pt_gi.wgsl", include_str!("../backend/pt_gi.wgsl"))
     }
 
     /// Specular and the noisy colour: entry `spec_main`.
     pub fn spec() -> String {
-        traced(include_str!("../backend/pt_spec.wgsl"))
+        traced("pt_spec.wgsl", include_str!("../backend/pt_spec.wgsl"))
     }
 
     /// Radiance cache resolve: entry `sharc_resolve`.
@@ -588,9 +688,9 @@ fn warm_jobs() -> &'static [(String, Vec<super::gpu::WarmEntry>)] {
     JOBS.get_or_init(|| {
         vec![
             (sources::gi(), vec![Compute("gi_initial"), Compute("gi_spatial")]),
-            (sources::di(), vec![Compute("di_initial"), Compute("di_spatial")]),
+            (sources::di(), vec![Compute("di_main"), Compute("di_initial"), Compute("di_spatial")]),
             (sources::spec(), vec![Compute("spec_main")]),
-            (sources::game(), vec![Raster("vs_pt", "fs_pt"), Raster("vs_pt", "fs_pt_solid"), Raster("vs_pt", "fs_pt_blend"), Raster("vs_pt_full", "fs_pt_comp")]),
+            (sources::game(), vec![Raster("vs_pt", "fs_pt"), Raster("vs_pt", "fs_pt_depth"), Raster("vs_pt", "fs_pt_solid"), Raster("vs_pt", "fs_pt_blend"), Raster("vs_pt_full", "fs_pt_comp")]),
             (sources::sharc(), vec![Compute("sharc_resolve")]),
             (sources::denoise(), vec![Compute("dn_temporal"), Compute("dn_atrous"), Compute("dn_remod")]),
         ]
@@ -659,7 +759,8 @@ struct Targets {
     diff_albedo: Image,
     spec_albedo: Image,
     lin_depth: Image,
-    di: [Image; 2],
+    /// Light picks: made when the two passes of direct light first run.
+    di: Option<[Image; 2]>,
     gi_a: [Image; 2],
     gi_b: [Image; 2],
     gi_c: [Image; 2],
@@ -724,7 +825,7 @@ impl Targets {
             diff_albedo: t("pt diffuse albedo", Rgba16Float),
             spec_albedo: t("pt specular albedo", Rgba16Float),
             lin_depth: t("pt linear depth", R32Float),
-            di: [t("pt di reservoirs", Rgba32Float), t("pt di reservoirs", Rgba32Float)],
+            di: None,
             gi_a: [t("pt gi reservoirs a", Rgba32Float), t("pt gi reservoirs a", Rgba32Float)],
             gi_b: [t("pt gi reservoirs b", Rgba16Float), t("pt gi reservoirs b", Rgba16Float)],
             gi_c: [t("pt gi reservoirs c", Rgba16Float), t("pt gi reservoirs c", Rgba16Float)],
@@ -758,9 +859,10 @@ impl Targets {
             self.color,
             self.final_color,
         ];
-        for p in [&self.geo, &self.di, &self.gi_a, &self.gi_b, &self.gi_c, &self.sp_a, &self.sp_b, &self.sp_c] {
+        for p in [&self.geo, &self.gi_a, &self.gi_b, &self.gi_c, &self.sp_a, &self.sp_b, &self.sp_c] {
             v.extend_from_slice(p);
         }
+        v.extend(self.di.iter().flatten());
         v
     }
 
@@ -782,12 +884,16 @@ pub struct PtView {
     frame_buf: Buffer,
     params_buf: Buffer,
     light_buf: Buffer,
+    light_grid: LightGrid,
     step_bufs: [Buffer; 4],
+    di_main: Pipeline,
     di_initial: Pipeline,
     di_spatial: Pipeline,
     gi_initial: Pipeline,
     gi_spatial: Pipeline,
     spec: Pipeline,
+    /// Last frame kept no light picks.
+    di_new: bool,
     dn_temporal: Pipeline,
     dn_atrous: Pipeline,
     dn_remod: Pipeline,
@@ -853,8 +959,11 @@ impl PtView {
             targets: Targets::new(gpu, size),
             frame_buf: gpu.create_buffer("pt frame", FRAME_SIZE, BufferUsage::UNIFORM),
             params_buf: gpu.create_buffer("pt params", PARAMS_SIZE, BufferUsage::UNIFORM),
+            light_grid: LightGrid::default(),
             light_buf: gpu.create_buffer("pt lights", LIGHT_SIZE * 64, BufferUsage::STORAGE),
             step_bufs,
+            di_main: gpu.compute_pipeline("pt di", &di, "di_main"),
+            di_new: true,
             di_initial: gpu.compute_pipeline("pt di initial", &di, "di_initial"),
             di_spatial: gpu.compute_pipeline("pt di spatial", &di, "di_spatial"),
             gi_initial: gpu.compute_pipeline("pt gi initial", &gi, "gi_initial"),
@@ -941,6 +1050,11 @@ impl PtView {
         self.targets.final_color
     }
 
+    /// How the frame to come is traced.
+    pub(super) fn ways(&self) -> Ways {
+        ways(self.frame_index)
+    }
+
     fn groups(&self) -> [u32; 3] {
         [self.size[0].div_ceil(8), self.size[1].div_ceil(8), 1]
     }
@@ -963,11 +1077,17 @@ impl PtView {
         let mut ordered: Vec<&RtLight> = input.lights.iter().filter(|l| matches!(l.kind, RtLightKind::Directional { .. })).collect();
         let dirs = ordered.len() as u32;
         ordered.extend(input.lights.iter().filter(|l| !matches!(l.kind, RtLightKind::Directional { .. })));
-        let mut lights: Vec<GpuLight> = ordered.into_iter().map(GpuLight::from).collect();
+        let mut lights: Vec<GpuLight> = ordered.iter().copied().map(GpuLight::from).collect();
         let count = lights.len() as u32;
         if lights.is_empty() {
             lights.push(GpuLight::zeroed());
         }
+        // A relit area: which of them reach where, behind them.
+        let grid = input.room.filter(|_| input.all_lights && light_grid_on()).and_then(|r| self.light_grid.cells(&ordered, r.lo, r.hi));
+        if let Some(cells) = grid {
+            lights.extend_from_slice(bytemuck::cast_slice(cells));
+        }
+        let grid = if grid.is_some() { FLAG2_LIGHT_GRID } else { 0 };
         let bytes: &[u8] = bytemuck::cast_slice(&lights);
         if bytes.len() as u64 > gpu.buffer_size(self.light_buf) {
             gpu.destroy_buffer(self.light_buf);
@@ -996,9 +1116,16 @@ impl PtView {
                 flags |= bit;
             }
         }
+        // Direct light in one pass where every pixel weighs every light
+        // that reaches it (`di_exact` in pt_di.wgsl).
+        let most = s.max_lights_per_pixel.max(if input.room.is_some() { 16 } else { 1 });
+        let Ways { one_di: one, together, .. } = self.ways();
+        let sure = if input.room.is_some() { count.min(2) } else { dirs };
+        let one = one && flags2() & FLAG2_DI_EXACT != 0 && (grid != 0 || count - sure <= most);
+        let di_new = if std::mem::replace(&mut self.di_new, one) { FLAG2_DI_NEW } else { 0 };
         let params = GpuParams {
             pixel_from_world: input.pixel_from_world,
-            counts: [count, s.max_lights_per_pixel.max(if input.room.is_some() { 16 } else { 1 }), s.spatial_neighbours, flags],
+            counts: [count, most, s.spatial_neighbours, flags],
             counts2: [s.samples.clamp(1, 4), s.bounces.clamp(1, 2), self.frame_index, reset as u32],
             reuse: [s.di_history.max(1.0), s.gi_history.max(1.0), s.spatial_radius.max(1.0), s.spec_max_roughness],
             sky: [input.sky[0], input.sky[1], input.sky[2], if input.room.is_some() { 0.0 } else { s.fill.clamp(0.0, 1.0) }],
@@ -1006,11 +1133,14 @@ impl PtView {
             counts3: {
                 let scale = s.skin_sss * [0.0, 1.0, 3.0][skin_sss() as usize];
                 let keep = if gi_keep { FLAG2_GI_KEEP } else { 0 };
-                [dirs, (scale > 0.0) as u32, (scale * 1000.0).round() as u32, flags2() | keep | (self.gi_turn & 3) << FLAG2_GI_TURN]
+                [dirs, (scale > 0.0) as u32, (scale * 1000.0).round() as u32, flags2() | keep | grid | di_new | (self.gi_turn & 3) << FLAG2_GI_TURN]
             },
         };
         gpu.write_buffer(self.params_buf, 0, bytemuck::bytes_of(&params));
 
+        if !one && self.targets.di.is_none() {
+            self.targets.di = Some(std::array::from_fn(|_| tex(gpu, "pt di reservoirs", self.size, Format::Rgba32Float)));
+        }
         let tg = &self.targets;
         let mut binds = vec![
             Bind::new(0, 0, uniform(self.frame_buf, FRAME_SIZE)),
@@ -1044,27 +1174,9 @@ impl PtView {
         // Turned off: cleared when it comes back on.
         self.sharc_clear = !sharc;
 
-        gpu.timer("pt_di");
-        let mut b = binds.clone();
-        b.extend([
-            t(13, input.albedo),
-            t(14, input.motion),
-            t(15, tg.di[prev]),
-            w(16, tg.di[cur]),
-            w(17, tg.geo[cur]),
-            w(18, tg.normal),
-            w(19, tg.diff_albedo),
-            w(20, tg.spec_albedo),
-            w(21, tg.lin_depth),
-        ]);
-        gpu.dispatch(self.di_initial, &b, groups);
-        let mut b = binds.clone();
-        b.extend([t(13, input.albedo), t(22, tg.di[cur]), t(23, tg.geo[cur]), t(24, input.bake), w(25, tg.sig_d), w(26, tg.sig_s)]);
-        gpu.dispatch(self.di_spatial, &b, groups);
-
-        gpu.timer("pt_gi");
-        let mut b = binds.clone();
-        b.extend([
+        let guides = [t(13, input.albedo), w(17, tg.geo[cur]), w(18, tg.normal), w(19, tg.diff_albedo), w(20, tg.spec_albedo), w(21, tg.lin_depth)];
+        let light = [t(24, input.bake), w(25, tg.sig_d), w(26, tg.sig_s)];
+        let bounce = [
             t(13, input.motion),
             t(14, tg.gi_a[prev]),
             t(15, tg.gi_b[prev]),
@@ -1072,8 +1184,28 @@ impl PtView {
             w(17, tg.gi_a[cur]),
             w(18, tg.gi_b[cur]),
             w(19, tg.gi_c[cur]),
-        ]);
-        gpu.dispatch(self.gi_initial, &b, groups);
+        ];
+        let bounce = [&binds[..], &bounce].concat();
+        gpu.timer("pt_di");
+        if one {
+            let direct = [&binds[..], &guides, &light].concat();
+            if together {
+                // Neither reads what the other writes ("pt_di" times both).
+                gpu.dispatch_together(&[(self.di_main, &direct, groups), (self.gi_initial, &bounce, groups)]);
+            } else {
+                gpu.dispatch(self.di_main, &direct, groups);
+            }
+        } else {
+            let di = tg.di.expect("made above");
+            let b = [&binds[..], &guides, &[t(14, input.motion), t(15, di[prev]), w(16, di[cur])]].concat();
+            gpu.dispatch(self.di_initial, &b, groups);
+            let b = [&binds[..], &light, &[t(13, input.albedo), t(22, di[cur]), t(23, tg.geo[cur])]].concat();
+            gpu.dispatch(self.di_spatial, &b, groups);
+        }
+        if !(one && together) {
+            gpu.timer("pt_gi");
+            gpu.dispatch(self.gi_initial, &bounce, groups);
+        }
         let mut b = binds.clone();
         b.extend([
             t(20, tg.gi_a[cur]),

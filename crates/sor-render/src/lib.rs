@@ -39,6 +39,8 @@ pub mod wide;
 mod native_gs;
 pub mod native_vk;
 mod prof;
+mod sheets;
+mod tex_ahead;
 mod native_frame;
 mod near_fade;
 mod sea;
@@ -52,6 +54,7 @@ mod post_misc;
 mod post_glow;
 mod native_scene;
 mod hd_load;
+mod mem_trim;
 mod tex_prep;
 
 
@@ -93,8 +96,9 @@ mod ui_layer;
 mod taa;
 mod upscale;
 mod photo;
+mod modern_sky;
 mod sky;
-pub use sky::{CloudParams, SkyLight, SKY_MODES};
+pub use sky::{CloudParams, SkyLight, SKY_MODERN, SKY_MODES};
 pub use depth_fx::DOF_LEVELS;
 pub use photo::{HdrDisplay, HdrOut, FOG_LEVELS, HDR_MODES, LENS_LEVELS, MOTION_BLUR, TONE_MAPPING};
 mod ground;
@@ -115,7 +119,12 @@ pub fn xess_available() -> bool {
     sor_upscale::xess::available()
 }
 mod read_out;
+mod live_cloth;
+mod live_fx;
+mod live_hud;
+mod live_post;
 mod replay;
+pub use replay::{Heading, Was};
 mod pc_frame;
 pub use pc_frame::pc_frame_text;
 mod embers;
@@ -123,14 +132,17 @@ mod fixtures;
 mod framegen;
 mod vr;
 pub use framegen::{FgFrame, FgImage, FgSlot};
-pub use vr::{split_rects, split_views, SplitView, VrEye, VrFovea, VrShown, VrTargets, VrView};
+pub use live_hud::LiveHud;
+pub use sor_native::live_hud::Lists as HudLists;
+pub use vr::{Around, split_rects, split_views, SplitView, VrAhead, VrAheadSlot, VrEye, VrFovea, VrShown, VrTargets, VrView};
 mod gpu_prof;
 pub use gpu_prof::{forget_between_gpu_ms, gpu_frame_ms, gpu_log_epoch, gpu_profile_text};
 pub mod post;
 
 pub use thread::RenderThread;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 use sor_gs::draw::{Command, Draw, DrawKind, DrawState, MemRect};
@@ -149,6 +161,24 @@ pub const GAME_DISPLAY: (u32, u32) = (512, 224);
 /// Video memory for decoded game textures, in bytes; the least recently
 /// used go first past it.
 const TEXTURE_BUDGET: u64 = 1024 * 1024 * 1024;
+
+/// Textures this big (1024x1024 and up) are kept long when unused
+/// ([`sheet_keep`]).
+const BIG_TEXELS: u64 = 1 << 20;
+
+/// Whether a draw of the game's own path is of the 3D scene: sent by VU1 and
+/// textured in perspective. Menus and the HUD give plain texel positions
+/// (`fst`), whichever way they are sent.
+fn scene_draw(path: u8, fst: bool) -> bool {
+    path == 1 && !fst
+}
+
+/// `SOR_SHEET_KEEP=0`: big textures leave after 120 unused frames, as
+/// small ones do (the old rule).
+fn sheet_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_SHEET_KEEP").map_or(true, |v| v.trim() != "0"))
+}
 
 /// Default video memory budget for GS frame buffers, in MiB. Buffers not
 /// used in the last two frames are dropped (and rebuilt from GS memory if
@@ -561,6 +591,8 @@ struct PresentUniforms {
     /// Colour filter / hide HUD and photo look (`access`).
     filt: [f32; 4],
     look: [f32; 4],
+    /// HUD layer pixels per picture pixel, and how it is read (`present.wgsl`).
+    hud: [f32; 4],
 }
 
 /// Fixed-function half of a GS blend.
@@ -724,6 +756,8 @@ struct CachedTex {
     last_used: u64,
     /// A memory write's pixels (`blit_pixels`): dropped once submitted.
     one_shot: bool,
+    /// A pack picture of a 3D draw: not kept long ([`sheet_keep`]).
+    scene: bool,
 }
 
 /// One GPU draw recorded for the current batch.
@@ -811,6 +845,8 @@ pub struct Renderer {
     samplers: [gpu::Sampler; 2],
     dummy_depth: gpu::Texture,
     frame: u64,
+    /// The big sheet on its way to video memory (`sheets`).
+    sheet_sending: Option<sheets::Sending>,
     /// The last picture that took a big sheet (see `sheet_turn`).
     sheet_sent: Option<u64>,
     /// Draws seen since creation (for statistics).
@@ -910,6 +946,8 @@ pub struct Renderer {
     atmos: photo::Atmos,
     /// Physical sky and clouds (`sky.rs`).
     sky: sky::Sky,
+    /// The modern sky's clouds (`modern_sky.rs`).
+    modern_sky: modern_sky::ModernSky,
     /// Footprints, dust, wet surfaces (`ground`).
     ground: ground::Ground,
     embers: embers::Embers,
@@ -920,7 +958,7 @@ pub struct Renderer {
     volume: volume::Volume,
     /// Native renderer frames by capture frame number, waiting for their
     /// `Command::Native` marks (see `add_native`).
-    native: std::collections::BTreeMap<u64, sor_native::NativeFrame>,
+    native: std::collections::BTreeMap<u64, std::sync::Arc<sor_native::NativeFrame>>,
     /// Meshes frames asked to free (`NativeFrame::forget`), by frame:
     /// freed once no older frame is left to draw (`flush_forget`).
     forget_wait: Vec<(u64, Vec<sor_native::items::MeshKey>)>,
@@ -938,6 +976,10 @@ pub struct Renderer {
     movie_gpu: native_movie::MovieGpu,
     /// The movie playing, if any (see `movie_view`).
     movie: Option<Movie>,
+    /// Screen pixels per game pixel of the movie shown last (it is shown
+    /// without its black bars, so larger than the rest of the game): the
+    /// subtitles over it are drawn at that size (`hud_up`).
+    movie_zoom: Option<[f32; 2]>,
     /// Pictures presented so far.
     presents: u64,
     /// Game frames executed so far: the clock a movie's hold runs on
@@ -951,6 +993,7 @@ pub struct Renderer {
     movie_3d: u32,
     /// Tells area loads by the level's meshes.
     level_seen: sor_native::warm::LevelSeen,
+    mem: mem_trim::MemTrim,
     /// Native scene items (characters, levels; see `native_scene`).
     scene: native_scene::NativeScene,
     /// Native 2D lists drawn (see `native_ui`), for SOR_RENDER_STATS.
@@ -979,6 +1022,9 @@ pub struct Renderer {
     near_fade: near_fade::NearFade,
     /// Frames between ticks (see `replay`).
     replay: replay::ReplayState,
+    live_fx: live_fx::State,
+    live_hud: live_hud::State,
+    live_cloth: live_cloth::State,
     /// The PC frame (`pc_frame`).
     pc: pc_frame::PcFrame,
     /// While presenting the PC picture: the shown buffer's key and the
@@ -1101,7 +1147,7 @@ impl Renderer {
     }
 
     pub fn with_device(device: gpu::Device, queue: gpu::Queue, mut settings: Settings) -> Self {
-        if let Some(i) = std::env::var("SOR_PARALLAX").ok().and_then(|v| PARALLAX_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim()))) {
+        if let Some(i) = sor_fast::env::var("SOR_PARALLAX").ok().and_then(|v| PARALLAX_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim()))) {
             settings.parallax = i as u8;
         }
         // With an output, the scale always comes from it and the picture's
@@ -1274,7 +1320,7 @@ impl Renderer {
         // by default; `SOR_UI_NATIVE=0` (or `set_hud_native(false)`, the
         // Display menu's "HUD and menus: Original") draws them through the
         // GS path as before.
-        let hud2d = match std::env::var("SOR_UI_NATIVE").as_deref() {
+        let hud2d = match sor_fast::env::var("SOR_UI_NATIVE").as_deref() {
             Ok("0") => None,
             _ => {
                 ui.on = true;
@@ -1295,6 +1341,7 @@ impl Renderer {
             tonemap: Default::default(),
             atmos: Default::default(),
             sky: Default::default(),
+            modern_sky: Default::default(),
             ground: Default::default(),
             embers: Default::default(),
             smoke: Default::default(),
@@ -1305,6 +1352,9 @@ impl Renderer {
             frame_native: Default::default(),
             near_fade: Default::default(),
             replay: Default::default(),
+            live_fx: Default::default(),
+            live_hud: Default::default(),
+            live_cloth: Default::default(),
             pc: Default::default(),
             pc_present_k: None,
             held: BTreeMap::new(),
@@ -1319,10 +1369,12 @@ impl Renderer {
             lowres_px: HashMap::new(),
             movie_gpu: Default::default(),
             movie: None,
+            movie_zoom: None,
             presents: 0,
             movie_clock: 0,
             movie_3d: 0,
             level_seen: Default::default(),
+            mem: Default::default(),
             scene: native_scene::NativeScene::default(),
             ui_native: native_ui::Stats::default(),
             ui_table_tex: native_ui::TableTex::default(),
@@ -1361,6 +1413,7 @@ impl Renderer {
             dummy_depth,
             samplers,
             frame: 0,
+            sheet_sending: None,
             sheet_sent: None,
             draws: 0,
             next_upload_id: 1 << 62,
@@ -1392,11 +1445,11 @@ impl Renderer {
         };
         r.rt_apply();
         // SOR_AA=off|taa|dlss|fsr|xess|fsr1: anti-aliasing for headless runs and tests.
-        if let Some(m) = std::env::var("SOR_AA").ok().and_then(|v| AntiAliasing::parse(&v)) {
+        if let Some(m) = sor_fast::env::var("SOR_AA").ok().and_then(|v| AntiAliasing::parse(&v)) {
             r.set_anti_aliasing(m);
         }
         // SOR_UPSCALE=native|quality|balanced|performance|ultra.
-        if let Some(q) = std::env::var("SOR_UPSCALE").ok().and_then(|v| UpscaleQuality::parse(&v)) {
+        if let Some(q) = sor_fast::env::var("SOR_UPSCALE").ok().and_then(|v| UpscaleQuality::parse(&v)) {
             r.set_upscale_quality(q);
         }
         r
@@ -1475,7 +1528,7 @@ impl Renderer {
     /// dropped; the game redraws its frame buffers every frame, and anything
     /// not redrawn is seeded again from GS memory.
     fn rescale(&mut self, want: [f32; 2]) {
-        if std::env::var_os("SOR_RENDER_STATS").is_some() {
+        if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
                 eprintln!("render scale: {:?} -> {want:?} at frame {}", self.settings.scale, self.frame);
@@ -1487,7 +1540,7 @@ impl Renderer {
         if close {
             return;
         }
-        if std::env::var_os("SOR_RENDER_TRACE").is_some() {
+        if sor_fast::env::var_os("SOR_RENDER_TRACE").is_some() {
             eprintln!("render scale {old:?} -> {want:?}");
         }
         self.settings.scale = want;
@@ -1560,7 +1613,7 @@ impl Renderer {
     /// Frees frame and depth buffers not used in the last two frames, oldest
     /// first, until `extra` more bytes fit in the video memory budget.
     fn make_room(&mut self, extra: u64, keep_target: Option<u32>, keep_depth: Option<u32>) {
-        let mb = std::env::var("SOR_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok());
+        let mb = sor_fast::env::var("SOR_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok());
         let budget = mb.unwrap_or(self.settings.vram_budget_mb as u64) * 1024 * 1024;
         let tbytes = |t: &Target| t.tex.width() as u64 * t.tex.height() as u64 * 8;
         let dbytes = |d: &Depth| d._tex.width() as u64 * d._tex.height() as u64 * 4;
@@ -1589,7 +1642,7 @@ impl Renderer {
                 (None, Some(d)) => self.depths.remove(&d.0).map(|d| dbytes(&d)),
                 (None, None) => break,
             };
-            if std::env::var_os("SOR_RENDER_TRACE").is_some() {
+            if sor_fast::env::var_os("SOR_RENDER_TRACE").is_some() {
                 eprintln!("evicted {} bytes", freed.unwrap_or(0));
             }
             used -= freed.unwrap_or(0);
@@ -1736,19 +1789,52 @@ impl Renderer {
     }
 
     /// Whether the PC copy of a game sheet (text, button icons, HUD art) may
-    /// be drawn in this picture: when it is in video memory already, or
-    /// when no other big one goes there in this picture. They tend to be
-    /// ready together, right after a load, and one takes several
-    /// milliseconds; the game's own sheet is drawn for a picture more.
+    /// be drawn in this picture: when it is in video memory. A small one
+    /// goes there at once; a big one takes several milliseconds, so it goes
+    /// a part a picture (`sheets`), one sheet at a time, and the game's own
+    /// is drawn until then.
     fn sheet_turn(&mut self, h: &font::HiRes) -> bool {
-        const BIG: u32 = 1 << 20;
-        if h.width * h.height < BIG || self.textures.contains_key(&h.id) || font::made_in_place() {
+        if self.textures.contains_key(&h.id) || font::made_in_place() {
             return true;
         }
-        if self.sheet_sent == Some(self.frame) {
+        let big = h.width * h.height >= sheets::BIG;
+        if !sheets::parts_on() {
+            if big && self.sheet_sent == Some(self.frame) {
+                return false;
+            }
+            if big {
+                self.sheet_sent = Some(self.frame);
+            }
+            return true;
+        }
+        let _prof = prof::time(prof::Part::Upload);
+        let (frame, mips) = (self.frame, self.settings.smooth_textures);
+        let mut s = if big {
+            if self.sheet_sent == Some(frame) {
+                return false;
+            }
+            match self.sheet_sending.take() {
+                Some(s) if s.id == h.id => s,
+                // Another one is on its way and still wanted.
+                Some(s) if s.frame + 2 >= frame => {
+                    self.sheet_sending = Some(s);
+                    return false;
+                }
+                _ => sheets::Sending::new(&self.device, h, mips, frame),
+            }
+        } else {
+            sheets::Sending::new(&self.device, h, mips, frame)
+        };
+        if big {
+            self.sheet_sent = Some(frame);
+        }
+        s.frame = frame;
+        if !s.step(&self.queue, h, !big) {
+            self.sheet_sending = Some(s);
             return false;
         }
-        self.sheet_sent = Some(self.frame);
+        let bind = self.make_bind(Some(&s.tex), None, None);
+        self.textures.insert(h.id, CachedTex { bind, tex: s.tex, last_used: frame, one_shot: false, scene: false });
         true
     }
 
@@ -1768,7 +1854,7 @@ impl Renderer {
         } else {
             1
         };
-        if std::env::var_os("SOR_UPLOAD_LOG").is_some() {
+        if sor_fast::env::var_os("SOR_UPLOAD_LOG").is_some() {
             eprintln!("upload f{} {w}x{h} id {id:x} from {}", self.frame, std::panic::Location::caller());
         }
         prof::count(0, 1);
@@ -1834,6 +1920,7 @@ impl Renderer {
                 tex,
                 last_used: self.frame,
                 one_shot,
+                scene: false,
             },
         );
     }
@@ -1858,6 +1945,7 @@ impl Renderer {
         }
         self.replay_new_frame();
         self.pc_slot_report("exec-start");
+        self.live_hud_begin();
         // The list as it is drawn, before anything else looks at the frame.
         let (expanded, fades) = self.drawn_list(cmds);
         let cmds: &[Command] = expanded.as_deref().unwrap_or(cmds);
@@ -1929,7 +2017,7 @@ impl Renderer {
         } else {
             Vec::new()
         };
-        let profiling = std::env::var_os("SOR_RENDER_STATS").is_some();
+        let profiling = sor_fast::env::var_os("SOR_RENDER_STATS").is_some();
         let mut last: Option<(usize, std::time::Instant)> = None;
         // Ray tracing runs after each frame's last native 3D item.
         let rt_points = self.rt_points(cmds, &fades);
@@ -1938,7 +2026,11 @@ impl Renderer {
             self.pc_begin(cmds, &hud, &rt_points, &plan, &fades);
             self.pc_seed_shown(&mut enc);
         }
-        let census = std::env::var_os("SOR_FRAME_CENSUS").is_some();
+        // A game frame nobody sees (only kept for pictures the game places
+        // itself, `set_unseen`): its 3D is drawn as usual for the replays'
+        // bookkeeping (motion history, uploads, HUD layer), but not traced.
+        let light = self.unseen_light();
+        let census = sor_fast::env::var_os("SOR_FRAME_CENSUS").is_some();
         let mut cen: std::collections::BTreeMap<String, u32> = Default::default();
         let mut cen_work = self.work;
         self.gmark(&mut enc, "execute start");
@@ -2031,7 +2123,7 @@ impl Renderer {
                 self.fb_copy = None;
             }
             if self.scene.rhi.is_some() && !self.is_native_scene_item(c) && !self.rhi_keeps_over(c) {
-                if std::env::var_os("SOR_FLUSH_LOG").is_some() && self.scene.waiting.as_ref().is_some_and(|q| !q.items.is_empty()) && self.frame % 60 == 30 {
+                if sor_fast::env::var_os("SOR_FLUSH_LOG").is_some() && self.scene.waiting.as_ref().is_some_and(|q| !q.items.is_empty()) && self.frame % 60 == 30 {
                     let what = match c {
                         Command::Native { frame, anchor, ctx } => format!("native {} into {:#x}", self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| format!("{:?}", std::mem::discriminant(&e.item))).unwrap_or_default(), ctx.frame.fbp()),
                         Command::Draw(d) => format!("draw fbp {:#x} zbp {:#x} tme {} tex {:#x} kind {:?} n {} hud {} path {}", d.state.frame.fbp(), d.state.zbuf.zbp(), d.state.tme, d.state.tex0.tbp0(), d.kind, d.vertices.len(), hud.get(i).copied().unwrap_or(false), d.path),
@@ -2128,6 +2220,9 @@ impl Renderer {
                     };
                     self.art_now = art.get(&i).cloned();
                     let reads = self.pc_reads_swap(&mut enc, &mut b, i);
+                    if self.ui.route && !dbg.skip && self.live_hud_on() {
+                        self.live_hud_draw(i, dbg.replace.as_ref().unwrap_or(d));
+                    }
                     if !dbg.skip && !self.efx_draw(&mut enc, &mut b, i, d, self.ui.route, mem) {
                         self.draw(&mut enc, &mut b, dbg.replace.as_ref().unwrap_or(d), mem);
                         // Audit item 2: a GS-path draw inside a PC tick (effects the fx
@@ -2135,7 +2230,7 @@ impl Renderer {
                         // not counted).
                         if self.drew_gs && self.pc.active && self.pc.layout.is_some() && pc_copy.is_none() && !dbg.skip && self.replay.alpha.is_none() {
                             self.pc.gs_draws += 1;
-                            if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                            if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                                 eprintln!(
                                     "pc: gs-path draw {i} in a pc tick: fbp {:#x} fbw {} psm {:#x} fbmsk {:#x} tme {} tex {:#x} kind {:?} n {} hud {} path {} effect list {}",
                                     d.state.frame.fbp(), d.state.frame.fbw(), d.state.frame.psm(), d.state.frame.fbmsk(), d.state.tme, d.state.tex0.tbp0(), d.kind, d.vertices.len(), self.ui.route, d.path, self.efx.idx.contains(&i)
@@ -2175,11 +2270,14 @@ impl Renderer {
                 // host once it is attached; ignored otherwise.
                 Command::Native { ctx, .. } => {
                     self.draw_native_faded(&mut enc, &mut b, c, fades.get(&i).copied(), mem);
-                    if rt_points.binary_search(&i).is_ok() {
+                    if light && rt_points.binary_search(&i).is_ok() {
+                        self.rt_skip();
+                    } else if rt_points.binary_search(&i).is_ok() {
                         let l = self.gprof_label(c);
                         self.gmark(&mut enc, l);
                         self.rt_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "ray tracing");
+                        self.gpu_start(&mut enc);
                         self.sky_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "sky");
                         self.world_fx_run(&mut enc, &mut b);
@@ -2188,6 +2286,7 @@ impl Renderer {
                         self.embers_run(&mut enc, &mut b, ctx, mem);
                         self.atmos_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "atmosphere");
+                        self.gpu_start(&mut enc);
                     }
                     if near_fade::ends(&fades, i) {
                         self.near_fade_after(&mut enc, &mut b, ctx, mem);
@@ -2252,6 +2351,33 @@ impl Renderer {
         if let Some(tx) = &self.mem_back {
             let _ = tx.try_send(mem);
         }
+    }
+
+    /// unseen-light-v1: whether this game frame's ray tracing, sky,
+    /// world effects and atmosphere are left out: it is unseen (pictures
+    /// the game places itself are on show, `set_unseen`), drawn the PC way
+    /// with its own clear (a tick with no clear is copied as drawn by the
+    /// replays, so it is drawn in full), and not a replay. With path tracing
+    /// at 4K that is most of the frame's GPU time, for a picture never
+    /// shown. `SOR_UNSEEN_LIGHT=0`: drawn in full (old).
+    fn unseen_light(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("SOR_UNSEEN_LIGHT").map_or(true, |v| v.trim() != "0"))
+            && self.replay.unseen
+            && self.replay.alpha.is_none()
+            && self.pc.active
+            && self.pc.layout.is_some()
+            && self.pc.clear.is_some_and(|c| !c.seed)
+            && !self.split_wanted()
+    }
+
+    /// Whether this game frame's 3D scene is prepared but not drawn: the same
+    /// frames `unseen_light` leaves unlit, whose picture nothing reads. The
+    /// pictures between draw the scene themselves. `SOR_UNSEEN_DRAWS=1`:
+    /// drawn all the same (old).
+    fn unseen_draws(&self) -> bool {
+        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*OLD.get_or_init(|| std::env::var("SOR_UNSEEN_DRAWS").is_ok_and(|v| v.trim() == "1")) && self.unseen_light()
     }
 
     pub fn execute_light(&mut self, cmds: &[Command], _mem: &LocalMemory) -> bool {
@@ -2395,6 +2521,7 @@ impl Renderer {
                 }
             }
         }
+        self.live_fx.place = Some(lay.world());
         self.wide.plan(cmds, lay, &is_target)
     }
 
@@ -2408,6 +2535,7 @@ impl Renderer {
             // Native hand-overs (and DLSS, `taa`) recorded since the last
             // submit go first, in order (see `native_scene::Rhi`).
             self.scene.start_recording();
+            self.scene.start_due = false;
             let mut cbs = self.scene.queued.take();
             cbs.push(enc.finish());
             let index = self.queue.submit(cbs);
@@ -2422,8 +2550,26 @@ impl Renderer {
         // writes into frame buffers) now that their draws are submitted.
         let frame = self.frame;
         self.drop_idle_targets();
-        self.textures
-            .retain(|_, t| !t.one_shot && frame.saturating_sub(t.last_used) < 120);
+        if frame % IDLE_DROP_EVERY == 0 {
+            if let Some(h) = self.hud2d.as_mut() {
+                h.keep_layers(self.ui.live_views());
+            }
+            self.taa.up.drop_idle(frame);
+            self.taa.drop_idle();
+            self.tonemap.drop_idle();
+        }
+        // Big ones (HUD, button-prompt and text sheets at 2048x2048, pack
+        // replacements) stay much longer: such a sheet comes back every
+        // few seconds in a fight (a prompt, a banner), and making it again
+        // took 7-8 ms of the render thread (mips made on the CPU). The
+        // budget below still drops them when memory runs short.
+        // `SOR_SHEET_KEEP=0`: every texture goes after 120 frames unused.
+        let keep_big = sheet_keep();
+        self.textures.retain(|_, t| {
+            let s = t.tex.size();
+            let idle = if keep_big && !t.scene && s.width as u64 * s.height as u64 >= BIG_TEXELS { 36_000 } else { 120 };
+            !t.one_shot && frame.saturating_sub(t.last_used) < idle
+        });
         // And keep decoded textures within a budget (oldest out first).
         let bytes = |t: &CachedTex| {
             let s = t.tex.size();
@@ -2445,7 +2591,7 @@ impl Renderer {
                 total -= n;
             }
         }
-        if std::env::var_os("SOR_RENDER_STATS").is_some() && frame >= self.stats_next {
+        if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() && frame >= self.stats_next {
             self.stats_next = frame + 60;
             let w = std::mem::take(&mut self.work);
             let p = std::mem::take(&mut self.prof);
@@ -2474,7 +2620,7 @@ impl Renderer {
             eprintln!("{}", prof::take(60.0));
             eprintln!("{}", gsmem_text());
             // Every 600 frames: where video memory goes (Vulkan allocator).
-            if frame % 600 < 60 || std::env::var_os("SOR_VK_MEMREPORT").is_some() {
+            if frame % 600 < 60 || sor_fast::env::var_os("SOR_VK_MEMREPORT").is_some() {
                 if let Some(r) = self.device.memory_report(30) {
                     eprintln!("{r}");
                 }
@@ -2977,16 +3123,17 @@ impl Renderer {
             self.clamp_target(enc, b, fbp, mem);
         }
         if ui {
-            let size = self.targets[&fbp].tex.size();
+            let up = self.hud_up();
+            let size = ui_layer::scaled(self.targets[&fbp].tex.size(), up);
             // Starting (clearing or resizing) a layer: the HUD renderer's
             // queued draws go first.
-            let starts = !self.ui.layers.get(&fbp).is_some_and(|l| l.frame == self.frame && l.tex.size() == size);
+            let starts = !self.ui.layers.get(&fbp).is_some_and(|l| l.frame == self.frame && l.tex.size() == size && l.up == up);
             if starts {
                 if let Some(un) = self.hud2d.as_mut() {
                     un.flush(&self.device, &self.queue, enc);
                 }
             }
-            self.ui.begin(&self.device, enc, fbp, size, self.frame);
+            self.ui.begin(&self.device, enc, fbp, size, up, self.frame);
             if starts {
                 if let Some(un) = self.hud2d.as_mut() {
                     let l = &self.ui.layers[&fbp];
@@ -3006,7 +3153,12 @@ impl Renderer {
                     let lv = self.ui.view(fbp);
                     (h.floor(lv).clone(), h.ceiling(lv).clone())
                 });
-                self.ui.fold(&self.device, enc, fbp, &self.targets[&fbp].view, bounds);
+                let small = self.hud_shrink(enc, fbp);
+                let (small, bounds) = match small {
+                    Some((v, b)) => (Some(v), b.or_else(|| bounds.map(|_| (self.no_floor.1.clone(), self.no_ceiling.1.clone())))),
+                    None => (None, bounds),
+                };
+                self.ui.fold(&self.device, enc, fbp, &self.targets[&fbp].view, small, bounds);
                 self.fb_copy = None;
                 self.ui.stopped = Some(self.frame);
                 if let Some(t) = self.targets.get_mut(&fbp) {
@@ -3029,7 +3181,12 @@ impl Renderer {
         } else {
             fm
         };
+        // Not for a HUD layer at the screen's size: the copy is the scene's
+        // size, and only alpha can be partly kept there, which a layer does
+        // not store.
+        let hud_up = if ui { self.ui.up(fbp) } else { [1.0, 1.0] };
         let partial = self.clamping == 0
+            && hud_up == [1.0, 1.0]
             && if fb16 {
                 [0x1fu32, 0x3e0, 0x7c00]
                     .iter()
@@ -3138,7 +3295,8 @@ impl Renderer {
                     && d.kind == sor_gs::draw::DrawKind::Sprites
                     && (1..=5).contains(&mode)
                 {
-                    uv_shift = sprite_uv_shift(&d.vertices, self.scale_of(fbp));
+                    let s = self.scale_of(fbp);
+                    uv_shift = sprite_uv_shift(&d.vertices, [s[0] * hud_up[0], s[1] * hud_up[1]]);
                 }
             } else if let Some((h, w, hh)) = self
                 .art_now
@@ -3265,13 +3423,21 @@ impl Renderer {
                 u.opt[2] = 1;
             } else if let Some(h) = d.texture.as_ref().and_then(|t| {
                 let t = t.get(mem);
-                let r = self.texture_replacer.as_mut()?.replace(t)?;
+                let packs = self.texture_replacer.as_mut()?;
+                // A 3D draw (the game's own path, while an area's native one
+                // starts): nothing to keep for a menu.
+                let r = if scene_draw(d.path, st.fst) { packs.replace(t)? } else { packs.replace_ui(t)? };
                 Some((r, t.width, t.height))
             }) {
                 // A mod's texture pack: the replacement, read through the
                 // upscaled-source path when it is larger than the original.
                 let (r, w, hh) = h;
+                // A sheet a 2D draw has used keeps its long stay.
+                let scene = scene_draw(d.path, st.fst) && self.textures.get(&r.id).is_none_or(|c| c.scene);
                 self.upload(r.id, r.width, r.height, &r.texels);
+                if let Some(c) = self.textures.get_mut(&r.id) {
+                    c.scene = scene;
+                }
                 tex_bind = TexBind::Cached(r.id);
                 let (sx, sy) = (r.width as f32 / w.max(1) as f32, r.height as f32 / hh.max(1) as f32);
                 if sx.max(sy) > 1.001 {
@@ -3298,7 +3464,7 @@ impl Renderer {
                     u.opt[0] = 1 + c.wms();
                 }
                 // 2D art drawn with nearest sampling: sharp bilinear.
-                let sharp = self.settings.scale[0].max(self.settings.scale[1]).round() as u32;
+                let sharp = (self.settings.scale[0] * hud_up[0]).max(self.settings.scale[1] * hud_up[1]).round() as u32;
                 if self.settings.smooth_2d && st.fst && sharp > 1 && !st.tex1.mmag() {
                     u.opt[1] = sharp;
                 }
@@ -3317,6 +3483,7 @@ impl Renderer {
             self.pending_dst = None;
         }
         let [sx, sy] = self.scale_of(fbp);
+        let (sx, sy) = (sx * hud_up[0], sy * hud_up[1]);
         u.rt = [tw as f32, th as f32, depth_scale(st), 1.0];
         u.sc[2] = 0.5 / sx;
         u.sc[3] = 0.5 / sy;
@@ -3448,7 +3615,7 @@ impl Renderer {
         // `snap_sprites`).
         let snapped = (snap && shift.is_none() && self.clamping == 0 && self.settings.scale.iter().any(|&s| s > 1.001))
             .then(|| snap_sprites(&d.vertices));
-        let verts: Vec<GpuVertex> = snapped
+        let mut verts: Vec<GpuVertex> = snapped
             .as_deref()
             .unwrap_or(&d.vertices)
             .iter()
@@ -3509,6 +3676,14 @@ impl Renderer {
                         TexBind::Cached(id) => self.textures.get(id).map(|t| t.tex.clone()),
                         _ => None,
                     };
+                    if bl.neg && shift.is_some() && u.opt[2] == 1 {
+                        // The dark copies around an outlined character, off
+                        // the redrawn sheet: softened into one edge.
+                        u.opt[2] = 2;
+                        for q in verts.chunks_exact_mut(6) {
+                            font::widen_soft(q);
+                        }
+                    }
                     let p = sor_ui::UiParams {
                         rt: u.rt,
                         tex: u.tex,
@@ -3644,7 +3819,7 @@ impl Renderer {
                     self.flush(enc, b);
                     let size = self.targets[&fbp].tex.size();
                     if let Some(l) = self.ui.layers.remove(&src) {
-                        if l.tex.size() == size {
+                        if l.fits(size) {
                             self.ui.drop_layer(fbp);
                             self.ui.layers.insert(fbp, l);
                         } else {
@@ -3831,7 +4006,7 @@ impl Renderer {
                 && !(!wrote16 && matches!(p, psm::CT16 | psm::CT16S));
             let full = [0, 0, 4096, 4096];
             // SOR_FB_COPY_FULL=1: one whole copy per draw, as before (checks).
-            let old_way = std::env::var_os("SOR_FB_COPY_FULL").is_some();
+            let old_way = sor_fast::env::var_os("SOR_FB_COPY_FULL").is_some();
             let need = if plain && !old_way { read.unwrap_or(full) } else { full };
             // Made (or remade, which forgets `fb_copy`) before the check.
             let copy = self.scratch(0, &key);
@@ -3984,7 +4159,7 @@ impl Renderer {
             .map(|d| d.width == w && d.height == h)
             .unwrap_or(false);
         if !ok {
-            if std::env::var_os("SOR_RENDER_TRACE").is_some() {
+            if sor_fast::env::var_os("SOR_RENDER_TRACE").is_some() {
                 eprintln!("depth {zbp:#x} (re)created {w}x{h} draw {}", self.draws);
             }
             let (pw, ph) = self.px(w, h);
@@ -4095,13 +4270,18 @@ impl Renderer {
                 zbp = zbp.or(draws[j].zbp);
                 j += 1;
             }
+            // A HUD layer at the screen's size (`hud_up`) has no depth buffer
+            // of its size; the draws come without one.
+            let zbp = zbp.filter(|_| !draws[i].ui || self.ui.up(draws[i].fbp) == [1.0, 1.0]);
             runs.push((i, j, zbp));
             i = j;
         }
         let no_depth = Some((gpu::CompareFunction::Always, false));
         let pipe_for = |r: &Recorded, zbp: Option<u32>| {
             let mut k = r.pipe;
-            if zbp.is_some() && r.zbp.is_none() {
+            if zbp.is_none() {
+                k.depth = None;
+            } else if r.zbp.is_none() {
                 k.depth = no_depth;
             }
             k
@@ -4119,6 +4299,8 @@ impl Renderer {
         for &(i, j, zbp) in &runs {
             let fbp = draws[i].fbp;
             let [sx, sy] = if draws[i].ui { self.settings.scale } else { self.scale_of(fbp) };
+            let up = if draws[i].ui { self.ui.up(fbp) } else { [1.0, 1.0] };
+            let (sx, sy) = (sx * up[0], sy * up[1]);
             let target = &self.targets[&fbp];
             let color_view = if draws[i].ui {
                 match self.ui.layers.get(&fbp) {
@@ -4164,7 +4346,8 @@ impl Renderer {
                 self.fresh_depth.retain(|&d| d != z);
             }
             pass.set_vertex_buffer(0, vbuf.slice(..));
-            let (tw, th) = (target.tex.width(), target.tex.height());
+            let size = ui_layer::scaled(target.tex.size(), up);
+            let (tw, th) = (size.width, size.height);
             let fx = |v: u32| ((v as f32 * sx).round() as u32).min(tw);
             let fy = |v: u32| ((v as f32 * sy).round() as u32).min(th);
             for r in &draws[i..j] {
@@ -4353,6 +4536,7 @@ impl Renderer {
             .unwrap_or(((w as f32 * sx) as u32, (h as f32 * sy) as u32));
         // A movie: its picture alone, filling the screen (see `movie_view`).
         let movie = self.movie_view(&circ[main], ow, oh);
+        self.movie_zoom = movie.map(|(f, v)| [v[2] / (f[2] * circ[main].width.max(1) as f32), v[3] / (f[3] * circ[main].height.max(1) as f32)]);
         // An in-game cutscene shown at the game's 4:3 framing: the middle
         // of the wide picture.
         let crop = if movie.is_some() {
@@ -4427,6 +4611,14 @@ impl Renderer {
             ],
             ..Default::default()
         };
+        // Without an upscaled picture (which brings its HUD along) a HUD
+        // layer drawn finer than the picture is read at its own size.
+        let hud_k = if up.is_none() { self.ui.up(main_key) } else { [1.0, 1.0] };
+        if hud_k != [1.0, 1.0] {
+            let r = if main == 0 { pu.r1 } else { pu.r2 };
+            let one = (0..2).all(|i| (r[2 + i] * hud_k[i] - vp[2 + i]).abs() < 1.0);
+            pu.hud = [hud_k[0], hud_k[1], if one { 1.0 } else { 2.0 }, 0.0];
+        }
         pu.out = self.present_hdr_uniforms();
         (pu.filt, pu.look) = access::present_fields();
         if self.vr.hide_hud {
@@ -4436,19 +4628,21 @@ impl Renderer {
         // Frame generation: picture-sized targets for the HUD-less picture
         // and the HUD layer (`framegen`).
         let fg_targets = self.fg_targets(vp, out_format);
+        self.tonemap.between = self.replay_alpha().is_some();
         // An upscaled picture shown texel for texel, nothing but the HUD
         // over it: one pass does the rest (`photo::Tonemap::show`).
         let mut shown = None;
         if let Some(u) = up.as_ref().filter(|u| !u.finished && self.one_show_ready()) {
             let r = if main == 0 { pu.r1 } else { pu.r2 };
+            let bounds = self.hud2d.as_ref().and_then(|h| h.bounds(&u.ui)).map(|(m, mc)| (m.clone(), mc.clone()));
             let plain = !pp_any
                 && movie.is_none()
                 && fill_share == 0.0
                 && fg_targets.is_none()
                 && self.vr.hud_to.is_none()
-                // Headings with a floor and a ceiling (`sor_ui`): the one
-                // pass has no room for those, and they would turn black.
-                && self.hud2d.as_ref().is_none_or(|h| h.bounds(&u.ui).is_none())
+                // Headings with a floor and a ceiling (`sor_ui`) took the
+                // passes apart before (`SOR_SHOW_BOUNDS=0`).
+                && (bounds.is_none() || std::env::var("SOR_SHOW_BOUNDS").map_or(true, |v| v != "0"))
                 // No colour filter (y is its strength), HUD shown, no crosshair.
                 && [pu.filt[0], pu.filt[2], pu.filt[3]] == [0.0; 3]
                 && pu.look == [1.0, 1.0, 0.0, 0.0]
@@ -4460,10 +4654,15 @@ impl Renderer {
                     let s = photo::Show {
                         src: &u.tex,
                         sharpen: u.sharpen,
+                        linear: u.linear,
                         rect: r,
                         tone,
                         hud: &u.ui,
-                        hud_map: [1.0 / u.k[0], 1.0 / u.k[1], u.origin[0], u.origin[1]],
+                        // The first picture takes that way whatever is on
+                        // it (nothing to hold: the same picture), so its
+                        // pipeline isn't made when a choice pops up.
+                        bounds: bounds.as_ref().map(|(m, mc)| (m, mc)).or((!self.tonemap.bounds_ready).then_some((&self.no_floor.1, &self.no_ceiling.1))),
+                        hud_map: [u.hud_step[0], u.hud_step[1], u.hud_origin[0], u.hud_origin[1]],
                         signal: pu.out,
                         dst: &dst,
                         size: [ow, oh],
@@ -4473,6 +4672,7 @@ impl Renderer {
                     if let Some(mut hook) = native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) {
                         if self.tonemap.show(&self.device, &mut enc, &mut hook, &s) {
                             shown = Some(out);
+                            self.tonemap.bounds_ready = true;
                         }
                     }
                 }
@@ -4663,6 +4863,7 @@ impl Renderer {
         // VR: the HUD layer on its own, for the headset's HUD panel.
         if let Some(dst) = self.vr.hud_to.take() {
             let r = if main == 0 { pu.r1 } else { pu.r2 };
+            let r = [r[0] * hud_k[0], r[1] * hud_k[1], r[2] * hud_k[0], r[3] * hud_k[1]];
             let layers = [ui_of(main), floor_of(main), ceiling_of(main)];
             vr::hud_pass(&self.device, &self.queue, &mut self.vr.pipes, &mut enc, layers, r, &dst);
             self.vr.hud_written = true;
@@ -4751,6 +4952,7 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             let r = if main == 0 { pu.r1 } else { pu.r2 };
+            let r = [r[0] * hud_k[0], r[1] * hud_k[1], r[2] * hud_k[0], r[3] * hud_k[1]];
             vr::hud_pass(
                 &self.device,
                 &self.queue,
@@ -4791,7 +4993,7 @@ impl Renderer {
             && !self.settings.cutscenes_43
             && self.settings.output.is_some()
             && self.settings.keep_aspect
-            && !std::env::var("SOR_MOVIE_FILL").is_ok_and(|v| v == "0")
+            && !sor_fast::env::var("SOR_MOVIE_FILL").is_ok_and(|v| v == "0")
     }
 
     /// `d` moved up onto the picture when it is a subtitle in the bottom
@@ -4929,7 +5131,7 @@ impl Renderer {
             });
         }
         let m = self.movie.filter(|m| active(m, self.movie_now()))?;
-        if self.settings.output.is_none() || !self.settings.keep_aspect || std::env::var("SOR_MOVIE_FILL").is_ok_and(|v| v == "0")
+        if self.settings.output.is_none() || !self.settings.keep_aspect || sor_fast::env::var("SOR_MOVIE_FILL").is_ok_and(|v| v == "0")
         {
             return None;
         }
@@ -5008,6 +5210,7 @@ impl Renderer {
     }
 
     pub fn add_native(&mut self, mut f: sor_native::NativeFrame) {
+        self.live_cloth_note(&f);
         let mut w = prof::AddNative::start(&f);
         self.native_uploads(&mut f.uploads);
         w.lap(0);
@@ -5018,7 +5221,7 @@ impl Renderer {
         if !f.forget.is_empty() {
             self.forget_wait.push((f.frame, std::mem::take(&mut f.forget)));
         }
-        self.native.insert(f.frame, f);
+        self.native.insert(f.frame, std::sync::Arc::new(f));
         while self.native.len() > 16 {
             self.native.pop_first();
         }
@@ -5139,9 +5342,9 @@ impl Renderer {
             }
             out.push(c.clone());
             let Command::Native { frame, anchor, ctx } = c else { continue };
-            let table = self.native.get(frame).and_then(|f| f.tex_table.clone()).filter(|_| sor_native::textab::enabled());
+            let table = self.native.get(frame).and_then(|f| f.tex_table.clone().filter(|_| f.table_only || sor_native::textab::enabled()));
             let item = self.native.get(frame).and_then(|f| f.entries.get(*anchor as usize)).map(|e| &e.item);
-            if std::env::var_os("SOR_NATIVE_HIDE").is_some() {
+            if sor_fast::env::var_os("SOR_NATIVE_HIDE").is_some() {
                 continue;
             }
             // The PC HUD: drawn from the game's records, each draw tagged
@@ -5154,6 +5357,10 @@ impl Renderer {
                 self.ui_native.lists += 1;
                 self.ui_native.draws += draws.len() as u64;
                 self.ui_native.missing += missing;
+                if self.live_hud_on() {
+                    let list = list.clone();
+                    self.live_hud_list(&list, ctx, table.clone(), out.len(), &draws);
+                }
                 out.extend(draws);
                 continue;
             }
@@ -5163,6 +5370,9 @@ impl Renderer {
             let (draws, missing) = native_ui::assemble(list, ctx, table.as_deref().map(|t| (t, &mut table_tex)));
             if list.ot == native_scene::efx::EFFECT_OT && self.efx.on() {
                 self.efx.idx.extend(out.len()..out.len() + draws.len());
+                if self.replay.alpha.is_none() {
+                    self.live_fx_mark(out.len(), ctx, table.clone());
+                }
             }
             self.ui_native.lists += 1;
             self.ui_native.draws += draws.len() as u64;
@@ -5203,7 +5413,7 @@ impl Renderer {
             }
             _ => false,
         };
-        joins && std::env::var_os("SOR_NATIVE_HIDE").is_none()
+        joins && sor_fast::env::var_os("SOR_NATIVE_HIDE").is_none()
     }
 
     fn draw_native(
@@ -5230,31 +5440,35 @@ impl Renderer {
             prof::step("forget meshes");
             self.flush_forget();
         }
-        prof::step("copy item");
-        let Some(item) = self
-            .native
-            .get(&frame)
-            .and_then(|f| f.entries.get(anchor as usize))
-            .map(|e| e.item.clone())
-        else {
-            return;
-        };
+        let Some(held) = self.native.get(&frame).cloned() else { return };
+        let Some(entry) = held.entries.get(anchor as usize) else { return };
         // The textures as the game had them loaded when this frame was
         // captured (`sor_native::textab`).
-        self.scene.tex_table = self.native.get(&frame).and_then(|f| f.tex_table.clone()).filter(|_| sor_native::textab::enabled());
-        if let Some(f) = self.native.get(&frame) {
-            self.atmos.depth_fx.area = f.area_fx;
-        }
-        prof::step("replay item");
-        let item = self.replay_item(item);
-        // A VR eye (`vr`): the eye's camera on top.
-        let item = self.vr_move(item, ctx);
+        self.scene.tex_table = held.tex_table.clone().filter(|_| held.table_only || sor_native::textab::enabled());
+        self.atmos.depth_fx.area = held.area_fx;
+        // A game frame's item is drawn as it is; an in-between picture and a
+        // VR eye (`vr`: the eye's camera on top) move a copy of it.
+        let moved = if self.replay.alpha.is_some() || self.vr.eye.is_some() {
+            prof::step("copy item");
+            let item = entry.item.clone();
+            if self.replay.alpha.is_none() {
+                self.note_item(&item);
+            }
+            prof::step("replay item");
+            let item = self.replay_item(item);
+            Some(self.vr_move(item, ctx))
+        } else {
+            prof::step("replay item");
+            self.note_item(&entry.item);
+            None
+        };
+        let item = moved.as_ref().unwrap_or(&entry.item);
         // SOR_NATIVE_HIDE=1 skips drawing native items (to check that they,
         // not the GS path, draw what they own: those areas go black).
-        if std::env::var_os("SOR_NATIVE_HIDE").is_some() {
+        if sor_fast::env::var_os("SOR_NATIVE_HIDE").is_some() {
             return;
         }
-        prof::step(match &item {
+        prof::step(match item {
             sor_native::Item::Movie(_) => "movie",
             sor_native::Item::Models(_) => "models: rest",
             sor_native::Item::Stage(_) => "level: rest",
@@ -5266,7 +5480,7 @@ impl Renderer {
             _ => "other item",
         });
         match item {
-            sor_native::Item::Movie(m) if self.draw_movie_native(enc, b, &m, mem) => {}
+            sor_native::Item::Movie(m) if self.draw_movie_native(enc, b, m, mem) => {}
             sor_native::Item::Movie(m) => {
                 // The decoded picture, written where the game's upload went;
                 // drawn smoothly like any CPU-written picture (`lowres`).
@@ -5289,13 +5503,13 @@ impl Renderer {
                 };
                 self.mem_write(enc, b, &rect, &px);
             }
-            sor_native::Item::Models(m) => self.draw_models(enc, b, &m, ctx, mem),
-            sor_native::Item::Stage(m) => self.draw_stage(enc, b, &m, ctx, mem),
-            sor_native::Item::Fx(m) => self.draw_fx(enc, b, &m, ctx, mem),
-            sor_native::Item::Shadows(s) => self.draw_shadows(enc, b, &s, ctx, mem),
-            sor_native::Item::Water(m) => self.draw_water(enc, b, &m, ctx, mem),
-            sor_native::Item::Post(p) => self.draw_post(enc, b, &p, ctx, mem, frame),
-            sor_native::Item::Frame(f) => self.draw_frame_op(enc, b, &f, ctx, mem),
+            sor_native::Item::Models(m) => self.draw_models(enc, b, m, ctx, mem),
+            sor_native::Item::Stage(m) => self.draw_stage(enc, b, m, ctx, mem),
+            sor_native::Item::Fx(m) => self.draw_fx(enc, b, m, ctx, mem),
+            sor_native::Item::Shadows(s) => self.draw_shadows(enc, b, s, ctx, mem),
+            sor_native::Item::Water(m) => self.draw_water(enc, b, m, ctx, mem),
+            sor_native::Item::Post(p) => self.draw_post(enc, b, p, ctx, mem, frame),
+            sor_native::Item::Frame(f) => self.draw_frame_op(enc, b, f, ctx, mem),
             // Already in the command list as draws (`expand_native_ui`).
             sor_native::Item::Ui(_) | sor_native::Item::Hud(_) => {}
             // Later phases draw these.
@@ -5381,7 +5595,7 @@ impl Renderer {
     /// Parallax occlusion mapping on native level geometry: 0 off .. 3 high
     /// (`Settings::parallax`). `SOR_PARALLAX=off|low|medium|high` overrides.
     pub fn set_parallax(&mut self, level: u8) {
-        let env = std::env::var("SOR_PARALLAX").ok().and_then(|v| PARALLAX_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())));
+        let env = sor_fast::env::var("SOR_PARALLAX").ok().and_then(|v| PARALLAX_LEVELS.iter().position(|&n| n.eq_ignore_ascii_case(v.trim())));
         self.settings.parallax = env.map_or(level, |i| i as u8).min(3);
     }
 

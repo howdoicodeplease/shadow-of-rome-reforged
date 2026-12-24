@@ -82,9 +82,9 @@ fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
 }
 
 /// Resources at least this big get their own heap (committed): placed in
-/// the allocator's shared 256 MB heaps they leave holes that keep whole
-/// heaps alive after they are freed.
-pub(crate) const COMMITTED_MIN: u64 = 16 << 20;
+/// the allocator's shared heaps they leave holes that keep whole heaps
+/// alive after they are freed, and a 32 MB heap holds few of them.
+pub(crate) const COMMITTED_MIN: u64 = 8 << 20;
 
 /// `SOR_DX12_COMMITTED=0`: place big resources in shared heaps (old way).
 pub(crate) fn committed_on() -> bool {
@@ -176,7 +176,7 @@ impl Context {
     pub fn memory_report(&self, top: usize) -> Option<(u64, u64, usize, usize, Vec<(String, u64, usize)>)> {
         let g = self.allocator.lock().unwrap();
         let r = g.as_ref()?.generate_report();
-        let mut by: std::collections::HashMap<&str, (u64, usize)> = std::collections::HashMap::new();
+        let mut by: sor_fast::HashMap<&str, (u64, usize)> = sor_fast::HashMap::new();
         for a in &r.allocations {
             let e = by.entry(a.name.as_str()).or_default();
             e.0 += a.size;
@@ -216,7 +216,7 @@ impl Context {
             // SAFETY: query on a live adapter.
             let Ok(desc) = (unsafe { a.GetDesc1() }) else { continue };
             let name = adapter_name(&desc);
-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 && std::env::var("RHI_DX12_WARP").is_err() {
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 && sor_fast::env::var("RHI_DX12_WARP").is_err() {
                 why.push(format!("{name}: software"));
                 continue;
             }
@@ -282,7 +282,14 @@ impl Context {
                 _ => gpu_allocator::d3d12::ID3D12DeviceVersion::Device(device.clone()),
             },
             debug_settings: Default::default(),
-            allocation_sizes: Default::default(),
+            // 32 MB shared heaps (default 256, 64 for uploads): a heap is
+            // only freed when it is empty, so what stays of an area keeps
+            // every heap it is spread over (1344 MB held for 939 used in
+            // the arena). `SOR_DX12_HEAP_MB` sets it, 256 is the old way.
+            allocation_sizes: {
+                let mb = std::env::var("SOR_DX12_HEAP_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(32);
+                gpu_allocator::AllocationSizes::new(mb << 20, mb.min(64) << 20)
+            },
         })
         .map_err(|e| Error::Alloc(e.to_string()))?;
         let heaps = Heaps::new(&device)?;

@@ -234,6 +234,15 @@ fn blas_flags(d: &BlasDesc) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLA
     }
 }
 
+/// Of a BLAS over several meshes.
+fn joined_flags(parts: &[BlasDesc]) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    if parts[0].refit {
+        dxr::refit_flags()
+    } else {
+        dxr::build_flags(false)
+    }
+}
+
 struct BlasRec {
     buf: RawResource,
     scratch: RawResource,
@@ -403,6 +412,7 @@ fn vertex_format(f: VertexFormat) -> DXGI_FORMAT {
 fn compare(c: Compare) -> D3D12_COMPARISON_FUNC {
     match c {
         Compare::Always => D3D12_COMPARISON_FUNC_ALWAYS,
+        Compare::Equal => D3D12_COMPARISON_FUNC_EQUAL,
         Compare::Greater => D3D12_COMPARISON_FUNC_GREATER,
         Compare::GreaterEqual => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
         Compare::Less => D3D12_COMPARISON_FUNC_LESS,
@@ -512,7 +522,7 @@ impl RtDx12 {
     /// its own command list.
     pub fn standalone() -> rhi_dx12::Result<Self> {
         let ctx = Arc::new(Context::new(&Options {
-            validation: std::env::var_os("RHI_DX12_VALIDATION").is_some(),
+            validation: sor_fast::env::var_os("RHI_DX12_VALIDATION").is_some(),
             prefer: std::env::var("RHI_DX12_ADAPTER").ok(),
         })?);
         let mut s = Self::new(ctx)?;
@@ -1276,6 +1286,24 @@ impl RtGpu for RtDx12 {
         }
     }
 
+    fn copy_buffer(&mut self, src: Buffer, dst: Buffer, size: u64) -> bool {
+        if !self.recording() {
+            return false;
+        }
+        if size == 0 {
+            return true;
+        }
+        assert!(size <= self.buffers.get(src.0).size && size <= self.buffers.get(dst.0).size, "rt_dx12: copy past the end of a buffer");
+        let list = self.list.clone().unwrap();
+        let mut n = Needs::default();
+        n.add(Key::Buf(src.0), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        n.add(Key::Buf(dst.0), D3D12_RESOURCE_STATE_COPY_DEST);
+        self.barriers(&list, &n);
+        // SAFETY: recording list; both buffers live and big enough.
+        unsafe { list.CopyBufferRegion(&self.buffers.get(dst.0).res.raw, 0, &self.buffers.get(src.0).res.raw, 0, size) };
+        true
+    }
+
     fn create_image_mips(&mut self, desc: &ImageDesc, mips: u32) -> Image {
         let u = desc.usage;
         let depth = desc.format.is_depth();
@@ -1505,10 +1533,10 @@ impl RtGpu for RtDx12 {
 
     fn create_joined_blas(&mut self, parts: &[BlasDesc]) -> Blas {
         let geometries: Vec<_> = parts.iter().map(|d| dxr::triangles(0, 12, d.vertex_count, 0, d.index_count, d.opaque)).collect();
-        let inputs = dxr::blas_inputs_of(&geometries, dxr::build_flags(false));
+        let inputs = dxr::blas_inputs_of(&geometries, joined_flags(parts));
         let info = dxr::prebuild(self.dxr(), &inputs);
         let buf = dxr::as_buffer(&self.ctx, info.ResultDataMaxSizeInBytes, "rt joined blas").expect("rt_dx12: BLAS memory");
-        let scratch = dxr::scratch_buffer(&self.ctx, info.ScratchDataSizeInBytes, "rt joined blas scratch").expect("rt_dx12: BLAS scratch memory");
+        let scratch = dxr::scratch_buffer(&self.ctx, info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes), "rt joined blas scratch").expect("rt_dx12: BLAS scratch memory");
         Blas(self.blases.insert(BlasRec { buf, scratch, desc: parts[0], joined: parts.to_vec() }))
     }
 
@@ -1521,21 +1549,9 @@ impl RtGpu for RtDx12 {
             needs.add(Key::Buf(b.indices.0), SHADER_READ);
         }
         self.barriers(&list, &needs);
-        let rec = self.blases.get(blas.0);
-        assert_eq!(rec.joined.len(), parts.len(), "rt_dx12: a joined BLAS is built from the meshes it was made for");
-        let geometries: Vec<_> = rec
-            .joined
-            .iter()
-            .zip(parts)
-            .map(|(d, b)| {
-                let v = self.buffers.get(b.vertices.0).res.address() + b.first_vertex as u64 * b.vertex_stride as u64;
-                let i = self.buffers.get(b.indices.0).res.address() + b.first_index as u64 * 4;
-                dxr::triangles(v, b.vertex_stride as u64, d.vertex_count, i, d.index_count, d.opaque)
-            })
-            .collect();
         // The TLAS build after it waits for it (`build_acceleration_structures`
         // starts with a barrier).
-        dxr::build(&list4, &dxr::blas_inputs_of(&geometries, dxr::build_flags(false)), rec.buf.address(), rec.scratch.address());
+        self.record_blas(&list4, blas, parts);
     }
 
     fn create_tlas(&mut self, max_instances: u32) -> Tlas {
@@ -1597,17 +1613,8 @@ impl RtGpu for RtDx12 {
         // Earlier ray queries and builds that read or wrote these
         // structures finish first.
         dxr::uav_barrier(&list, None);
-        for b in blas {
-            let rec = self.blases.get(b.blas.0);
-            let v = self.buffers.get(b.vertices.0).res.address() + b.first_vertex as u64 * b.vertex_stride as u64;
-            let i = self.buffers.get(b.indices.0).res.address() + b.first_index as u64 * 4;
-            let geometry = dxr::triangles(v, b.vertex_stride as u64, rec.desc.vertex_count, i, rec.desc.index_count, rec.desc.opaque);
-            let inputs = dxr::blas_inputs(&geometry, blas_flags(&rec.desc));
-            if b.update {
-                dxr::update(&list4, &inputs, rec.buf.address(), rec.scratch.address());
-            } else {
-                dxr::build(&list4, &inputs, rec.buf.address(), rec.scratch.address());
-            }
+        for parts in blas.chunk_by(|a, b| a.blas == b.blas) {
+            self.record_blas(&list4, parts[0].blas, parts);
         }
         if !blas.is_empty() {
             dxr::uav_barrier(&list, None);
@@ -1632,16 +1639,26 @@ impl RtGpu for RtDx12 {
     }
 
     fn dispatch(&mut self, pipeline: Pipeline, binds: &[Bind], groups: [u32; 3]) {
+        self.dispatch_together(&[(pipeline, binds, groups)]);
+    }
+
+    fn dispatch_together(&mut self, all: &[(Pipeline, &[Bind], [u32; 3])]) {
         let list = self.must_record("dispatch");
-        let pi = pipeline.0 as usize;
-        assert!(self.pipes[pi].compute, "rt_dx12: {} is not a compute pipeline", self.pipes[pi].label);
+        // Every barrier first: none between them, so none waits for another.
         let mut needs = Needs::default();
-        self.bind_needs(&self.pipes[pi], binds, &mut needs);
+        for &(pipeline, binds, _) in all {
+            let pipe = &self.pipes[pipeline.0 as usize];
+            assert!(pipe.compute, "rt_dx12: {} is not a compute pipeline", pipe.label);
+            self.bind_needs(pipe, binds, &mut needs);
+        }
         self.barriers(&list, &needs);
-        let tables = self.write_tables(pi, binds);
-        self.bind_pipeline(&list, pi, &tables);
-        // SAFETY: recording list with a compute pipeline and its tables bound.
-        unsafe { list.Dispatch(groups[0], groups[1], groups[2]) };
+        for &(pipeline, binds, groups) in all {
+            let pi = pipeline.0 as usize;
+            let tables = self.write_tables(pi, binds);
+            self.bind_pipeline(&list, pi, &tables);
+            // SAFETY: recording list with a compute pipeline and its tables bound.
+            unsafe { list.Dispatch(groups[0], groups[1], groups[2]) };
+        }
     }
 
     fn render_steps(&mut self, colors: &[Attachment], depth: Option<DepthAttachment>, steps: &[(Pipeline, &[Draw])]) {
@@ -1760,6 +1777,23 @@ impl RtGpu for RtDx12 {
                 }
             }
             self.pipes[pi].groups = groups;
+        }
+    }
+
+    fn copy_layers(&mut self, src: Image, dst: Image) {
+        let list = self.must_record("copy_layers");
+        let mut needs = Needs::default();
+        needs.add(Key::Img(src.0), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        needs.add(Key::Img(dst.0), D3D12_RESOURCE_STATE_COPY_DEST);
+        self.barriers(&list, &needs);
+        let (s, d) = (self.images.get(src.0), self.images.get(dst.0));
+        assert!(s.size == d.size && s.format == d.format && s.mips == d.mips && s.layers <= d.layers, "rt_dx12: copy_layers between unlike images");
+        // Subresources run through a layer's mips, then to the next layer,
+        // so with equal mips the numbers are the same in both.
+        for i in 0..s.layers * s.mips {
+            // SAFETY: recording list; both images are live, in the copy
+            // states, and hold this subresource at the same size.
+            unsafe { list.CopyTextureRegion(&subresource(&d.raw, i), 0, 0, 0, &subresource(&s.raw, i), None) };
         }
     }
 
@@ -1888,6 +1922,26 @@ impl RtGpu for RtDx12 {
 }
 
 impl RtDx12 {
+    /// Records the build or update of one BLAS: `parts` are its meshes, one
+    /// unless it was made with `create_joined_blas`.
+    fn record_blas(&self, list4: &ID3D12GraphicsCommandList4, blas: Blas, parts: &[BlasBuild]) {
+        let rec = self.blases.get(blas.0);
+        let (descs, flags) = if rec.joined.is_empty() { (std::slice::from_ref(&rec.desc), blas_flags(&rec.desc)) } else { (&rec.joined[..], joined_flags(&rec.joined)) };
+        assert_eq!(descs.len(), parts.len(), "rt_dx12: a joined BLAS is built from the meshes it was made for");
+        let geometries: Vec<_> = descs
+            .iter()
+            .zip(parts)
+            .map(|(d, b)| {
+                let v = self.buffers.get(b.vertices.0).res.address() + b.first_vertex as u64 * b.vertex_stride as u64;
+                let i = self.buffers.get(b.indices.0).res.address() + b.first_index as u64 * 4;
+                dxr::triangles(v, b.vertex_stride as u64, d.vertex_count, i, d.index_count, d.opaque)
+            })
+            .collect();
+        let inputs = dxr::blas_inputs_of(&geometries, flags);
+        let record = if parts[0].update { dxr::update } else { dxr::build };
+        record(list4, &inputs, rec.buf.address(), rec.scratch.address());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_pipe(
         &mut self,

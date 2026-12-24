@@ -19,7 +19,7 @@
 //! ([`pattern`]); any other texture is left alone. The sprites stay the
 //! game's.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontRef, PxScale};
@@ -795,7 +795,7 @@ pub(crate) fn build(pic: &Pic, id: u64, texels: &[u32], base: Option<Base>, set:
         }
     }
     let kind = base.as_ref().map_or(0, |b| 1 + u64::from(b.wide));
-    HiRes { id: id ^ 0x7069_6374_0000_0000 ^ (kind << 8) ^ u64::from(s) ^ set.filter(|_| !pic.pads.is_empty()).map_or(0, |s| s.id().rotate_left(29)), width: w as u32, height: h as u32, texels: out }
+    HiRes { id: id ^ 0x7069_6374_0000_0000 ^ (kind << 8) ^ u64::from(s) ^ set.filter(|_| !pic.pads.is_empty()).map_or(0, |s| s.id().rotate_left(29)), width: w as u32, height: h as u32, texels: out, levels: Default::default() }
 }
 
 #[cfg(test)]

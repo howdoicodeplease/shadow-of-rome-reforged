@@ -380,3 +380,11 @@ fn blood_part(
     };
     Some((StripDraw { camera, material, gs_alpha: Some(alpha), alpha_rgb_only: Some(0x20), clip, verts }, claims))
 }
+
+/// Header `h`'s particles as they stand ([`crate::live_fx`]).
+pub(crate) fn particle_draw(g: &mut dyn Guest, this: u32, h: u32) -> Option<ParticleDraw> {
+    match header(g, this, h)?.item {
+        Item::Fx(s) => s.draws.into_iter().find_map(|d| if let FxDraw::Particles(p) = d { Some(p) } else { None }),
+        _ => None,
+    }
+}

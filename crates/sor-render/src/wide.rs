@@ -24,7 +24,7 @@
 //! - Screens with no 3D at all (menus, title, loading screens, movies) are
 //!   presented at 4:3 with bars at the sides (see [`WideState::flat`]).
 
-use std::collections::{HashMap, HashSet};
+use sor_fast::{HashMap, HashSet};
 
 use sor_gs::draw::{Draw, DrawKind};
 use sor_native::items::HudPlace;
@@ -256,7 +256,7 @@ impl Layout {
     }
 
     /// EE-projected 3D: squeezed like VU1's, field of view included.
-    fn world(&self) -> Map {
+    pub(crate) fn world(&self) -> Map {
         let c = self.width / 2.0;
         let f = self.fov.max(0.1);
         Map {
@@ -802,12 +802,6 @@ impl WideState {
         }
         let n = pieces.len();
         let mut dsu = Dsu((0..n).collect());
-        // Pieces belong together when one mostly covers the other (a bar in
-        // its frame, text on its box), or when they touch and were drawn
-        // one after the other (the parts of one frame). Two elements that
-        // only brush each other (a banner over the end of the health bar)
-        // stay apart.
-        let area = |r: [f32; 4]| ((r[2] - r[0]).max(1.0)) * ((r[3] - r[1]).max(1.0));
         let tex = |i: usize| match &cmds[i] {
             Command::Draw(d) if d.state.tme => d.state.tex0.0,
             _ => u64::MAX,
@@ -857,59 +851,24 @@ impl WideState {
         if trace() && !wipes.is_empty() {
             eprintln!("wide: wipe draws {wipes:?}");
         }
-        for x in 0..n {
-            let (dx, r) = (pieces[x].0, pieces[x].2);
-            if wipes.contains(&dx) {
-                continue;
-            }
-            for y in x + 1..n {
-                let (dy, s) = (pieces[y].0, pieces[y].2);
-                if wipes.contains(&dy) {
-                    continue;
+        // What a pair is judged by, looked up once per piece: a page of text
+        // is some hundred pieces, and each meets every other.
+        let bits: Vec<Piece> = pieces
+            .iter()
+            .map(|&(i, _, r)| {
+                let elem = self.hud_elems.get(&i).map(|&e| hud_family(e));
+                Piece {
+                    draw: i,
+                    r,
+                    tex: tex(i),
+                    elem,
+                    known: elem.is_some_and(|e| sor_native::items::hud_elem(e) != HudPlace::Auto),
+                    wipe: wipes.contains(&i),
+                    off: off(r),
                 }
-                if off(r) != off(s) {
-                    continue;
-                }
-                // The PC HUD knows its elements: one with a known place
-                // (edge, over the 3D) never joins another. Elements with no
-                // known place (a message box and its text, menus) join by
-                // where they sit, as before.
-                let (ex, ey) = (self.hud_elems.get(&dx).map(|&e| hud_family(e)), self.hud_elems.get(&dy).map(|&e| hud_family(e)));
-                let known = |e: Option<u32>| e.is_some_and(|e| sor_native::items::hud_elem(e) != HudPlace::Auto);
-                if ex != ey && (known(ex) || known(ey)) {
-                    continue;
-                }
-                if ex == ey && ex.is_some() && dx != dy {
-                    // Same element: one piece of it, wherever its parts are.
-                    if r[0] - 4.0 * PAD <= s[2] && s[0] - 4.0 * PAD <= r[2] && r[1] - 4.0 * PAD <= s[3] && s[1] - 4.0 * PAD <= r[3] {
-                        dsu.join(x, y);
-                    }
-                    continue;
-                }
-                // One draw's pieces on the same band are one element: a text
-                // box's left and right corners come in one draw, its middle
-                // pieces in later ones.
-                if dx == dy && r[1] < s[3] && s[1] < r[3] {
-                    dsu.join(x, y);
-                    continue;
-                }
-                if !(r[0] - PAD <= s[2]
-                    && s[0] - PAD <= r[2]
-                    && r[1] - PAD <= s[3]
-                    && s[1] - PAD <= r[3])
-                {
-                    continue;
-                }
-                let iw = r[2].min(s[2]) - r[0].max(s[0]);
-                let ih = r[3].min(s[3]) - r[1].max(s[1]);
-                let covered = iw > 0.0 && ih > 0.0 && iw * ih >= 0.5 * area(r).min(area(s));
-                // Touching pieces drawn one after the other, or cut from
-                // the same texture (the parts of one frame), belong together.
-                if covered || dx.abs_diff(dy) <= 2 || tex(dx) == tex(dy) {
-                    dsu.join(x, y);
-                }
-            }
-        }
+            })
+            .collect();
+        join_pieces(&bits, &mut dsu);
         let mut span: HashMap<usize, [f32; 4]> = HashMap::new();
         for x in 0..n {
             let g = dsu.find(x);
@@ -994,6 +953,81 @@ impl WideState {
     }
 }
 
+/// A 2D piece as [`join_pieces`] sees it.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    /// Its draw (command index).
+    draw: usize,
+    r: [f32; 4],
+    /// The draw's texture (`u64::MAX`: none).
+    tex: u64,
+    /// The PC HUD element it is part of.
+    elem: Option<u32>,
+    /// That element has a place of its own (not `HudPlace::Auto`).
+    known: bool,
+    /// Part of a screen wipe: joins nothing.
+    wipe: bool,
+    /// Hangs off the screen: joins only its like.
+    off: bool,
+}
+
+/// Pieces belong together when one mostly covers the other (a bar in
+/// its frame, text on its box), or when they touch and were drawn
+/// one after the other (the parts of one frame). Two elements that
+/// only brush each other (a banner over the end of the health bar)
+/// stay apart.
+fn join_pieces(pieces: &[Piece], dsu: &mut Dsu) {
+    let area = |r: [f32; 4]| ((r[2] - r[0]).max(1.0)) * ((r[3] - r[1]).max(1.0));
+    for (x, a) in pieces.iter().enumerate() {
+        if a.wipe {
+            continue;
+        }
+        let r = a.r;
+        for (y, b) in pieces.iter().enumerate().skip(x + 1) {
+            let s = b.r;
+            // No rule below joins pieces further apart than this.
+            if r[1] - 4.0 * PAD > s[3] || s[1] - 4.0 * PAD > r[3] {
+                continue;
+            }
+            if b.wipe || a.off != b.off {
+                continue;
+            }
+            // The PC HUD knows its elements: one with a known place
+            // (edge, over the 3D) never joins another. Elements with no
+            // known place (a message box and its text, menus) join by
+            // where they sit, as before.
+            if a.elem != b.elem && (a.known || b.known) {
+                continue;
+            }
+            if a.elem == b.elem && a.elem.is_some() && a.draw != b.draw {
+                // Same element: one piece of it, wherever its parts are.
+                if r[0] - 4.0 * PAD <= s[2] && s[0] - 4.0 * PAD <= r[2] && r[1] - 4.0 * PAD <= s[3] && s[1] - 4.0 * PAD <= r[3] {
+                    dsu.join(x, y);
+                }
+                continue;
+            }
+            // One draw's pieces on the same band are one element: a text
+            // box's left and right corners come in one draw, its middle
+            // pieces in later ones.
+            if a.draw == b.draw && r[1] < s[3] && s[1] < r[3] {
+                dsu.join(x, y);
+                continue;
+            }
+            if !(r[0] - PAD <= s[2] && s[0] - PAD <= r[2] && r[1] - PAD <= s[3] && s[1] - PAD <= r[3]) {
+                continue;
+            }
+            let iw = r[2].min(s[2]) - r[0].max(s[0]);
+            let ih = r[3].min(s[3]) - r[1].max(s[1]);
+            let covered = iw > 0.0 && ih > 0.0 && iw * ih >= 0.5 * area(r).min(area(s));
+            // Touching pieces drawn one after the other, or cut from
+            // the same texture (the parts of one frame), belong together.
+            if covered || a.draw.abs_diff(b.draw) <= 2 || a.tex == b.tex {
+                dsu.join(x, y);
+            }
+        }
+    }
+}
+
 /// The PC HUD element a record goes with for placement: a message's
 /// button icons (`classMESSAGE::button_disp`) sit inside its text
 /// (`classMESSAGE` text 0x215120), so they move as one; else itself.
@@ -1001,6 +1035,17 @@ fn hud_family(e: u32) -> u32 {
     match e {
         0x216150 => 0x215120,
         e => e,
+    }
+}
+
+/// An effect-list draw placed as [`WideState::plan`] places one: what stands
+/// in the scene by `world` ([`Layout::world`]), a layer or overlay across the
+/// picture as it is.
+pub(crate) fn placed(d: &Draw, world: Map, w: f32) -> Draw {
+    if is_world(d) || (scene_layer(d) && !wide_layer(d, w)) {
+        apply(d, &[world])
+    } else {
+        d.clone()
     }
 }
 
@@ -1500,5 +1545,62 @@ mod tests {
         ];
         let plan = WideState::default().plan(&cmds, l, &|_| false);
         assert!(!plan.contains_key(&1) && !plan.contains_key(&2), "both as drawn");
+    }
+
+    /// The quick way out (too far apart up or down) changes no group: the
+    /// same pieces joined with every pair judged by the full rules.
+    #[test]
+    fn far_pieces_are_skipped_without_changing_groups() {
+        let mut seed = 7u32;
+        let mut rnd = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let mut joined = 0;
+        for round in 0..300 {
+            let pieces: Vec<Piece> = (0..60)
+                .map(|i| {
+                    let (x, y) = (rnd(700) as f32 - 60.0, rnd(440) as f32);
+                    let elem = [None, None, Some(1), Some(2)][rnd(4) as usize];
+                    Piece {
+                        draw: i / (1 + round % 4),
+                        r: [x, y, x + 1.0 + rnd(90) as f32, y + 1.0 + rnd(30) as f32],
+                        tex: [u64::MAX, 1, 2, 3][rnd(4) as usize],
+                        elem,
+                        known: elem == Some(2),
+                        wipe: rnd(20) == 0,
+                        off: rnd(8) == 0,
+                    }
+                })
+                .collect();
+            let mut quick = Dsu((0..pieces.len()).collect());
+            join_pieces(&pieces, &mut quick);
+            let mut full = Dsu((0..pieces.len()).collect());
+            let area = |r: [f32; 4]| ((r[2] - r[0]).max(1.0)) * ((r[3] - r[1]).max(1.0));
+            let near = |r: [f32; 4], s: [f32; 4], p: f32| r[0] - p <= s[2] && s[0] - p <= r[2] && r[1] - p <= s[3] && s[1] - p <= r[3];
+            for (x, a) in pieces.iter().enumerate() {
+                for (y, b) in pieces.iter().enumerate().skip(x + 1) {
+                    if a.wipe || b.wipe || a.off != b.off || a.elem != b.elem && (a.known || b.known) {
+                        continue;
+                    }
+                    let (r, s) = (a.r, b.r);
+                    let ov = (r[2].min(s[2]) - r[0].max(s[0])).max(0.0) * (r[3].min(s[3]) - r[1].max(s[1])).max(0.0);
+                    let join = if a.elem == b.elem && a.elem.is_some() && a.draw != b.draw {
+                        near(r, s, 4.0 * PAD)
+                    } else {
+                        a.draw == b.draw && r[1] < s[3] && s[1] < r[3]
+                            || near(r, s, PAD) && (ov > 0.0 && ov >= 0.5 * area(r).min(area(s)) || a.draw.abs_diff(b.draw) <= 2 || a.tex == b.tex)
+                    };
+                    if join {
+                        full.join(x, y);
+                    }
+                }
+            }
+            for i in 0..pieces.len() {
+                assert_eq!(quick.find(i), full.find(i), "round {round} piece {i}");
+                joined += usize::from(quick.find(i) != i);
+            }
+        }
+        assert!(joined > 1000, "{joined}");
     }
 }

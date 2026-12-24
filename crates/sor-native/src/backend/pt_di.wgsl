@@ -15,6 +15,9 @@
 // plus the baked fill, and specular illumination (times the specular
 // albedo = radiance).
 //
+// `di_main`: both at once, one pass, where every light is weighed at every
+// pixel (`di_exact`; pt.rs `exact`): nothing is kept or merged there.
+//
 // Reservoir texel (rgba32float): light index (-1 none), W, M, target of the
 // chosen sample. Combining is the biased 1/M form with similarity tests.
 //
@@ -43,7 +46,7 @@
 // neighbours and frames pick alike.
 fn di_exact(count: u32) -> bool {
     let dirs = select(min(pt.counts3.x, count), min(2u, count), rt_room());
-    return pt_flag2(PT2_DI_EXACT) && count - dirs <= max(pt.counts.y, 1u);
+    return pt_flag2(PT2_DI_EXACT) && (count - dirs <= max(pt.counts.y, 1u) || pt_flag2(PT2_LIGHT_GRID));
 }
 
 struct DiRes {
@@ -71,32 +74,26 @@ fn di_weight(r: DiRes) -> f32 {
     return select(0.0, w, pt_finite(w));
 }
 
-@compute @workgroup_size(8, 8)
-fn di_initial(@builtin(global_invocation_id) id: vec3<u32>) {
-    let p = vec2<i32>(id.xy);
-    if any(p >= vec2<i32>(frame.size.xy)) {
-        return;
-    }
-    pt_seed_init(p, 1u);
-    let depth = textureLoad(g_depth, p, 0);
-    if depth == frame.camera.w {
-        textureStore(out_di, p, vec4<f32>(-1.0, 0.0, 0.0, 0.0));
-        textureStore(out_pt_geo, p, vec4<f32>(0.0));
-        textureStore(out_normal, p, vec4<f32>(0.0, 0.0, 0.0, 1.0));
-        textureStore(out_diff_albedo, p, vec4<f32>(0.0));
-        textureStore(out_spec_albedo, p, vec4<f32>(0.0));
-        textureStore(out_lin_depth, p, vec4<f32>(0.0));
-        return;
-    }
-    let nr = textureLoad(g_normal, p, 0);
-    let s = pt_surf(p, depth, nr, textureLoad(g_albedo, p, 0).rgb);
+// The guide buffers where nothing was drawn.
+fn di_no_guides(p: vec2<i32>) {
+    textureStore(out_pt_geo, p, vec4<f32>(0.0));
+    textureStore(out_normal, p, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    textureStore(out_diff_albedo, p, vec4<f32>(0.0));
+    textureStore(out_spec_albedo, p, vec4<f32>(0.0));
+    textureStore(out_lin_depth, p, vec4<f32>(0.0));
+}
+
+fn di_guides(p: vec2<i32>, s: PtSurf) {
     let lin = pt_lin_depth(s.pos);
     textureStore(out_normal, p, vec4<f32>(s.n, s.rough));
     textureStore(out_diff_albedo, p, vec4<f32>(s.diff, 1.0));
     textureStore(out_spec_albedo, p, vec4<f32>(pt_spec_albedo(s), 1.0));
     textureStore(out_lin_depth, p, vec4<f32>(lin, 0.0, 0.0, 0.0));
     textureStore(out_pt_geo, p, vec4<f32>(s.n, lin));
+}
 
+// The pixel's own pick (M = 1).
+fn di_pick(s: PtSurf) -> DiRes {
     // Candidates (generalised RIS, the 1/M folded into the weights, so M
     // is 1 per frame): every directional light once, weight = target; then
     // `cand` point lights drawn uniformly, weight = target * points / cand.
@@ -109,27 +106,66 @@ fn di_initial(@builtin(global_invocation_id) id: vec3<u32>) {
     let dirs = select(min(pt.counts3.x, count), min(2u, count), real);
     let points = count - dirs;
     let cand = max(pt.counts.y, 1u);
-    for (var i = select(0u, dirs, real); i < dirs; i += 1u) {
+    // All from one loop: a light is worked out in one place of the shader.
+    let first = select(0u, dirs, real);
+    let sure = dirs - first;
+    let grid = pt_flag2(PT2_LIGHT_GRID);
+    let all = points <= cand;
+    let list = pt_lights_near(s.pos);
+    for (var j = 0u; ; j += 1u) {
+        var i = first + j;
+        var k = 1.0;
+        if j >= sure {
+            let n = j - sure;
+            if grid {
+                // Every light that reaches this place.
+                if n >= list.most {
+                    break;
+                }
+                i = pt_list_light(list, n);
+                if i < dirs {
+                    continue;
+                }
+            } else if all {
+                i = dirs + n;
+            } else {
+                if n >= cand {
+                    break;
+                }
+                i = dirs + min(u32(pt_blue() * f32(points)), points - 1u);
+                k = f32(points) / f32(cand);
+            }
+            if i >= count {
+                break;
+            }
+        }
         let t = pt_di_target(s, i);
-        di_add(&r, i32(i), t, 0.0, t);
-    }
-    if points <= cand {
-        for (var i = dirs; i < count; i += 1u) {
-            let t = pt_di_target(s, i);
-            di_add(&r, i32(i), t, 0.0, t);
-        }
-    } else {
-        let k = f32(points) / f32(cand);
-        for (var j = 0u; j < cand; j += 1u) {
-            let i = dirs + min(u32(pt_blue() * f32(points)), points - 1u);
-            let t = pt_di_target(s, i);
-            di_add(&r, i32(i), t * k, 0.0, t);
-        }
+        di_add(&r, i32(i), t * k, 0.0, t);
     }
     r.m = 1.0;
+    return r;
+}
+
+@compute @workgroup_size(8, 8)
+fn di_initial(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if any(p >= vec2<i32>(frame.size.xy)) {
+        return;
+    }
+    pt_seed_init(p, 1u);
+    let depth = textureLoad(g_depth, p, 0);
+    if depth == frame.camera.w {
+        textureStore(out_di, p, vec4<f32>(-1.0, 0.0, 0.0, 0.0));
+        di_no_guides(p);
+        return;
+    }
+    let s = pt_surf(p, depth, textureLoad(g_normal, p, 0), textureLoad(g_albedo, p, 0).rgb);
+    di_guides(p, s);
+    var r = di_pick(s);
+    let count = pt_light_count();
 
     // Temporal reuse.
-    if pt_flag(PT_RESTIR) && pt.counts2.w == 0u && !di_exact(count) {
+    if pt_flag(PT_RESTIR) && pt.counts2.w == 0u && !pt_flag2(PT2_DI_NEW) && !di_exact(count) {
         let mv = textureLoad(g_motion, p, 0).xy;
         let pp = vec2<i32>(floor(pt_prev_pixel(p, mv)));
         if pt_in_bounds(pp) {
@@ -205,13 +241,7 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let lin = pt_lin_depth(s.pos);
     let count = pt_light_count();
 
-    let q = textureLoad(di_cur, p, 0);
-    var r = DiRes(-1, 0.0, 0.0, 0.0);
-    if i32(q.x) >= 0 && u32(i32(q.x)) < count {
-        di_add(&r, i32(q.x), q.w * q.y * q.z, q.z, q.w);
-    } else {
-        r.m = q.z;
-    }
+    var r = di_kept(textureLoad(di_cur, p, 0), count);
     if pt_flag(PT_RESTIR) && !di_exact(count) {
         for (var k = 0u; k < pt.counts.z; k += 1u) {
             let u = pt_rand2();
@@ -233,33 +263,50 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
             di_add(&r, y, t * qn.y * qn.z, qn.z, t);
         }
     }
+    di_shade(p, s, r, count);
+}
+
+// The reservoir an own pick starts as.
+fn di_kept(q: vec4<f32>, count: u32) -> DiRes {
+    var r = DiRes(-1, 0.0, 0.0, 0.0);
+    if i32(q.x) >= 0 && u32(i32(q.x)) < count {
+        di_add(&r, i32(q.x), q.w * q.y * q.z, q.z, q.w);
+    } else {
+        r.m = q.z;
+    }
+    return r;
+}
+
+// The chosen light with its shadow ray, and the baked fill.
+fn di_shade(p: vec2<i32>, s: PtSurf, r: DiRes, count: u32) {
     let w = di_weight(r);
 
     var diff = vec3<f32>(0.0);
     var spec = vec3<f32>(0.0);
-    if w > 0.0 {
-        let ls = pt_light_at(u32(r.y), s.pos);
+    // The picked light, then with real lights the first two (the small bright
+    // ones, whose shadows are sharp), a ray each: picked by chance they came
+    // out as sparse dots and the denoiser smeared the shadows of the gate's
+    // bars away. All from the one shadow ray here.
+    let own = select(0u, min(2u, count), rt_room());
+    for (var j = 0u; j <= own; j += 1u) {
+        let picked = j == 0u;
+        if picked && w <= 0.0 {
+            continue;
+        }
+        let k = select(w, 1.0, !picked);
+        let ls = pt_light_at(select(j - min(j, 1u), u32(max(r.y, 0)), picked), s.pos);
         let c = dot(s.n, ls.l);
-        if c > 0.0 && pt_visible(s.pos, s.n, ls) {
-            diff = ls.li * (c * w);
-            spec = ls.li * pt_spec_brdf(s.n, s.v, ls.l, s.f0, s.rough) * w;
+        if c > 0.0 && (picked || any(ls.li > vec3<f32>(0.0))) {
+            if pt_visible(s.pos, s.n, ls) {
+                diff += ls.li * (c * k);
+                spec += ls.li * pt_spec_brdf(s.n, s.v, ls.l, s.f0, s.rough) * k;
+            }
         }
-        // Skin: light that entered nearby and scattered under the skin.
-        let skin = 1.0 - textureLoad(g_albedo, p, 0).a;
-        if pt.counts3.y > 0u && skin > 0.02 {
-            diff = mix(diff, pt_skin_light(s, u32(r.y), w, diff), skin);
-        }
-    }
-    if rt_room() {
-        // The small bright lights, whose shadows are sharp: a ray each.
-        // Picked by chance they came out as sparse dots and the denoiser
-        // smeared the shadows of the gate's bars away.
-        for (var i = 0u; i < min(2u, count); i += 1u) {
-            let ls = pt_light_at(i, s.pos);
-            let c = dot(s.n, ls.l);
-            if c > 0.0 && any(ls.li > vec3<f32>(0.0)) && pt_visible(s.pos, s.n, ls) {
-                diff += ls.li * c;
-                spec += ls.li * pt_spec_brdf(s.n, s.v, ls.l, s.f0, s.rough);
+        if picked && pt.counts3.y > 0u {
+            // Skin: light that entered nearby and scattered under the skin.
+            let skin = 1.0 - textureLoad(g_albedo, p, 0).a;
+            if skin > 0.02 {
+                diff = mix(diff, pt_skin_light(s, u32(r.y), w, diff), skin);
             }
         }
     }
@@ -288,4 +335,27 @@ fn di_spatial(@builtin(global_invocation_id) id: vec3<u32>) {
     let cap = pt.misc.x * 16.0;
     textureStore(out_sig_d, p, vec4<f32>(pt_clamp_luma(diff, cap), 1.0));
     textureStore(out_sig_s, p, vec4<f32>(pt_clamp_luma(spec_illum, cap), 1.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn di_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = vec2<i32>(id.xy);
+    if any(p >= vec2<i32>(frame.size.xy)) {
+        return;
+    }
+    let depth = textureLoad(g_depth, p, 0);
+    if depth == frame.camera.w {
+        di_no_guides(p);
+        textureStore(out_sig_d, p, vec4<f32>(0.0));
+        textureStore(out_sig_s, p, vec4<f32>(0.0));
+        return;
+    }
+    let s = pt_surf(p, depth, textureLoad(g_normal, p, 0), textureLoad(g_albedo, p, 0).rgb);
+    di_guides(p, s);
+    let count = pt_light_count();
+    // The same random numbers as the two passes.
+    pt_seed_init(p, 1u);
+    let own = di_pick(s);
+    pt_seed_init(p, 2u);
+    di_shade(p, s, di_kept(vec4<f32>(f32(own.y), di_weight(own), own.m, own.p), count), count);
 }

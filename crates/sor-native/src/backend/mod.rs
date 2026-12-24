@@ -17,7 +17,8 @@
 //! water, stage geometry and shadows are counted in [`Stats::skipped`] until
 //! their phases add them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use sor_fast::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use gpu::util::DeviceExt;
@@ -603,7 +604,7 @@ impl Backend {
 
     /// The pose `part` had one tick before the in-between frame being
     /// drawn (see [`Self::replay_begin`]).
-    pub fn set_motion_prev(&mut self, part: PartKey, joints: Vec<Mat4>, ws: Mat4) {
+    pub fn set_motion_prev(&mut self, part: PartKey, joints: impl Into<Joints>, ws: Mat4) {
         if let Some(m) = self.replay_prev.as_mut() {
             m.insert(part, (joints.into(), ws));
         }

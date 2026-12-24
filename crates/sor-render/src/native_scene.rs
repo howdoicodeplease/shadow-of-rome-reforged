@@ -14,7 +14,7 @@
 //! same targets, at the same place in the frame: see [`Rhi`]. Off with
 //! `SOR_NATIVE_RHI=0`.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 
 use sor_gs::draw::NativeCtx;
 use sor_gs::LocalMemory;
@@ -47,6 +47,14 @@ impl Rhi {
         }
     }
 
+    fn upload_made_mesh(&mut self, k: MeshKey, m: &sor_native_rhi::MadeMesh) {
+        match self {
+            Rhi::Vk(r) => r.upload_made_mesh(k, m),
+            #[cfg(windows)]
+            Rhi::Dx12(r) => r.upload_made_mesh(k, m),
+        }
+    }
+
     fn mesh_count(&self) -> usize {
         match self {
             Rhi::Vk(r) => r.mesh_count(),
@@ -71,7 +79,7 @@ impl Rhi {
         }
     }
 
-    fn has_texture(&self, k: u64) -> bool {
+    pub(crate) fn has_texture(&self, k: u64) -> bool {
         match self {
             Rhi::Vk(r) => r.has_texture(k),
             #[cfg(windows)]
@@ -113,7 +121,7 @@ impl Rhi {
         }
     }
 
-    fn upload_texture_levels(&mut self, k: u64, levels: &[(u32, u32, Vec<u8>)]) {
+    pub(crate) fn upload_texture_levels(&mut self, k: u64, levels: &[(u32, u32, Vec<u8>)]) {
         match self {
             Rhi::Vk(r) => r.upload_texture_levels(k, levels),
             #[cfg(windows)]
@@ -181,7 +189,7 @@ impl Rhi {
 /// Whether scene items go through a native backend when one is on the
 /// device (`SOR_NATIVE_RHI=0` keeps them on wgpu, for comparisons).
 pub(crate) fn rhi_wanted() -> bool {
-    std::env::var("SOR_NATIVE_RHI").map_or(true, |v| v != "0")
+    sor_fast::env::var("SOR_NATIVE_RHI").map_or(true, |v| v != "0")
 }
 
 #[path = "native_fx.rs"]
@@ -210,6 +218,8 @@ pub(crate) struct NativeScene {
     /// Command buffers recorded so far for the next `queue.submit`, in
     /// order (wgpu's, then a native hand-over, and so on).
     pub(crate) queued: crate::beside::Queued<Rhi>,
+    /// Ray tracing was recorded and is not submitted yet (`gpu_start`).
+    pub(crate) start_due: bool,
     /// Set once the GS path cannot go to the backend (`native_gs`).
     pub(crate) gs_rhi_off: bool,
     /// GS flushes drawn on the backend (each one's batch id).
@@ -219,11 +229,14 @@ pub(crate) struct NativeScene {
     /// between them (see `rhi_flush`).
     pub(crate) waiting: Option<Pending>,
     /// Meshes received before the backend existed.
-    pending: Vec<(MeshKey, ModelMesh)>,
+    pending: Vec<(MeshKey, std::sync::Arc<ModelMesh>)>,
+    /// The game's own mesh of each key the last [`Renderer::hd_swap`] put
+    /// another mesh in place of (footprints and dust read the game's).
+    hd_given: std::collections::HashMap<MeshKey, std::sync::Arc<ModelMesh>>,
     pending_stage: Vec<(MeshKey, StageMesh)>,
     /// Native textures held by the backend, by content id, with the frame
     /// they were last drawn in.
-    textures: HashMap<u64, u64>,
+    pub(crate) textures: HashMap<u64, u64>,
     /// Model draws dropped because their texture was not among the
     /// replaced packets' (should stay 0).
     pub missing_textures: u64,
@@ -237,6 +250,10 @@ pub(crate) struct NativeScene {
     /// the original's content id: the variant's id, size and texels, or
     /// None when the texture can't have one (not opaque).
     parallax: HashMap<u64, Option<std::sync::Arc<ParallaxTex>>>,
+    /// The area on screen (`crate::mem_trim`), and the one each variant was
+    /// last drawn in.
+    pub(crate) mem_area: u64,
+    parallax_area: HashMap<u64, u64>,
     /// Material shading settings (`SOR_MATERIALS`), read on first use.
     materials: Option<sor_native_rhi::Materials>,
     /// Detailed models (`sor_native::hdmesh`) drawn in place of the game's
@@ -281,8 +298,13 @@ pub(crate) struct NativeScene {
     /// Detailed/look meshes already decoded, by (game mesh hash, looks):
     /// a mesh sent again swaps at once.
     hd_ready: HashMap<(u64, u32), HdReady>,
+    /// Of the meshes about to go to `upload_meshes`: the detailed ones a
+    /// worker made ready (`hd_load::HdMade`).
+    hd_made: HashMap<MeshKey, std::sync::Arc<crate::hd_load::HdMade>>,
     /// Pack textures' CPU work on worker threads (`crate::tex_prep`).
     pub(crate) tex_prep: crate::tex_prep::TexPrep,
+    /// The area's textures, made ready before they are drawn.
+    tex_ahead: crate::tex_ahead::TexAhead,
 }
 
 /// A game texture a native draw uses: from the texture table (loaded once
@@ -339,7 +361,7 @@ pub(crate) fn make_parallax(t: &sor_gs::tex::Texture, rep: Option<&sor_gs::tex::
     let pack = rep.and_then(|r| {
         let hm = r.maps.iter().find(|mm| mm.kind == "height")?;
         let opaque_colour: Vec<u32> = r.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
-        let h = px::soften(r.width, r.height, &px::pack_height(hm.width, hm.height, &hm.texels, r.width, r.height));
+        let h = px::soften(r.width, r.height, &px::pack_height(hm.width, hm.height, &hm.rgba(), r.width, r.height));
         Some(ParallaxTex { id: px::variant_id(r.id), w: r.width, h: r.height, texels: px::pack(&opaque_colour, &h), from_pack: true })
     });
     Some(pack.unwrap_or_else(|| {
@@ -361,7 +383,7 @@ const TEXTURES_HELD: usize = 256;
 const TEXTURE_FRAMES_FULL: u64 = 120;
 
 /// The textures to drop at `frame`, from the frame each was last drawn in.
-fn idle_textures(textures: &std::collections::HashMap<u64, u64>, frame: u64) -> Vec<u64> {
+fn idle_textures(textures: &sor_fast::HashMap<u64, u64>, frame: u64) -> Vec<u64> {
     let keep = if textures.len() > TEXTURES_HELD { TEXTURE_FRAMES_FULL } else { TEXTURE_FRAMES };
     textures.iter().filter(|(_, &f)| f + keep < frame).map(|(&k, _)| k).collect()
 }
@@ -401,34 +423,57 @@ pub(crate) fn widen(wc: &mut Mat4, ws: &mut Mat4, kx: f32, ky: f32) {
 impl Renderer {
     /// Meshes a native frame sends with it (each once).
     pub(crate) fn native_uploads(&mut self, uploads: &mut Vec<(MeshKey, ModelMesh)>) {
-        self.ground_meshes(uploads);
         self.hd_swap(uploads);
-        self.upload_meshes(uploads);
+        // One copy of each mesh for everyone who keeps it.
+        let mut sent = self.upload_meshes(uploads);
+        for (k, m) in &mut sent {
+            if let Some(game) = self.scene.hd_given.remove(k) {
+                *m = game;
+            }
+        }
+        self.scene.hd_given.clear();
+        self.ground_meshes(sent);
     }
 
     /// Hands meshes to every native path (the native backend, ray tracing,
     /// the fallback backend); a mesh under a key already sent replaces it.
-    fn upload_meshes(&mut self, uploads: &mut Vec<(MeshKey, ModelMesh)>) {
+    /// Gives the meshes back to share, `uploads` left empty.
+    pub(crate) fn upload_meshes(&mut self, uploads: &mut Vec<(MeshKey, ModelMesh)>) -> Vec<(MeshKey, std::sync::Arc<ModelMesh>)> {
         // With a native backend, wgpu keeps a copy too: items it cannot
         // draw yet fall back to wgpu (`sor_native_rhi::supports`).
         if let Some(r) = self.scene.rhi.as_mut() {
             for (k, m) in uploads.iter() {
-                r.upload_mesh(*k, m);
+                match self.scene.hd_made.get(k) {
+                    Some(made) => r.upload_made_mesh(*k, &made.rhi),
+                    None => r.upload_mesh(*k, m),
+                }
             }
         }
         if let Some(rt) = self.scene.rt.as_mut() {
             for (k, m) in uploads.iter() {
-                rt.add_model_mesh(*k, m);
-            }
-        }
-        match self.scene.backend.as_mut() {
-            Some(be) => {
-                for (k, m) in uploads.drain(..) {
-                    be.upload_mesh(k, &m);
+                let made = self.scene.hd_made.get(k).and_then(|d| d.rt.clone()).or_else(|| {
+                    // A detailed mesh no worker made ready (read here, or
+                    // switched on again): its corners are shared too.
+                    let e = self.scene.hd.get(k)?;
+                    let detailed = e.look.is_some() || (e.hd.is_some() && self.scene.hd_on);
+                    (detailed && sor_native::weld::on()).then(|| sor_native::rt::game::prepare_model_mesh(m))
+                });
+                if !made.is_some_and(|p| rt.add_prepared_model(*k, p)) {
+                    rt.add_model_mesh(*k, m);
                 }
             }
-            None => self.scene.pending.append(uploads),
         }
+        self.scene.hd_made.clear();
+        let sent: Vec<_> = uploads.drain(..).map(|(k, m)| (k, std::sync::Arc::new(m))).collect();
+        match self.scene.backend.as_mut() {
+            Some(be) => {
+                for (k, m) in &sent {
+                    be.upload_mesh(*k, m);
+                }
+            }
+            None => self.scene.pending.extend(sent.iter().cloned()),
+        }
+        sent
     }
 
     /// Frees meshes a native frame no longer draws (`NativeFrame::forget`)
@@ -537,17 +582,22 @@ impl Renderer {
     /// moves on.
     pub(crate) fn native_end_frame(&mut self) {
         let frame = self.frame;
+        let _steps = crate::prof::Steps;
+        crate::prof::step("end: detailed models");
         // Detailed meshes read meanwhile (also while no native frame comes).
         self.hd_take_finished();
+        crate::prof::step("end: texture prep, relief, seams");
         self.scene.tex_prep.pump(frame);
+        self.scene.textures_ahead();
+        self.mem_trim();
         self.scene.relief_end_frame(frame);
         self.scene.seams_end_frame();
-        if std::env::var_os("SOR_RENDER_STATS").is_some() {
+        if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
             if let Some(line) = self.scene.loads.stats_line() {
                 eprintln!("{line}, texture prep waiting {}", self.scene.tex_prep.busy());
             }
         }
-        if frame % 300 == 0 && self.ui_native.lists > 0 && std::env::var_os("SOR_RENDER_STATS").is_some() {
+        if frame % 300 == 0 && self.ui_native.lists > 0 && sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
             let u = self.ui_native;
             eprintln!("native 2D: {} lists, {} draws, {} missing textures", u.lists, u.draws, u.missing);
         }
@@ -579,7 +629,10 @@ impl Renderer {
                     bd.light = sun;
                 }
             }
+            // Waits for the graphics card when it is this many frames behind.
+            crate::prof::step("end: renderer (may wait for the card)");
             r.end_frame();
+            crate::prof::step("end: idle textures");
             let old = idle_textures(&self.scene.textures, frame);
             if let Some(be) = self.scene.backend.as_mut() {
                 be.end_frame();
@@ -591,7 +644,7 @@ impl Renderer {
                 }
                 self.scene.textures.remove(&k);
             }
-            if std::env::var_os("SOR_RENDER_STATS").is_some() && st_due(&mut self.scene.stats_next, frame) {
+            if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() && st_due(&mut self.scene.stats_next, frame) {
                 let name = r.name();
                 let st = std::mem::take(&mut r.prep().stats);
                 let n = st.frames.max(1);
@@ -620,7 +673,7 @@ impl Renderer {
             be.drop_texture(k);
             self.scene.textures.remove(&k);
         }
-        if std::env::var_os("SOR_RENDER_STATS").is_some() && frame >= self.scene.stats_next {
+        if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() && frame >= self.scene.stats_next {
             self.scene.stats_next = frame + 300;
             eprintln!(
                 "native scene: {} items, {} triangles, {} textures, {} missing textures, skipped {:?}",
@@ -655,7 +708,7 @@ impl Renderer {
             // `psm`: with the made-up Z32 the ray-traced light matched no
             // pixel and never showed.
             // SOR_PC_DEPTH_PSM=0: the old made-up Z32 (test switch).
-            if std::env::var("SOR_PC_DEPTH_PSM").map_or(true, |v| v.trim() != "0") {
+            if sor_fast::env::var("SOR_PC_DEPTH_PSM").map_or(true, |v| v.trim() != "0") {
                 if let Some(d) = self.depths.get_mut(&zkey) {
                     d.psm = ctx.zbuf.psm();
                 }
@@ -816,6 +869,7 @@ impl Renderer {
         // What the path tracer paints over, as it stands now: the helper
         // records while ray tracing already works on the next list.
         let covered = self.rt_will_cover(q.key).unwrap_or_default();
+        let unseen = self.unseen_draws();
         if beside {
             // What the encoding needs of the renderer, kept as it is now.
             let (color, color_view) = (t.tex.clone(), t.view.clone());
@@ -827,6 +881,7 @@ impl Renderer {
                 let items: Vec<&Item> = q.items.iter().collect();
                 r.prep().relit = Some(relit);
                 r.prep().covered = covered;
+                r.prep().unseen = unseen;
                 let cb = match r {
                     Rhi::Vk(r) => r.encode(
                         &sor_native_rhi::vk::VkTarget {
@@ -856,7 +911,9 @@ impl Renderer {
             return;
         }
         let items: Vec<&Item> = q.items.iter().collect();
-        self.scene.rhi.as_mut().expect("checked").prep().covered = covered;
+        let prep = self.scene.rhi.as_mut().expect("checked").prep();
+        prep.covered = covered;
+        prep.unseen = unseen;
         match self.scene.rhi.as_mut().expect("checked") {
             Rhi::Vk(r) => {
                 self.scene.queued.push(done.finish());
@@ -1089,6 +1146,7 @@ impl Renderer {
         let foliage_on = foliage::enabled();
         let relief_on = self.relief_on();
         let seams_on = self.seams_on();
+        let sky = rhi && self.modern_sky_on();
         // The game's textures of a part's groups, before a pack's.
         let mut ids: Vec<Option<u64>> = Vec::new();
         let game_id = |m: &Material| if let Some(TexRef::Native(id)) = m.texture { Some(id) } else { None };
@@ -1099,6 +1157,8 @@ impl Renderer {
         // id, the group's texture as the game has it).
         let mut holders: Vec<(usize, u64, Option<TexRef>)> = Vec::new();
         let mut candles: Vec<sor_native::items::StageDraw> = Vec::new();
+        // Land painted into a sky the modern one replaces: drawn over it.
+        let mut lands: Vec<(usize, Material)> = Vec::new();
         for d in &set.draws {
             let mut d = d.clone();
             let game_camera = d.camera;
@@ -1130,6 +1190,7 @@ impl Renderer {
             ids.clear();
             let in_relief = relief_on && self.scene.relief.live(&d.mesh);
             holders.clear();
+            lands.clear();
             for (g, m) in d.groups.iter_mut().enumerate() {
                 heights.push(Some(None));
                 ids.push(None);
@@ -1155,6 +1216,18 @@ impl Renderer {
                 crate::prof::step("level: game texture");
                 let drawn = self.scene.native_texture_for(m, ctx, mem, frame, wgpu_too);
                 *ids.last_mut().expect("just pushed") = game_id(m);
+                // The modern sky in place of a painted one: nothing below
+                // is for skies.
+                if drawn && sky {
+                    let mut painted = *m;
+                    if self.modern_sky_for(m, frame) {
+                        if let (Some(tex0), Some(land)) = (tex0, ids[g].and_then(sor_native::sky::land)) {
+                            self.pack_colour(&mut painted, tex0, texa, None, ctx, mem, frame, wgpu_too);
+                            lands.extend(self.scene.sky_land(painted, land).map(|m| (g, m)));
+                        }
+                        continue;
+                    }
+                }
                 if !self.settings.effects.on(crate::effects::Effect::Haze) {
                     crate::sea::fog(m, game_id(m), &mut d.camera);
                 }
@@ -1198,10 +1271,13 @@ impl Renderer {
                 // Foliage: what the texture shows (worked out once).
                 if let (true, true, Some(tex0), Some(TexRef::Native(id))) = (drawn, foliage_on, tex0, m.texture) {
                     crate::prof::step("level: foliage kind");
-                    self.scene.foliage.kind(id, || {
-                        let t = ctx.texture(tex0)?.texture.get(mem);
-                        Some((t.width, t.height, t.texels.to_vec()))
-                    });
+                    // The table's copy first, as the group draws with.
+                    let texels = if self.scene.foliage.known(id) {
+                        None
+                    } else {
+                        self.scene.game_texture(tex0, texa, ctx, mem).map(|t| (t.width, t.height, t.texels.to_vec()))
+                    };
+                    self.scene.foliage.kind(id, || texels);
                 }
                 if drawn && !holder && depth > 0.0 && !(in_relief && relief::takes_relief(m)) {
                     if let Some(tex0) = tex0 {
@@ -1237,7 +1313,16 @@ impl Renderer {
                 }
             }
             let over = if seams_on { self.scene.seams_over(&d) } else { None };
+            let land = (!lands.is_empty()).then(|| {
+                let mut over = d.clone();
+                over.groups.fill(seams::nothing());
+                for (g, m) in lands.drain(..) {
+                    over.groups[g] = m;
+                }
+                over
+            });
             out.draws.push(d);
+            out.draws.extend(land);
             out.draws.extend(over);
         }
         if seams_on {
@@ -1433,7 +1518,7 @@ impl Renderer {
         let Some(Done::Parallax(d)) = self.scene.tex_prep.take(Kind::Parallax, id, &src) else { return None };
         let v = d.map(|p| {
             let v = p.tex;
-            if std::env::var_os("SOR_RENDER_STATS").is_some() {
+            if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
                 eprintln!("parallax: texture {:016x} {}x{} height from {}", id, v.w, v.h, if v.from_pack { "pack" } else { "colour" });
             }
             if let (Some(g), Some(pt)) = (self.scene.rt.as_mut(), p.rt) {
@@ -1498,7 +1583,7 @@ impl Renderer {
                     let pack = rep.and_then(|r| {
                         let hm = r.maps.iter().find(|mm| mm.kind == "height")?;
                         let opaque_colour: Vec<u32> = r.texels.iter().map(|&c| (c & 0x00ff_ffff) | 0x8000_0000).collect();
-                        let h = px::soften(r.width, r.height, &px::pack_height(hm.width, hm.height, &hm.texels, r.width, r.height));
+                        let h = px::soften(r.width, r.height, &px::pack_height(hm.width, hm.height, &hm.rgba(), r.width, r.height));
                         Some(ParallaxTex { id: px::variant_id(r.id), w: r.width, h: r.height, texels: px::pack(&opaque_colour, &h), from_pack: true })
                     });
                     Some(std::sync::Arc::new(pack.unwrap_or_else(|| {
@@ -1507,7 +1592,7 @@ impl Renderer {
                     })))
                 };
                 if let Some(v) = &v {
-                    if std::env::var_os("SOR_RENDER_STATS").is_some() {
+                    if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
                         eprintln!(
                             "parallax: texture {:016x} {}x{} height from {}",
                             id,
@@ -1556,6 +1641,7 @@ impl Renderer {
             be.set_parallax(v.id, depth);
         }
         self.scene.textures.insert(v.id, frame);
+        self.scene.parallax_area.insert(id, self.scene.mem_area);
         m.texture = Some(TexRef::Native(v.id));
     }
 }
@@ -1651,6 +1737,34 @@ impl NativeScene {
 
     /// A game texture by `TEX0`: the texture table's copy first, else the
     /// GS path's (`texa`: the draw's; `None` takes the context's).
+    /// Has the textures of the area being drawn made ready (`tex_ahead`).
+    fn textures_ahead(&mut self) {
+        let rt = self.rt.as_ref().filter(|g| g.enabled()).map(|g| g.path_tracing());
+        let Some(mips) = self.rhi.as_mut().map(|r| r.smooth_textures()) else { return };
+        self.tex_ahead.pump(self.tex_table.as_ref(), crate::tex_ahead::Want { mips, rt });
+    }
+
+    /// Hands a new texture over from `tex_ahead`: `to_rt` and `mips` (it is
+    /// not in the native backend, whose mip setting this is) say who needs
+    /// it. Returns the same for what is still to do.
+    fn from_ahead(&mut self, id: u64, to_rt: bool, mips: Option<bool>, frame: u64) -> (bool, Option<bool>) {
+        let (mut to_rt, mut left) = (to_rt, mips);
+        if to_rt {
+            if let (Some(p), Some(g)) = (self.tex_ahead.traced(id), self.rt.as_mut()) {
+                g.add_prepared_texture(id, p);
+                to_rt = false;
+            }
+        }
+        if let (Some(m), Some(r)) = (mips, self.rhi.as_mut()) {
+            if let Some(l) = self.tex_ahead.levels(id, m) {
+                r.upload_texture_levels(id, l);
+                self.textures.insert(id, frame);
+                left = None;
+            }
+        }
+        (to_rt, left)
+    }
+
     /// Uploads the game textures of a set's draws that are new (all of a
     /// level's in its first picture), as `native_texture_for` would one by
     /// one, their levels and ray tracing's copies made over the cores first.
@@ -1660,6 +1774,7 @@ impl NativeScene {
         for t in ts {
             let to_rt = self.rt.as_ref().is_some_and(|g| g.enabled() && !g.has_texture(t.id));
             let mips = self.rhi.as_mut().filter(|r| !r.has_texture(t.id)).map(|r| r.smooth_textures());
+            let (to_rt, mips) = self.from_ahead(t.id, to_rt, mips, frame);
             if (mips.is_none() && !to_rt) || jobs.iter().any(|j| j.0.id == t.id) {
                 continue;
             }
@@ -1742,6 +1857,11 @@ impl NativeScene {
             }
         };
         let t = &*t;
+        let to_rt = self.rt.as_ref().is_some_and(|g| g.enabled() && !g.has_texture(t.id));
+        let mips = self.rhi.as_mut().filter(|r| !r.has_texture(t.id)).map(|r| r.smooth_textures());
+        if to_rt || mips.is_some() {
+            self.from_ahead(t.id, to_rt, mips, frame);
+        }
         Renderer::rt_texture(self, t.id, t.width, t.height, bytemuck::cast_slice(&t.texels));
         if let Some(r) = self.rhi.as_mut() {
             if !r.has_texture(t.id) {
@@ -1783,6 +1903,36 @@ struct HdReady {
     hd: Option<std::sync::Arc<ModelMesh>>,
     look: Option<std::sync::Arc<ModelMesh>>,
     has_look: bool,
+    made: Option<std::sync::Arc<crate::hd_load::HdMade>>,
+    /// The area it was last asked for in (`crate::mem_trim`).
+    area: u64,
+}
+
+impl NativeScene {
+    pub(crate) fn hd_loader_busy(&self) -> bool {
+        self.hd_loader.busy() > 0
+    }
+
+    /// Another area has settled (`crate::mem_trim`): what was made for the
+    /// ones before it goes. Detailed meshes stay one area longer: the same
+    /// people walk through neighbouring ones.
+    pub(crate) fn mem_trim(&mut self) {
+        let area = self.mem_area;
+        let used = &self.parallax_area;
+        let old: Vec<u64> = self.parallax.iter().filter(|(id, v)| v.is_some() && used.get(*id) != Some(&area)).map(|(id, _)| *id).collect();
+        let old: Vec<_> = old.iter().filter_map(|id| self.parallax.remove(id)).collect();
+        self.parallax_area.retain(|_, a| *a == area);
+        self.hd_ready.retain(|_, r| r.area + 1 >= area);
+        self.hd_loader.trim();
+        let drawn = &self.textures;
+        let traced = self.rt.as_mut().map(|rt| rt.forget_textures(|id| drawn.contains_key(&id)));
+        let _ = std::thread::Builder::new().name("old areas freed".into()).spawn(move || drop((old, traced)));
+    }
+
+    /// Bytes of the parallax variants and the detailed meshes.
+    pub(crate) fn mem_held(&self) -> (usize, usize) {
+        (self.parallax.values().flatten().map(|v| v.texels.len() * 4).sum(), self.hd_loader.bytes())
+    }
 }
 
 impl HdEntry {
@@ -1840,7 +1990,7 @@ impl Renderer {
     /// display.ini `detailed_models`; env `SOR_HD_MODELS=0|1` wins). Meshes
     /// already sent are swapped in place.
     pub fn set_hd_models(&mut self, on: bool) {
-        let on = match std::env::var("SOR_HD_MODELS").ok().as_deref().map(str::trim) {
+        let on = match sor_fast::env::var("SOR_HD_MODELS").ok().as_deref().map(str::trim) {
             Some("0") | Some("off") => false,
             Some("1") | Some("on") => true,
             _ => on,
@@ -1867,6 +2017,7 @@ impl Renderer {
     /// read here, as before.
     fn hd_swap(&mut self, uploads: &mut [(MeshKey, ModelMesh)]) {
         self.hd_take_finished();
+        self.scene.hd_given.clear();
         let Some(tr) = self.texture_replacer.as_ref() else { return };
         if !tr.has_hd_meshes() {
             return;
@@ -1896,7 +2047,11 @@ impl Renderer {
             if files.hd.is_none() && !files.has_look {
                 continue;
             }
-            if let Some(r) = self.scene.hd_ready.get(&(h, looks)).cloned() {
+            let area = self.scene.mem_area;
+            if let Some(r) = self.scene.hd_ready.get_mut(&(h, looks)).map(|r| {
+                r.area = area;
+                r.clone()
+            }) {
                 self.hd_apply(*k, m, h, r);
                 self.scene.loads.charge(frame, crate::hd_load::Load::Hd, t0);
                 continue;
@@ -1912,6 +2067,8 @@ impl Renderer {
                 hd: files.hd,
                 has_look: files.has_look,
                 look: files.look,
+                hd_on: self.scene.hd_on,
+                rt_on: self.scene.rt.is_some(),
             };
             if self.scene.hd_loader.ask(job).is_err() {
                 // No worker thread: read here.
@@ -1930,29 +2087,36 @@ impl Renderer {
         if r.hd.is_none() && !r.has_look {
             return;
         }
-        if std::env::var_os("SOR_RENDER_STATS").is_some() {
+        if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
             let n = |x: &Option<std::sync::Arc<ModelMesh>>| x.as_ref().map_or(0, |m| m.vertices.len());
             eprintln!("detailed models: mesh {h:016x} ({} vertices) -> {} vertices, look {}", m.vertices.len(), n(&r.hd), n(&r.look));
         }
         let game = std::sync::Arc::new(std::mem::take(m));
         let e = HdEntry { game, hd: r.hd, look: r.look, hash: h };
-        *m = e.pick(self.scene.hd_on).clone();
+        let drawn = e.pick(self.scene.hd_on);
+        *m = drawn.clone();
+        // Only for the mesh it was made from (the looks or F1's row may
+        // have changed since).
+        if let Some(d) = r.made.filter(|d| std::ptr::eq(drawn, &*d.mesh)) {
+            self.scene.hd_made.insert(k, d);
+        }
+        self.scene.hd_given.insert(k, e.game.clone());
         self.scene.hd.insert(k, e);
     }
 
     /// Detailed meshes the workers have read: swapped in under their keys
     /// (every path, as `set_hd_models` does). Once a frame.
     pub(crate) fn hd_take_finished(&mut self) {
-        let done = self.scene.hd_loader.finished();
-        if done.is_empty() {
-            return;
-        }
-        let t0 = std::time::Instant::now();
         let frame = self.frame;
         let looks = self.scene.looks;
-        let mut again: Vec<(MeshKey, ModelMesh)> = Vec::new();
-        for d in done {
-            let r = HdReady { hd: d.hd, look: d.look, has_look: d.has_look };
+        // One, and more within the frame's time for loads: the rest comes
+        // with the next frame, the game's own meshes drawn meanwhile.
+        let mut first = true;
+        while std::mem::take(&mut first) || self.scene.loads.open(frame) {
+            let Some(d) = self.scene.hd_loader.next_finished() else { return };
+            let t0 = std::time::Instant::now();
+            let mut again: Vec<(MeshKey, ModelMesh)> = Vec::new();
+            let r = HdReady { hd: d.hd, look: d.look, has_look: d.has_look, made: d.made, area: self.scene.mem_area };
             self.scene.hd_ready.insert((d.hash, d.looks), r.clone());
             if d.has_look && d.looks != looks {
                 // The looks changed while it was read: read the look's mesh
@@ -1967,6 +2131,8 @@ impl Renderer {
                         hd: files.hd,
                         has_look: files.has_look,
                         look: files.look,
+                        hd_on: self.scene.hd_on,
+                        rt_on: self.scene.rt.is_some(),
                     };
                     let _ = self.scene.hd_loader.ask(job);
                 }
@@ -1977,10 +2143,9 @@ impl Renderer {
             if self.scene.hd.get(&d.key).is_some_and(|e| e.look.is_some() || (e.hd.is_some() && self.scene.hd_on)) {
                 again.push((d.key, m));
             }
+            self.upload_meshes(&mut again);
+            self.scene.loads.charge(frame, crate::hd_load::Load::Hd, t0);
         }
-        again.sort_by_key(|(k, _)| *k);
-        self.upload_meshes(&mut again);
-        self.scene.loads.charge(frame, crate::hd_load::Load::Hd, t0);
     }
 
     /// [`Self::hd_swap`] reading the files here (`SOR_HD_SYNC=1`, the old way).
@@ -1999,13 +2164,14 @@ impl Renderer {
                 continue;
             }
             let look = if has_look { decode_hd(tr.look_mesh(h, self.scene.looks), h) } else { None };
-            if std::env::var_os("SOR_RENDER_STATS").is_some() {
+            if sor_fast::env::var_os("SOR_RENDER_STATS").is_some() {
                 let n = |x: &Option<std::sync::Arc<ModelMesh>>| x.as_ref().map_or(0, |m| m.vertices.len());
                 eprintln!("detailed models: mesh {h:016x} ({} vertices) -> {} vertices, look {}", m.vertices.len(), n(&hd), n(&look));
             }
             let game = std::sync::Arc::new(std::mem::take(m));
             let e = HdEntry { game, hd, look, hash: h };
             *m = e.pick(self.scene.hd_on).clone();
+            self.scene.hd_given.insert(*k, e.game.clone());
             self.scene.hd.insert(*k, e);
         }
     }
@@ -2014,7 +2180,7 @@ impl Renderer {
     /// display.ini `materials`). An `SOR_MATERIALS` environment value wins
     /// (it can also set the four strengths).
     pub fn set_materials(&mut self, on: bool) {
-        let env = std::env::var("SOR_MATERIALS").ok().filter(|v| !v.trim().is_empty());
+        let env = sor_fast::env::var("SOR_MATERIALS").ok().filter(|v| !v.trim().is_empty());
         let mut m = match env {
             Some(v) => sor_native_rhi::Materials::parse(Some(&v)),
             None => sor_native_rhi::Materials { on, ..Default::default() },
@@ -2031,7 +2197,7 @@ impl Renderer {
     /// fine strands and the two highlights of real hair on hair texels.
     /// `SOR_STRAND_HAIR=0|1` wins.
     pub fn set_strand_hair(&mut self, on: bool) {
-        let env = std::env::var("SOR_STRAND_HAIR").ok().map(|v| v.trim() == "1");
+        let env = sor_fast::env::var("SOR_STRAND_HAIR").ok().map(|v| v.trim() == "1");
         self.scene.hair = env.unwrap_or(on);
         if let Some(m) = self.scene.materials.as_mut() {
             m.hair = self.scene.hair;
@@ -2043,7 +2209,7 @@ impl Renderer {
     /// lose life. `amount` 0..1 (0 = off). The app also turns the machine's
     /// reader of characters' life on (`sor_machine::native::blood`).
     pub fn set_skin_blood(&mut self, amount: f32) {
-        let env = std::env::var("SOR_SKIN_BLOOD").ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let env = sor_fast::env::var("SOR_SKIN_BLOOD").ok().and_then(|v| v.trim().parse::<f32>().ok());
         self.scene.blood = env.unwrap_or(amount).clamp(0.0, 1.0);
         if let Some(m) = self.scene.materials.as_mut() {
             m.blood = self.scene.blood;
@@ -2201,7 +2367,7 @@ impl Renderer {
     fn material_maps_for(&mut self, tex0: u64, key: Option<u64>, ctx: &NativeCtx, mem: &LocalMemory) {
         let skin = self.scene.skin;
         let blood = self.scene.blood;
-        let hair = self.scene.hair || std::env::var("SOR_STRAND_HAIR").is_ok_and(|v| v.trim() == "1");
+        let hair = self.scene.hair || sor_fast::env::var("SOR_STRAND_HAIR").is_ok_and(|v| v.trim() == "1");
         let m = *self.scene.materials.get_or_insert_with(|| {
             let mut m = sor_native_rhi::Materials::from_env();
             (m.eyes, m.sweat) = skin;
@@ -2210,7 +2376,7 @@ impl Renderer {
             m.blood = if blood > 0.0 {
                 blood
             } else {
-                std::env::var("SOR_SKIN_BLOOD").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0).clamp(0.0, 1.0)
+                sor_fast::env::var("SOR_SKIN_BLOOD").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0).clamp(0.0, 1.0)
             };
             m
         });
@@ -2265,7 +2431,8 @@ impl Renderer {
         if !self.scene.loads.open(frame) {
             return;
         }
-        let maps: Vec<(&str, u32, u32, &[u32])> = rep.maps.iter().map(|m| (m.kind, m.width, m.height, m.texels.as_slice())).collect();
+        let full: Vec<_> = rep.maps.iter().map(|m| (m.kind, m.width, m.height, m.rgba())).collect();
+        let maps: Vec<(&str, u32, u32, &[u32])> = full.iter().map(|m| (m.0, m.1, m.2, &*m.3)).collect();
         if let Some((w, h, normal, rmas)) = sor_native_rhi::material_layers(&maps) {
             if let Some(r) = self.scene.rhi.as_mut() {
                 r.upload_material(key, w, h, &normal, &rmas);
@@ -2296,7 +2463,7 @@ mod tests {
     #[test]
     fn textures_stay_a_minute_unless_many_are_held() {
         // Out of view for 565 frames, as in the cell: still held.
-        let mut t = std::collections::HashMap::from([(1, 100), (2, 665)]);
+        let mut t = sor_fast::HashMap::from([(1, 100), (2, 665)]);
         assert!(super::idle_textures(&t, 665).is_empty());
         // More than a minute: dropped, the one in use kept.
         t.insert(2, 3701);
@@ -2313,7 +2480,7 @@ mod tests {
 fn st_due(next: &mut u64, frame: u64) -> bool {
     if *next == 0 {
         // `SOR_RENDER_STATS=5`: sooner, for short headless runs.
-        let first = std::env::var("SOR_RENDER_STATS").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| n > 1).unwrap_or(60);
+        let first = sor_fast::env::var("SOR_RENDER_STATS").ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &u64| n > 1).unwrap_or(60);
         *next = frame + first;
         return false;
     }

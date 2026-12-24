@@ -27,7 +27,7 @@
 //! env `SOR_TEX_TABLE=0`): no frame carries a table and every texture comes
 //! from the GS path as before.
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 

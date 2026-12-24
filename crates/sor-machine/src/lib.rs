@@ -24,6 +24,7 @@ pub mod blood_limit;
 pub mod slow_parts;
 pub mod tick_log;
 pub mod fades;
+pub mod fight_log;
 pub mod comfort;
 pub mod subtitles;
 pub mod stats;
@@ -54,6 +55,8 @@ pub mod weekly;
 pub mod arena_mix;
 pub mod team_fights;
 pub mod parry;
+pub mod guard_alarm;
+pub mod guard_notice;
 pub mod guard_sight;
 pub mod vr_physical;
 pub mod pause_screen;
@@ -62,6 +65,12 @@ pub mod hud_census;
 pub mod disc;
 pub mod footsteps;
 pub mod haptics;
+pub mod live;
+pub mod live_pose;
+pub mod live_fx;
+pub mod live_camera;
+pub mod live_cost;
+pub mod rate_test;
 pub mod hooks;
 pub mod import;
 pub mod iop;
@@ -267,6 +276,33 @@ pub struct Machine {
     /// Who wrote each line of guest memory (see [`writers`]); `None`
     /// unless a tool or `SOR_WRITERS` turns it on.
     pub writers: Option<Box<writers::Writers>>,
+    /// `classGAME_TASK` and the frame its step of play last ran in (see
+    /// [`live`]).
+    live_task: Option<(u32, u64)>,
+    /// Where that step ran: the guest thread, and how many translated calls
+    /// were active on it. The game keeps pointers to locals from one step
+    /// to the next (a boss's table of attacks), which only a trial at the
+    /// same place reads and writes as the step does.
+    live_stack: (i32, u32),
+    /// How the others moved the players in the step's wide trial, and the
+    /// frame it followed (see `live::PUSHES`).
+    live_pushes: Option<(u64, Vec<live::Push>)>,
+    /// The frame running ([`Boot::frames`]).
+    frame_no: u64,
+    /// The joints of each model the last step drew, while pictures between
+    /// the steps are wanted ([`Boot::live_watch`]).
+    live_drawn: Option<std::collections::BTreeMap<u32, live_pose::ModelPose>>,
+    /// Weapon-list objects a near trial moves besides those the players
+    /// hold (a prop in a VR hand). Set by the trial's hooks.
+    pub live_weapons: Vec<u32>,
+    /// The camera (Ws, Wc) as the last step found it, while [`live`]
+    /// watches: a frame's drawing is made with it.
+    live_cam_was: Option<(sor_native::items::Mat4, sor_native::items::Mat4)>,
+    /// Props the last step moved after it drew them: (work, where it was
+    /// drawn, where it is). See `vr_physical`.
+    pub live_props: Vec<(u32, sor_native::items::Mat4, sor_native::items::Mat4)>,
+    /// The same for its effects ([`live_fx`]).
+    live_fx: Option<live_fx::Noted>,
 }
 
 
@@ -315,6 +351,8 @@ const PAD_ON: u32 = 0x004b_d2ec;
 pub const PAD_R1: u32 = 0x0800;
 pub const PAD_L2: u32 = 0x0100;
 
+/// The camera controller (`CAMERA_CTRL`).
+pub const CAM_CTRL: u32 = 0x0052_3230;
 /// `classCAMERA_CTRL::move` (0x269450) reads the right stick each frame
 /// through `classPAD::analog_get` (0x12ceb0) into `mPad_analog_rx/ry`
 /// (+0xec/+0xee), smooths it into `mCam_analog_rx/ry` (+0xf4/+0xf6), and the
@@ -456,6 +494,11 @@ impl Machine {
     /// (1, 1) bottom right. `None` behind the camera or off the picture.
     /// Reads memory only.
     pub fn project(&mut self, p: [f32; 3]) -> Option<(f32, f32)> {
+        project_with(&self.screen_matrix(), p)
+    }
+
+    /// The world-to-screen matrix [`Machine::project`] goes by.
+    pub fn screen_matrix(&mut self) -> [[f32; 4]; 4] {
         let mut rows = [[0f32; 4]; 4];
         for (r, row) in rows.iter_mut().enumerate() {
             let b = self.ram.read_n::<16>(PERS + 16 * r as u32);
@@ -463,16 +506,21 @@ impl Machine {
                 *v = f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
             }
         }
-        let c = |i: usize| rows[0][i] * p[0] + rows[1][i] * p[1] + rows[2][i] * p[2] + rows[3][i];
-        let w = c(3);
-        if !(w > 1e-3) {
-            return None;
-        }
-        // GS coordinates; the picture is 512 x 224 from (0x700, 0x790).
-        let x = (c(0) / w - 1792.0) / 512.0;
-        let y = (c(1) / w - 1936.0) / 224.0;
-        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+        rows
     }
+}
+
+/// [`Machine::project`] with a given world-to-screen matrix.
+pub fn project_with(rows: &[[f32; 4]; 4], p: [f32; 3]) -> Option<(f32, f32)> {
+    let c = |i: usize| rows[0][i] * p[0] + rows[1][i] * p[1] + rows[2][i] * p[2] + rows[3][i];
+    let w = c(3);
+    if !(w > 1e-3) {
+        return None;
+    }
+    // GS coordinates; the picture is 512 x 224 from (0x700, 0x790).
+    let x = (c(0) / w - 1792.0) / 512.0;
+    let y = (c(1) / w - 1936.0) / 224.0;
+    ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
 }
 
 /// `Obstruct_check_near(pWork, pos0, pos1, opt_flag, is_pos)` (0x276a20):
@@ -617,6 +665,15 @@ impl Machine {
             native: None,
             pc_movies: false,
             writers: None,
+            live_task: None,
+            live_stack: (0, 0),
+            live_pushes: None,
+            frame_no: 0,
+            live_drawn: None,
+            live_weapons: Vec::new(),
+            live_props: Vec::new(),
+            live_cam_was: None,
+            live_fx: None,
         }
     }
 }
@@ -703,6 +760,11 @@ const CHECKED: &[u32] = &[
     mpeg::SCE_MPEG_DEMUX_PSS_RING,
     mpeg::SCE_MPEG_GET_PICTURE,
     MESSAGE_SET,
+    live::TASK_MOVE_MAIN,
+    live::DRAW_ENTRY,
+    live_fx::NOTED[0],
+    live_fx::NOTED[1],
+    live_fx::NOTED[2],
 ];
 
 /// Places in [`Machine::near`].
@@ -892,6 +954,8 @@ struct Ctx<'t> {
     /// is parked in that chain (a snapshot or rewind point taken before
     /// its first turn must keep it, not leave it out as not started).
     pending: Option<Arc<snap::Parked>>,
+    /// A trial's notes while this runs one (see [`live`]).
+    trial: Option<Box<live::Notes>>,
 }
 
 /// Loads with no store or call in between after which a thread counts as
@@ -1120,6 +1184,7 @@ fn guest_thread(sched: Arc<Sched>, tid: i32, gen: u32, turn: &fibers::Turn, firs
             Start::Resume(p) => Some(Arc::clone(p)),
             Start::Entry(..) => None,
         },
+        trial: None,
     };
     let r = panic::catch_unwind(AssertUnwindSafe(|| {
         ctx.take_turn(first);
@@ -1397,25 +1462,43 @@ impl Ctx<'_> {
             float: float.to_vec(),
             ret: None,
         };
-        if let Some(mut h) = self.m().hooks.take() {
-            h.before(&mut hooks::HookCx::new(self), &mut c);
-            self.m().hooks = Some(h);
-        }
+        self.run_hooks(|h, cx| h.before(cx, &mut c));
         let r = match c.ret.take() {
             Some(r) => r,
             None => self.call_unhooked(addr, &c.int, &c.float),
         };
         c.ret = Some(r);
-        if let Some(mut h) = self.m().hooks.take() {
-            h.after(&mut hooks::HookCx::new(self), &mut c);
-            self.m().hooks = Some(h);
-        }
+        self.run_hooks(|h, cx| h.after(cx, &mut c));
         c.ret.unwrap_or(r)
+    }
+
+    /// Runs `f` with the hooks out of the machine. A trial may be given up
+    /// inside one (see [`live`]): the hooks go back first then, as the game
+    /// plays on with them.
+    #[inline]
+    fn run_hooks(&mut self, f: impl FnOnce(&mut hooks::Hooks, &mut hooks::HookCx<'_>)) {
+        let Some(mut h) = self.m().hooks.take() else { return };
+        if self.trial.is_none() {
+            f(&mut h, &mut hooks::HookCx::new(self));
+            self.m().hooks = Some(h);
+            return;
+        }
+        let r = panic::catch_unwind(AssertUnwindSafe(|| f(&mut h, &mut hooks::HookCx::new(self))));
+        self.m().hooks = Some(h);
+        if let Err(e) = r {
+            panic::resume_unwind(e);
+        }
     }
 
     /// Every game call goes through here (after the hooks, if any).
     #[inline]
     fn call_unhooked(&mut self, addr: u32, int: &[u64], float: &[Ps2F32]) -> (u64, Ps2F32) {
+        if addr == live_fx::PROJECT {
+            self.note_point(int);
+        }
+        if self.trial.is_some() {
+            return self.call_trial(addr, int, float);
+        }
         self.quiet_reads = 0;
         let slot = &mut self.m().near[(addr >> 3 ^ addr >> 15) as usize % NEAR];
         if slot.0 != addr {
@@ -1453,6 +1536,24 @@ impl Ctx<'_> {
             }
         }
         let arg0 = int.first().copied().unwrap_or(0) as u32;
+        if addr == live::TASK_MOVE_MAIN {
+            let (tid, real) = (self.tid, self.trial.is_none());
+            let m = self.m();
+            m.live_task = Some((arg0, m.frame_no));
+            if real {
+                m.live_stack = (tid, sor_sim::rt::depth());
+            }
+        }
+        if self.trial.is_none() && live_fx::NOTED.contains(&addr) && self.m().live_fx.is_some() {
+            self.note_fx(addr, int);
+        }
+        if addr == live::DRAW_ENTRY && self.m().live_drawn.is_some() {
+            if let Some(j) = live_pose::model(self, arg0) {
+                if let Some(d) = self.m().live_drawn.as_mut() {
+                    d.insert(arg0, j);
+                }
+            }
+        }
         self.stack.push((addr, snap::Args::new(int, float)));
         {
             let menu = &mut self.m().menu;
@@ -1516,7 +1617,9 @@ impl Ctx<'_> {
         let call_int = if set_restore.is_some() { &set_int[..] } else { int };
         let hooked = self.native_begin(addr, int);
         let mut r = self.call_inner(addr, call_int, float);
-        if addr == pctext::SET_DATA {
+        // Not in a trial: the list kept for the game would be one it has not
+        // loaded, and a machine beside it has no wording set.
+        if addr == pctext::SET_DATA && self.trial.is_none() {
             let id = int.get(3).copied().unwrap_or(0) as u32;
             pcterms::after_set_data(self.m(), arg0, id);
         }
@@ -2340,6 +2443,9 @@ impl Ctx<'_> {
             self.note_write(addr, 16);
         }
         if let Region::Hw(a) = classify(addr) {
+            if self.trial.is_some() {
+                return;
+            }
             // FIFO writes (VIF/GIF): two 64-bit halves.
             let m = self.m();
             m.plat.hw_write(&mut m.ram, a, v as u64);
@@ -2381,14 +2487,15 @@ impl Ctx<'_> {
         let m = self.m.as_mut().expect("machine held by the running guest thread");
         if m.writers.is_none() {
             let a = addr as usize;
-            if let Some(b) = m.ram.main.get_mut(a..a + n) {
+            if a + n <= mem::RAM_SIZE {
+                m.ram.touch(a, n);
+                let b = &mut m.ram.main[a..a + n];
                 match n {
                     1 => b[0] = v as u8,
                     2 => b.copy_from_slice(&(v as u16).to_le_bytes()),
                     4 => b.copy_from_slice(&(v as u32).to_le_bytes()),
                     _ => b.copy_from_slice(&v.to_le_bytes()),
                 }
-                m.ram.mark(a, n);
                 self.quiet_reads = 0;
                 if let Some(c) = m.native.as_mut() {
                     c.record(addr, n as u32);
@@ -2422,7 +2529,7 @@ impl Ctx<'_> {
         if (addr as usize) + n <= mem::RAM_SIZE {
             let a = addr as usize;
             let ram = &mut self.m().ram;
-            ram.mark(a, n);
+            ram.touch(a, n);
             let main = &mut ram.main;
             match n {
                 1 => main[a] = v as u8,
@@ -2448,6 +2555,9 @@ impl Ctx<'_> {
     #[inline(never)]
     fn write_other(&mut self, addr: u32, n: usize, v: u64) {
         if let Region::Hw(a) = classify(addr) {
+            if self.trial.is_some() {
+                return;
+            }
             let m = self.m();
             if let Some(t) = timer_of(a) {
                 m.timers[t] = v as u32 & 0xffff;
@@ -2502,6 +2612,9 @@ impl Ctx<'_> {
             return (v, Ps2F32::ZERO);
         }
         if let Some(e) = platform::entry(addr) {
+            if self.trial.is_some() {
+                return (self.system_trial(addr, e.name, int), Ps2F32::ZERO);
+            }
             if e.how == platform::How::Stub {
                 *self.m().report.stubs.entry(addr).or_default() += 1;
             }
@@ -2683,6 +2796,9 @@ pub struct Boot {
     saves: Option<savedir::SaveStore>,
     /// The save folder while card writes are off ([`Boot::set_card_writes`]).
     saves_off: Option<savedir::SaveStore>,
+    /// The frame of the last wide trial and where it had everyone but the
+    /// players (address, word; see [`live`]).
+    live_others: (u64, live::Others),
 }
 
 impl Boot {
@@ -2766,6 +2882,7 @@ impl Boot {
             frames: 0,
             saves,
             saves_off: None,
+            live_others: Default::default(),
         })
     }
 
@@ -2808,6 +2925,7 @@ impl Boot {
             frames: self.frames,
             saves: None,
             saves_off: None,
+            live_others: Default::default(),
         }
     }
 
@@ -2830,6 +2948,7 @@ impl Boot {
                 park: snap::Park::Other,
                 resume: None,
                 pending: None,
+                trial: None,
             };
             let r = panic::catch_unwind(AssertUnwindSafe(|| {
                 ctx.in_handler = 0;
@@ -2952,6 +3071,17 @@ impl Boot {
             }
         }
         self.frames += 1;
+        if let Some(m) = self.m.as_mut() {
+            m.frame_no = self.frames;
+            m.live_props.clear();
+            m.live_cam_was = m.live_drawn.is_some().then(|| live::camera(m));
+            if let Some(d) = m.live_drawn.as_mut() {
+                d.clear();
+            }
+            if let Some(n) = m.live_fx.as_mut() {
+                *n = Default::default();
+            }
+        }
         self.run_until_idle(waiting);
         let Some(m) = self.m.as_mut() else {
             return FrameOut::default();

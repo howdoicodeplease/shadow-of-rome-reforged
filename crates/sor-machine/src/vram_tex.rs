@@ -121,6 +121,9 @@ struct Pending {
 #[derive(Default)]
 pub struct VramTexHook {
     pending: Vec<Pending>,
+    /// `classEFFANIM::blt` in progress: where its send will be built
+    /// (`classSYSTEM::packet_malloc`'s next block) and the texture.
+    blt: Option<(u32, u64)>,
 }
 
 /// Installs the hook (always: it only reads, and only on texture loads).
@@ -580,6 +583,10 @@ impl CallHook for VramTexHook {
                 });
                 if let Some(s) = sent {
                     lock(&ANIM).push(s);
+                    if reload_elide_on() && anim_elide_on() {
+                        let at = quiet(cx, |g| g.read_u32(SYS_MALLOC).wrapping_add(15) & !15);
+                        self.blt = Some((at, s.0));
+                    }
                 }
             }
             FRAME_FREE | FRAME_INIT => {
@@ -599,6 +606,14 @@ impl CallHook for VramTexHook {
     }
 
     fn after(&mut self, cx: &mut HookCx<'_>, call: &mut Call) {
+        if call.addr == EFFANIM_BLT {
+            if let Some((at, tex0)) = self.blt.take() {
+                if call.ret.is_some_and(|r| r.0 as u32 == 1) {
+                    quiet(cx, |g| anim_send(g, at, tex0));
+                }
+            }
+            return;
+        }
         if call.addr == RELOAD {
             let top = call.ret.map_or(0, |r| r.0 as u32);
             if top != 0 && textab::enabled() && reload_elide_on() {
@@ -655,6 +670,38 @@ static RELOADS: Mutex<(Vec<(u64, u32, TexSend)>, bool)> = Mutex::new((Vec::new()
 /// The frame [`take_reload_tags`] last found nothing new in (`u64::MAX`:
 /// it has to look): it is asked after every call inside a native item.
 static RELOADS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// `classSYSTEM::mMalloc` (`0x4ea140 + 0x2bfc`): where
+/// `classSYSTEM::packet_malloc` hands out its next block.
+const SYS_MALLOC: u32 = 0x004e_a140 + 0x2bfc;
+/// The block `classEFFANIM::blt` takes for its send (`LOADIMAGE_WK`).
+const BLT_BLOCK: u32 = 0x90;
+
+/// `SOR_ANIM_ELIDE=0` captures the effect animations' picture sends.
+fn anim_elide_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SOR_ANIM_ELIDE").map_or(true, |v| v != "0"))
+}
+
+/// After `classEFFANIM::blt`: its send (built at `at`, the block
+/// `packet_malloc` handed out) is left out of the capture like the area's
+/// re-sends, when the texture table holds that texture: the table takes
+/// the new frame's pixels from main memory itself ([`settle`]).
+fn anim_send(g: &mut dyn Guest, at: u32, tex0: u64) {
+    if g.read_u32(SYS_MALLOC) != at.wrapping_add(BLT_BLOCK) || !in_ram(at, BLT_BLOCK) {
+        return;
+    }
+    let want = tex0 & PIXEL_KEY;
+    if !textab::current().entries().any(|(k, _)| k & PIXEL_KEY == want) {
+        return;
+    }
+    let send = TexSend::read(at, |a| g.read_u64(a));
+    let now = FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    let mut r = lock(&RELOADS);
+    r.0.push((now, at, send));
+    r.1 = true;
+    RELOADS_SEEN.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// `SOR_DMA_ELIDE=0` captures the texture re-sends too.
 fn reload_elide_on() -> bool {

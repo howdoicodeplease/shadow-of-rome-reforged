@@ -347,7 +347,7 @@ impl Context {
         }
         // Opacity micromaps (NVIDIA Ada+, some AMD/Intel): only with ray
         // query; never needed, so a device without them just traces as before.
-        let omm_ext = ray_query && has(ash::ext::opacity_micromap::NAME) && std::env::var("SOR_VK_OMM").as_deref() != Ok("0");
+        let omm_ext = ray_query && has(ash::ext::opacity_micromap::NAME) && sor_fast::env::var("SOR_VK_OMM").as_deref() != Ok("0");
         let mut omm_have = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
         if omm_ext {
             let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut omm_have);
@@ -386,7 +386,7 @@ impl Context {
         // restart). `SOR_VK_PAGEABLE=0` turns it off.
         let pageable_ext = has(ash::ext::pageable_device_local_memory::NAME)
             && has(ash::ext::memory_priority::NAME)
-            && std::env::var("SOR_VK_PAGEABLE").as_deref() != Ok("0");
+            && sor_fast::env::var("SOR_VK_PAGEABLE").as_deref() != Ok("0");
         let mut pg_have = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
         let mut mp_have = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
         if pageable_ext {
@@ -523,14 +523,16 @@ impl Context {
             physical_device: physical,
             debug_settings: Default::default(),
             buffer_device_address: true,
-            // 64 MB shared blocks (default 256): with 8 MB+ allocations
+            // 32 MB shared blocks (default 256): with 4 MB+ allocations
             // dedicated, the rest are small; a block is only freed when it
-            // is empty, and the settings test reserved 16.2 GB for 11 GB
-            // used (paging, 2-3 fps). `SOR_VK_BLOCK_MB` sets it.
-            allocation_sizes: gpu_allocator::AllocationSizes::new(
-                std::env::var("SOR_VK_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(64) << 20,
-                64 << 20,
-            ),
+            // is empty, so what stays of an area keeps the blocks it is
+            // spread over. With 64 MB blocks and 8 MB+ dedicated, 1.8 GB
+            // stood empty after four areas (6.1 GB held for 4.3 used).
+            // `SOR_VK_BLOCK_MB` and `SOR_VK_DEDICATED_MB` set them.
+            allocation_sizes: {
+                let mb = sor_fast::env::var("SOR_VK_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(32);
+                gpu_allocator::AllocationSizes::new(mb << 20, mb.min(64) << 20)
+            },
         })
         .map_err(|e| Error::Alloc(e.to_string()))?;
 
@@ -582,14 +584,37 @@ impl Context {
         pipe_cache::start_saver(self);
     }
 
+    /// Video memory this program holds and may hold, as the driver counts it:
+    /// everything, DLSS and the driver's own included.
+    fn memory_in_use(&self) -> Option<(u64, u64)> {
+        // SAFETY: the physical device belongs to the instance.
+        let ext = unsafe { self.instance.enumerate_device_extension_properties(self.physical) }.ok()?;
+        if !ext.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME)) {
+            return None;
+        }
+        let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+        // SAFETY: the device knows the chained structure (checked above).
+        unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut p) };
+        let heaps = p.memory_properties;
+        let mut sum = (0, 0);
+        for (i, h) in heaps.memory_heaps[..heaps.memory_heap_count as usize].iter().enumerate() {
+            if h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                sum = (sum.0 + b.heap_usage[i], sum.1 + b.heap_budget[i]);
+            }
+        }
+        Some(sum)
+    }
+
     /// Video memory this context's allocator holds, by allocation name
     /// (largest first, `top` lines) with the totals. Memory that SDKs
-    /// (DLSS, the driver's swap chain) allocate themselves is not in it.
+    /// (DLSS, the driver's swap chain) allocate themselves is only in
+    /// the driver's own count.
     pub fn memory_report(&self, top: usize) -> String {
         let Ok(guard) = self.allocator.lock() else { return String::new() };
         let Some(al) = guard.as_ref() else { return String::new() };
         let r = al.generate_report();
-        let mut by: std::collections::HashMap<&str, (u64, u32)> = std::collections::HashMap::new();
+        let mut by: sor_fast::HashMap<&str, (u64, u32)> = sor_fast::HashMap::new();
         for a in &r.allocations {
             let e = by.entry(a.name.as_str()).or_default();
             e.0 += a.size;
@@ -607,6 +632,9 @@ impl Context {
             BUFFERS_MADE.load(std::sync::atomic::Ordering::Relaxed),
             BARRIERS.load(std::sync::atomic::Ordering::Relaxed),
         );
+        if let Some((used, budget)) = self.memory_in_use() {
+            out.push_str(&format!("\n  {:8.1} MB of {:.0} MB in use as the driver counts it (all of this program)", mb(used), mb(budget)));
+        }
         for (name, (bytes, n)) in v.into_iter().take(top) {
             out.push_str(&format!("\n  {:8.1} MB {n:5}x {name}", mb(bytes)));
         }
@@ -644,14 +672,14 @@ impl Drop for Context {
     }
 }
 
-/// Allocations of 8 MB and up (`SOR_VK_DEDICATED_MB`) get their own device memory (dedicated):
+/// Allocations of 4 MB and up (`SOR_VK_DEDICATED_MB`) get their own device memory (dedicated):
 /// in the shared 256 MB blocks a 4K target of 100-200 MB left the rest of
 /// its block to small things only, and the settings test saw 18.5 GB of
 /// blocks for 10 GB of allocations (paging, 1 fps). `SOR_VK_DEDICATED=0`:
 /// all from the shared blocks (old).
 fn dedicated_from() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("SOR_VK_DEDICATED_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(8) << 20)
+    *V.get_or_init(|| std::env::var("SOR_VK_DEDICATED_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4) << 20)
 }
 
 fn dedicated_on() -> bool {

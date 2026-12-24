@@ -39,8 +39,8 @@ impl Weather {
 
     /// With the test override.
     pub(crate) fn effective(&self) -> Weather {
-        let Ok(v) = std::env::var("SOR_PRECIP") else { return *self };
-        let (k, s) = v.split_once(':').unwrap_or((v.as_str(), "1"));
+        let Ok(v) = sor_fast::env::var("SOR_PRECIP") else { return *self };
+        let (k, s) = v.split_once(':').unwrap_or((v, "1"));
         let kind = match k.trim() {
             "rain" => 1,
             "snow" => 2,
@@ -87,7 +87,7 @@ impl Renderer {
             // Layers from 60 units out, each 1.6 times farther.
             shape: [w.strength, 60.0, 1.6, if snow { 7.0 } else { 8.0 }],
             // Wind and fall speed (units per second).
-            wind: [if snow { 40.0 } else { 90.0 }, if snow { 25.0 } else { 30.0 }, if snow { 260.0 } else { 2600.0 }, std::env::var("SOR_PRECIP_INDOORS").is_ok_and(|x| x == "1") as u32 as f32],
+            wind: [if snow { 40.0 } else { 90.0 }, if snow { 25.0 } else { 30.0 }, if snow { 260.0 } else { 2600.0 }, sor_fast::env::var("SOR_PRECIP_INDOORS").is_ok_and(|x| x == "1") as u32 as f32],
         };
         let Some(s) = self.ground.scratch.as_ref() else { return };
         let (cv, skv) = (photo::view(&s.colour), photo::view(&s.sky));

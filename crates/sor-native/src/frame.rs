@@ -67,6 +67,10 @@ pub struct NativeFrame {
     /// The number of the area being played.
     #[serde(default)]
     pub area: u16,
+    /// Whether player 1 stands under a roof or ceiling (`None`: not known),
+    /// for the wet ground while neither sky nor ceiling is in view.
+    #[serde(default)]
+    pub roof: Option<bool>,
     /// Blood on characters' skin (F1 > Display > Blood on skin): per model
     /// instance (`ModelSet::instance`), 0..1 by damage taken; empty when
     /// that is off.
@@ -85,6 +89,11 @@ pub struct NativeFrame {
     /// back to the GS path. `None` with the table off.
     #[serde(skip)]
     pub tex_table: Option<std::sync::Arc<crate::textab::Table>>,
+    /// Levels', characters' and shadows' textures that `tex_table` holds
+    /// were not taken from PS2 memory for this frame (`declared`): the
+    /// table serves them even if it was switched off since.
+    #[serde(skip)]
+    pub table_only: bool,
     /// What the game set its depth of field, focus blur and mist to
     /// (`areafx`), for the modern versions of them.
     #[serde(skip)]

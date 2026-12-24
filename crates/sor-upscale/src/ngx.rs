@@ -167,6 +167,8 @@ extern "C" {
 /// Parameter names (`NVSDK_NGX_Parameter_*`), NUL-terminated.
 pub mod name {
     pub const SUPER_SAMPLING_AVAILABLE: &[u8] = b"SuperSampling.Available\0";
+    /// 1: a released feature's video memory goes back at once.
+    pub const FREE_MEM_ON_RELEASE: &[u8] = b"FreeMemOnReleaseFeature\0";
     pub const CREATION_NODE_MASK: &[u8] = b"CreationNodeMask\0";
     pub const VISIBILITY_NODE_MASK: &[u8] = b"VisibilityNodeMask\0";
     pub const WIDTH: &[u8] = b"Width\0";

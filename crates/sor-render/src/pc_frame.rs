@@ -37,7 +37,8 @@
 //! the original way; `fallbacks` counts those, by
 //! reason, for the stats line. The game itself is never touched.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 use sor_gs::draw::{Command, NativeCtx};
 use sor_native::items::{FrameOpKind, Item};
@@ -173,10 +174,10 @@ pub(crate) struct PcFrame {
     /// Command indices of GS draws into other buffers that read the back
     /// buffer (the game copying the frame aside, e.g. for a later effect):
     /// in a PC tick they read the picture (`pc_reads_swap`).
-    pub reads_at: std::collections::HashSet<usize>,
+    pub reads_at: sor_fast::HashSet<usize>,
     /// Those of `reads_at` that come before the tick's clear: they read
     /// the last tick's picture (on the PS2 the back buffer still held it).
-    pub reads_prev: std::collections::HashSet<usize>,
+    pub reads_prev: sor_fast::HashSet<usize>,
     /// Stats: ticks drawn the PC way, ticks drawn the original way (by
     /// reason), frames between ticks.
     pub ticks: u64,
@@ -309,7 +310,7 @@ impl Renderer {
                 }
                 if let FrameOpKind::Copy { fbp, fbw, src, stretch, .. } = op.kind {
                     let r = op.rect;
-                    if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                    if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                         eprintln!("pc: copy {fbp:#x}/{fbw} src {src:?} -> {:#x} rect {r:?}", ctx.frame.fbp());
                     }
                     if r[2] - r[0] >= 256 && r[3] - r[1] >= 128 && r[0] == 0 && r[1] == 0 {
@@ -348,7 +349,7 @@ impl Renderer {
             }
         }
         let Some(l) = self.pc.layout else {
-            if std::env::var_os("SOR_PC_DEBUG").is_some() && self.frame % 60 == 0 {
+            if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() && self.frame % 60 == 0 {
                 for c in cmds.iter().take(6) {
                     match c {
                         Command::Draw(d) => eprintln!("pc: no layout; draw fbp {:#x} tme {} tbp {:#x} n {} copy_source {:?}", d.state.frame.fbp(), d.state.tme, d.state.tex0.tbp0(), d.vertices.len(), crate::ui_layer::copy_source(d)),
@@ -416,7 +417,7 @@ impl Renderer {
                         if clear.is_none() && seedable {
                             before_clear = true;
                         } else if clear.is_none() {
-                            if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                            if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                                 eprintln!("pc: draw {i} into the picture before the clear: tme {} tbp {:#x} abe {} n {} kind {:?} fst {} prim {:?} efx {}", d.state.tme, d.state.tex0.tbp0(), d.state.abe, d.vertices.len(), d.kind, d.state.fst, d.vertices.iter().map(|v| (v.x, v.y, v.z, v.rgba)).collect::<Vec<_>>(), self.efx.idx.contains(&i));
                                 eprintln!("pc:   frame {:#x} fbmsk {:#x} zbuf {:#x} test {:#x} alpha {:#x} scissor {:?} prev {:?}", d.state.frame.0, d.state.frame.fbmsk(), d.state.zbuf.0, d.state.test.0, d.state.alpha.0, d.state.scissor, cmds.get(i.wrapping_sub(1)).map(|c| matches!(c, Command::Native{..})));
                             }
@@ -441,7 +442,7 @@ impl Renderer {
                         if clear.is_none() && seedable {
                             before_clear = true;
                         } else if clear.is_none() {
-                            if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                            if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                                 eprintln!("pc: draw {i} into the picture before the clear: tme {} tbp {:#x} abe {} n {} kind {:?} fst {} prim {:?} efx {}", d.state.tme, d.state.tex0.tbp0(), d.state.abe, d.vertices.len(), d.kind, d.state.fst, d.vertices.iter().map(|v| (v.x, v.y, v.z, v.rgba)).collect::<Vec<_>>(), self.efx.idx.contains(&i));
                                 eprintln!("pc:   frame {:#x} fbmsk {:#x} zbuf {:#x} test {:#x} alpha {:#x} scissor {:?} prev {:?}", d.state.frame.0, d.state.frame.fbmsk(), d.state.zbuf.0, d.state.test.0, d.state.alpha.0, d.state.scissor, cmds.get(i.wrapping_sub(1)).map(|c| matches!(c, Command::Native{..})));
                             }
@@ -482,7 +483,7 @@ impl Renderer {
                             }
                             continue;
                         }
-                        if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                        if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                             eprintln!("pc: draw {i} into {k:#x} reads the picture: fbmsk {:#x} plain {} tex0 {:#x} psm {} abe {} alpha {:#x} n {} kind {:?} fst {} fx {:?} hud {} v {:?}", d.state.frame.fbmsk(), plain_read(d), d.state.tex0.0, d.state.frame.psm(), d.state.abe, d.state.alpha.0, d.vertices.len(), d.kind, d.state.fst, crate::effects::classify(d), route, d.vertices.iter().take(4).map(|v| (v.x, v.y, v.s, v.t, v.rgba)).collect::<Vec<_>>());
                         }
                         return Err("ps2-path draw reads the picture");
@@ -494,7 +495,7 @@ impl Renderer {
                         continue;
                     }
                     if (k == l.scene || k == l.shown) && !route {
-                        if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                        if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                             eprintln!("pc: draw {i}/{} into {k:#x} not hud (hud len {}, ui on {}): tme {} abe {} n {} kind {:?} efx {}", cmds.len(), hud.len(), self.ui.on, d.state.tme, d.state.abe, d.vertices.len(), d.kind, self.efx.idx.contains(&i));
                             let v0 = d.vertices.first();
                             eprintln!("pc:   frame reg {:#x} fbmsk {:#x} rgba {:?} xy1 {:?}", d.state.frame.0, d.state.frame.fbmsk(), d.vertices.first().map(|v| v.rgba), d.vertices.last().map(|v| (v.x, v.y)));
@@ -518,7 +519,7 @@ impl Renderer {
                         Item::Frame(op) => match op.kind {
                             FrameOpKind::Clear { rgba, z } => {
                                 if op.rect[0] > 0 || op.rect[1] > 0 || op.rect[2] < l.size[0] || op.rect[3] < l.size[1] {
-                                    if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                                    if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                                         eprintln!("pc: partial clear {:?} layout {l:?}", op.rect);
                                     }
                                     return Err("partial clear");
@@ -555,12 +556,12 @@ impl Renderer {
                             // Edge detect stays on the PC path (Dec 21: no
                             // black picture with it on NVIDIA DX12 or lavapipe;
                             // `SOR_PC_EDGE=0` drops those ticks back as before).
-                            if p.id() == 2 && std::env::var("SOR_PC_EDGE").is_ok_and(|v| v == "0") {
+                            if p.id() == 2 && sor_fast::env::var("SOR_PC_EDGE").is_ok_and(|v| v == "0") {
                                 return Err("post effect edge detect");
                             }
                             // SOR_PC_NOT_POST=2,6: those effects keep the tick
                             // on the original path (bisecting).
-                            if std::env::var("SOR_PC_NOT_POST").is_ok_and(|v| v.split(',').any(|x| x.trim().parse() == Ok(p.id()))) {
+                            if sor_fast::env::var("SOR_PC_NOT_POST").is_ok_and(|v| v.split(',').any(|x| x.trim().parse() == Ok(p.id()))) {
                                 return Err("post effect (SOR_PC_NOT_POST)");
                             }
                             if l.shift != [0.0, 0.0] {
@@ -584,13 +585,13 @@ impl Renderer {
                             // tracing, sky, embers and mist run after it: the
                             // frames between ticks were drawn without them.
                             // SOR_PC_WATER_RT=0: as before, to compare.
-                            let rt = rt_points.binary_search(&i).is_ok() && std::env::var("SOR_PC_WATER_RT").map_or(true, |v| v.trim() != "0");
+                            let rt = rt_points.binary_search(&i).is_ok() && sor_fast::env::var("SOR_PC_WATER_RT").map_or(true, |v| v.trim() != "0");
                             items.push((c.clone(), rt));
                         }
                         Item::Movie(_) | Item::Sprites(_) => return Err("2d item"),
                         it if is_3d(it) => {
                             if clear.is_none() {
-                                if std::env::var_os("SOR_PC_DEBUG").is_some() {
+                                if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
                                     eprintln!("pc: 3d item {i} before the clear: {:?}", format!("{it:?}").chars().take(100).collect::<String>());
                                     for (j, c) in cmds.iter().enumerate().take(i + 1) {
                                         let what = match c {
@@ -615,7 +616,7 @@ impl Renderer {
                 _ => {}
             }
         }
-        if std::env::var_os("SOR_PC_LIST").is_some() && self.frame % 60 == 0 {
+        if sor_fast::env::var_os("SOR_PC_LIST").is_some() && self.frame % 60 == 0 {
             for (i, c) in cmds.iter().enumerate() {
                 let what = match c {
                     Command::Draw(d) => format!("draw fbp {:#x} hud {} efx {} tme {} abe {} alpha {:#x} test {:#x} n {} kind {:?} fx {:?}", d.state.frame.fbp(), hud.get(i).copied().unwrap_or(false), self.efx.idx.contains(&i), d.state.tme, d.state.abe, d.state.alpha.0, d.state.test.0, d.vertices.len(), d.kind, crate::effects::classify(d)),
@@ -719,7 +720,7 @@ impl Renderer {
         self.pc.tick_copied = true;
         self.pc.shown = self.pc.prev_active.then_some(self.pc.slot);
         self.pc.slot ^= 1;
-        if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
+        if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
             eprintln!("pc: copy at frame {} shown {:?} prev {} active {}", self.frame, self.pc.shown, self.pc.prev_active, self.pc.active);
         }
     }
@@ -786,7 +787,7 @@ impl Renderer {
 
     /// At the start of a real tick: decides whether it is drawn the PC way.
     pub(crate) fn pc_begin(&mut self, cmds: &[Command], hud: &[bool], rt_points: &[usize], plan: &crate::wide::Plan, fades: &crate::near_fade::Fades) {
-        if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
+        if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
             eprintln!("pc: begin frame {} ({} cmds, {} vsyncs)", self.frame, cmds.len(), cmds.iter().filter(|c| matches!(c, Command::VSync { .. })).count());
             for (i, c) in cmds.iter().enumerate() {
                 if let Command::Draw(d) = c {
@@ -848,7 +849,7 @@ impl Renderer {
         // the 512-line size made the picture and every buffer sized from it
         // (ray tracing, post copies, UI layer) 4937 rows for a 2160-row
         // screen: about 1 GB more video memory, and traced rows nobody sees.
-        let h = match std::env::var("SOR_PC_SCREEN_HEIGHT").ok().and_then(|v| v.parse::<u32>().ok()) {
+        let h = match sor_fast::env::var("SOR_PC_SCREEN_HEIGHT").ok().and_then(|v| v.parse::<u32>().ok()) {
             Some(n) if n > 1 => h.max(n),
             _ if pc_full_height() => h.next_power_of_two().max(512),
             _ => h,
@@ -935,7 +936,7 @@ impl Renderer {
         self.flush(enc, b);
         let ok = self.pc_copy_swap(slot);
         self.pc.reads_swapped = ok;
-        if std::env::var_os("SOR_PC_DEBUG").is_some() {
+        if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() {
             let l = self.pc.layout;
             let sz = |k: u32| self.targets.get(&k).map(|t| (t.width, t.height, t.tex.width(), t.tex.height()));
             eprintln!("pc: reads swap draw {i} slot {slot} ok {ok} slot tex {:?} scene tex {:?}", sz(PC_KEY + slot), l.and_then(|l| sz(l.scene)));
@@ -1117,7 +1118,7 @@ impl Renderer {
         if whole && !replay && !self.ui.layers.is_empty() {
             if let Some(lay) = self.ui.layers.remove(&l.scene) {
                 let size = self.targets.get(&l.shown).or_else(|| self.targets.get(&l.scene)).map(|t| t.tex.size());
-                if size.is_none_or(|s| s == lay.tex.size()) {
+                if size.is_none_or(|s| lay.fits(s)) {
                     self.ui.drop_layer(l.shown);
                     self.ui.layers.insert(l.shown, lay);
                 } else {
@@ -1205,7 +1206,7 @@ impl Renderer {
         }
         self.taa_motion_swap(PC_KEY + slot, l.scene, replay);
         self.pc.aa_swapped = true;
-        if std::env::var_os("SOR_PC_DEBUG").is_some() && self.frame % 30 == 0 {
+        if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() && self.frame % 30 == 0 {
             eprintln!("pc aa: frame {} slot {slot} replay {replay} motion keys {:?}", self.frame, self.taa_motion_keys());
         }
         Some(slot)
@@ -1228,7 +1229,7 @@ impl Renderer {
     /// of the displayed one). Returns what to put back.
     pub(crate) fn pc_present_begin(&mut self, regs: &sor_gs::regs::PrivRegs) -> Option<PcSwap> {
         let l = self.pc.layout?;
-        if std::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
+        if sor_fast::env::var_os("SOR_PC_DEBUG").is_some() && (100..110).contains(&self.frame) {
             let main = if regs.en(0) { 0 } else { 1 };
             let c = regs.circuit(main);
             eprintln!("pc: present frame {} layout {l:?} shown {:?} replay {:?} circuit fbp {:#x} fbw {} dbx {} dby {} {}x{} active {} prev {}", self.frame, self.pc.shown, self.pc.replay_slot, c.fbp, c.fbw, c.dbx, c.dby, c.width, c.height, self.pc.active, self.pc.prev_active);
@@ -1349,8 +1350,10 @@ impl Renderer {
     /// HUD layer.
     pub(crate) fn pc_replay(&mut self, alpha: f32, mem: &sor_gs::LocalMemory, regs: &sor_gs::regs::PrivRegs) -> Option<gpu::Texture> {
         let kept = self.pc.kept.take()?;
+        self.live_hud.open = false;
         self.replay.alpha = Some(alpha.clamp(0.0, 1.0));
         self.replay.cam_move = None;
+        self.replay.blended.clear();
         self.pc.replay_slot = Some(2);
         // The real frame's jitter and motion stay for its own display
         // copy; this frame gets its own DLSS sample (`taa`).
@@ -1375,7 +1378,7 @@ impl Renderer {
         } else {
             self.pc_clear(&mut enc, 2, kept.clear);
         }
-        if std::env::var_os("SOR_PC_LIST").is_some() && self.pc.replays % 50 == 0 {
+        if sor_fast::env::var_os("SOR_PC_LIST").is_some() && self.pc.replays % 50 == 0 {
             for (c, f) in &kept.items {
                 let what = match c {
                     Command::Native { .. } => self.pc_item(c).map(|it| format!("{:?}", it).chars().take(40).collect::<String>()).unwrap_or("missing".into()),
@@ -1386,6 +1389,10 @@ impl Renderer {
             }
         }
         let mut efx = kept.efx_at.iter();
+        // The effect list at this moment (`live_fx`), asked for at its
+        // first draw.
+        self.live_fx_begin();
+        let mut moved = None;
         self.gmark(&mut enc, "pc clear");
         for (n, (c, rt)) in kept.items.iter().enumerate().filter(|_| !kept.clear.seed) {
             if self.gprof.is_some() {
@@ -1400,6 +1407,7 @@ impl Renderer {
                         self.gmark(&mut enc, "3d before rt");
                         self.rt_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "ray tracing");
+                        self.gpu_start(&mut enc);
                         self.sky_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "sky");
                         self.world_fx_run(&mut enc, &mut b);
@@ -1408,6 +1416,7 @@ impl Renderer {
                         self.embers_run(&mut enc, &mut b, ctx, mem);
                         self.atmos_run(&mut enc, &mut b);
                         self.gmark(&mut enc, "atmosphere");
+                        self.gpu_start(&mut enc);
                     }
                     if crate::near_fade::ends(&kept.fades, n) {
                         self.near_fade_after(&mut enc, &mut b, ctx, mem);
@@ -1420,14 +1429,22 @@ impl Renderer {
                 // effect list's screen-space sparks and slashes, plain GS
                 // draws) cannot move to the eye: left out rather than shown
                 // where the flat view had them.
+                // A split view can place the list itself (`live_fx`).
                 Command::Draw(_) if self.vr_drops_gs_draws() => {
-                    if *rt {
-                        efx.next();
+                    if *rt && efx.next().is_some() && moved.is_none() {
+                        moved = Some(self.live_fx_aside() && self.live_fx_draw(&mut enc, &mut b, mem));
                     }
                 }
                 Command::Draw(d) if *rt => {
                     if let Some(&i) = efx.next() {
-                        self.efx_draw(&mut enc, &mut b, i, d, false, mem);
+                        let done = match moved {
+                            Some(m) => m,
+                            None => self.live_fx_draw(&mut enc, &mut b, mem),
+                        };
+                        moved = Some(done);
+                        if !done {
+                            self.efx_draw(&mut enc, &mut b, i, d, false, mem);
+                        }
                     }
                 }
                 Command::Draw(d) => {
@@ -1443,6 +1460,12 @@ impl Renderer {
         self.flush(&mut enc, &mut b);
         self.rhi_flush(&mut enc);
         self.gmark(&mut enc, "pc items end");
+        self.gpu_start(&mut enc);
+        // The HUD at this moment (`live_hud`), in place of the tick's until
+        // the picture is shown. (Split screen: the view that hands the HUD
+        // on.)
+        let hud_key = self.pc.layout.map(|l| l.scene).filter(|_| !kept.clear.seed && (!self.vr_drops_gs_draws() || self.view_shows_hud()));
+        let tick_hud = hud_key.and_then(|k| self.live_hud_replay(&mut enc, &mut b, k, mem));
         // A stretching display copy runs again from this picture (the
         // displayed buffer and HUD layers are put back after presenting).
         let tick_copied = self.pc.copied;
@@ -1489,6 +1512,9 @@ impl Renderer {
                 self.replay.saved = Some(t);
             }
             self.ui.reassign(&layers);
+        }
+        if let Some(k) = hud_key {
+            self.live_hud_end(k, tick_hud);
         }
         self.scene.motion_replay_end();
         self.taa_replay_end(taa_saved);
@@ -1708,6 +1734,6 @@ pub(crate) fn pc_full_height() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("SOR_PC_FULL_HEIGHT").is_ok_and(|v| v == "1")
-            || std::env::var("SOR_PC_SCREEN_HEIGHT").is_ok_and(|v| v.trim() == "0")
+            || sor_fast::env::var("SOR_PC_SCREEN_HEIGHT").is_ok_and(|v| v.trim() == "0")
     })
 }

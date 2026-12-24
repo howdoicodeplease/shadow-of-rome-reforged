@@ -156,13 +156,13 @@ pub(crate) fn draw(c: &mut PostCtx) -> bool {
     let id = d.id();
     // attr 0x800 or nothing read: the light is off screen this frame.
     if d.extra.is_empty() {
-        if std::env::var_os("SOR_POST_GLARE_TRACE").is_some() {
+        if sor_fast::env::var_os("SOR_POST_GLARE_TRACE").is_some() {
             eprintln!("glare{id} f{}: nothing (attr {:#x})", c.frame, d.u32(4) & 0xffff);
         }
         return true;
     }
     let Some(e) = parse(&d.extra) else { return false };
-    if std::env::var_os("SOR_POST_GLARE_TRACE").is_some() {
+    if sor_fast::env::var_os("SOR_POST_GLARE_TRACE").is_some() {
         eprintln!(
             "glare{id} f{}: box {:?} z {:#x} ta1 {} prims {:?} first {:x?}",
             c.frame,

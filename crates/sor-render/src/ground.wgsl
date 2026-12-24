@@ -29,7 +29,7 @@ struct U {
     // x: prints, y: puffs, z: dust on, w: frame number (noise).
     counts: vec4<f32>,
     // x: last frame's sky texture valid (1), y: outdoor memory decay per frame,
-    // z: characters in `chars`.
+    // z: characters in `chars`, w: open sky above the player (1).
     sky_mem: vec4<f32>,
     // Two entries per print: (pos.xyz, size), (dir.xz, kind, alpha * side).
     prints: array<vec4<f32>, 192>,
@@ -227,9 +227,13 @@ fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
         // Under a ceiling: indoors now, whatever the windows show.
         let covered = smoothstep(0.004, 0.02, roof);
         let now = max(smoothstep(0.0002, 0.006, acc.a), smoothstep(0.05, 0.25, open)) * (1.0 - covered);
-        var mem = now;
+        let open_above = u.sky_mem.w > 0.5;
+        var mem = select(now, 1.0 - covered, open_above);
         if (u.sky_mem.x > 0.5) {
-            mem = max(now, textureLoad(sky, vec2<i32>(2, 0), 0).r - u.sky_mem.y);
+            // Under the open sky it rises instead (a second), also when the
+            // camera looks down and shows neither sky nor far space.
+            let last = textureLoad(sky, vec2<i32>(2, 0), 0).r;
+            mem = max(now, select(last - u.sky_mem.y, min(last + 1.0 / 60.0, 1.0), open_above));
             // A ceiling in view drops the memory at once.
             mem = mix(mem, now, covered);
         }

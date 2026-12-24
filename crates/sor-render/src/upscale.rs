@@ -27,6 +27,8 @@ pub(crate) struct Upscaled {
     pub k: [f32; 2],
     /// Sharpening `tex` still needs (0: none): done while it is shown.
     pub sharpen: f32,
+    /// `tex` is still Ray Reconstruction's linear light.
+    pub linear: bool,
     pub frame: u64,
 }
 
@@ -61,26 +63,80 @@ pub(crate) struct UpState {
     easu: Option<gpu::RenderPipeline>,
     blit: Option<(gpu::RenderPipeline, gpu::Sampler)>,
     hi: Option<(gpu::Texture, gpu::TextureView)>,
+    /// The renderer frame `hi` was last drawn in.
+    hi_used: u64,
+    /// Ray Reconstruction's linear result as display values, for the
+    /// passes apart (`upscale_finish`).
+    shown: Option<(gpu::Texture, gpu::TextureView)>,
     ui_hi: Option<(gpu::Texture, gpu::TextureView)>,
     /// The HUD layer with its floor and ceiling (`sor_ui`).
     blit_bounds: Option<gpu::RenderPipeline>,
     floor_hi: Option<(gpu::Texture, gpu::TextureView)>,
     ceiling_hi: Option<(gpu::Texture, gpu::TextureView)>,
+    ui_idle: Idle,
+    bounds_idle: Idle,
+}
+
+impl UpState {
+    /// Frees FSR 1's picture once unused for a while: only the first frames
+    /// of an area need it when DLSS upscales the rest.
+    /// The HUD's pictures at the output size go the same way ([`Idle`]).
+    pub(crate) fn drop_idle(&mut self, frame: u64) {
+        if self.hi_used + 600 < frame {
+            self.hi = None;
+        }
+        if self.ui_idle.over() {
+            self.ui_hi = None;
+        }
+        if self.bounds_idle.over() {
+            self.floor_hi = None;
+            self.ceiling_hi = None;
+        }
+    }
+}
+
+/// Counts frames a full-size picture goes unused, to free it. The pictures
+/// between the last passes are drawn only while [`one_show`] cannot do them in
+/// one (a crosshair, photo mode, headings with a dark rim), and at 4K hold 64
+/// MB each. Half a minute: they are not made again and again in a fight.
+/// `SOR_PASS_PICTURES_KEEP=1`: they stay.
+#[derive(Default)]
+pub(crate) struct Idle(u32);
+
+impl Idle {
+    /// Of [`Idle::over`]'s calls, one every `IDLE_DROP_EVERY` frames.
+    const CALLS: u32 = 225;
+
+    pub fn used(&mut self) {
+        self.0 = 0;
+    }
+
+    /// Called every `IDLE_DROP_EVERY` frames: whether to free it now.
+    pub fn over(&mut self) -> bool {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.0 = self.0.saturating_add(1);
+        self.0 == Self::CALLS && !*KEEP.get_or_init(|| std::env::var("SOR_PASS_PICTURES_KEEP").is_ok_and(|v| v.trim() == "1"))
+    }
 }
 
 /// The upscaled picture and HUD layer for `present`.
 pub(crate) struct PresentUp {
     pub tex: gpu::Texture,
     pub view: gpu::TextureView,
-    /// The HUD layer: at the render size until `finished`, then at `tex`'s.
+    /// The HUD layer: at its own size until `finished`, then at `tex`'s.
     pub ui: gpu::TextureView,
     /// The layer's floor and ceiling at the same size, when it needs them
     /// (`sor_ui::UiRenderer::bounds`).
     pub bounds: Option<(gpu::TextureView, gpu::TextureView)>,
     pub origin: [f32; 2],
     pub k: [f32; 2],
+    /// HUD layer pixels per pixel of `tex`, and where `tex` starts in it.
+    pub hud_step: [f32; 2],
+    pub hud_origin: [f32; 2],
     /// Sharpening `tex` still needs (0: none).
     pub sharpen: f32,
+    /// `tex` is still Ray Reconstruction's linear light.
+    pub linear: bool,
     pub finished: bool,
 }
 
@@ -399,6 +455,21 @@ fn blit_bounds() -> String {
     )
 }
 
+/// How a HUD layer with `up` pixels per render pixel lies under an upscaled
+/// picture of `size` with `k` pixels per render pixel, from render pixel
+/// `origin` on: layer pixels per picture pixel, and the first one. One to
+/// one when the two are less than a pixel apart at the far edge (both sizes
+/// are rounded).
+fn hud_map(up: [f32; 2], k: [f32; 2], origin: [f32; 2], size: [u32; 2]) -> ([f32; 2], [f32; 2]) {
+    let mut step = [up[0] / k[0], up[1] / k[1]];
+    let mut from = [origin[0] * up[0], origin[1] * up[1]];
+    if up != [1.0, 1.0] && (0..2).all(|i| ((step[i] - 1.0) * size[i] as f32).abs() < 1.0) {
+        step = [1.0, 1.0];
+        from = from.map(f32::round);
+    }
+    (step, from)
+}
+
 impl Renderer {
     /// What a display copy of `region` from a frame buffer of texture size
     /// `size` (texels per GS pixel `k`) upscales, when upscaling.
@@ -440,6 +511,7 @@ impl Renderer {
         let device = self.device.clone();
         let pipe = self.taa.up.easu.get_or_insert_with(|| pipeline(&device, "fsr easu", EASU)).clone();
         let (_, view) = keep(&device, &mut self.taa.up.hi, "fsr easu", plan.out, false);
+        self.taa.up.hi_used = self.frame;
         let ub = uniforms(
             &device,
             &[plan.base[0] as f32, plan.base[1] as f32, plan.render[0] as f32, plan.render[1] as f32, 1.0 / plan.k[0], 1.0 / plan.k[1], 0.0, 0.0],
@@ -459,8 +531,8 @@ impl Renderer {
 
     /// Keeps a frame's upscaled picture for `present`, which still has to
     /// sharpen it by `sharpen`.
-    pub(crate) fn upscale_store(&mut self, plan: &Plan, tex: gpu::Texture, view: gpu::TextureView, sharpen: f32) {
-        self.taa.up.result = Some(Upscaled { dst: plan.dst, tex, view, origin: plan.origin, k: plan.k, sharpen, frame: self.frame });
+    pub(crate) fn upscale_store(&mut self, plan: &Plan, tex: gpu::Texture, view: gpu::TextureView, sharpen: f32, linear: bool) {
+        self.taa.up.result = Some(Upscaled { dst: plan.dst, tex, view, origin: plan.origin, k: plan.k, sharpen, linear, frame: self.frame });
     }
 
     /// The upscaled picture for a present showing buffers `keys`, as the
@@ -472,7 +544,53 @@ impl Renderer {
             return None;
         }
         let ui = self.ui.view(r.dst).clone();
-        Some(PresentUp { tex: r.tex.clone(), view: r.view.clone(), ui, bounds: None, origin: r.origin, k: r.k, sharpen: r.sharpen, finished: false })
+        let (hud_step, hud_origin) = hud_map(self.ui.up(r.dst), r.k, r.origin, [r.tex.width(), r.tex.height()]);
+        Some(PresentUp { tex: r.tex.clone(), view: r.view.clone(), ui, bounds: None, origin: r.origin, k: r.k, hud_step, hud_origin, sharpen: r.sharpen, linear: r.linear, finished: false })
+    }
+
+    /// Pixels of a HUD layer per pixel of the frame buffer under it. With an
+    /// upscaler on the frame buffer is smaller than the screen; the HUD
+    /// renderer still draws letters and pictures at the screen's size, so
+    /// nothing has to be stretched. Subtitles over a movie the same: movies
+    /// are shown without their black bars, larger than the buffer they are
+    /// drawn in. `SOR_HUD_SHARP=0`: at the frame buffer's
+    /// size, stretched with the picture (the old way).
+    pub(crate) fn hud_up(&self) -> [f32; 2] {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var("SOR_HUD_SHARP").map_or(true, |v| v.trim() != "0"));
+        if !on || self.hud2d.is_none() || self.settings.output.is_none() || self.vr_ratio().is_some() {
+            return [1.0, 1.0];
+        }
+        let full = if let Some(z) = self.movie_zoom {
+            z
+        } else if self.taa.upscaling() && self.settings.render_ratio < 0.999 {
+            let mut full = self.settings;
+            full.render_ratio = 1.0;
+            full.fit(self.display)
+        } else {
+            return [1.0, 1.0];
+        };
+        let [sx, sy] = self.settings.scale;
+        let up = [full[0] / sx.max(1e-3), full[1] / sy.max(1e-3)];
+        // The upscalers go up to 3x and movies to about 1.5x; anything else
+        // is a scale in between two settings.
+        if up.iter().any(|u| !(0.75..=4.0).contains(u)) || (up[0] < 1.01 && up[1] < 1.01) {
+            return [1.0, 1.0];
+        }
+        up
+    }
+
+    /// Target `key`'s HUD layer, with its floor and ceiling, at the target's
+    /// own size. `None` when it already is.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn hud_shrink(&mut self, enc: &mut gpu::CommandEncoder, key: u32) -> Option<(gpu::TextureView, Option<(gpu::TextureView, gpu::TextureView)>)> {
+        let up = self.ui.up(key);
+        if up == [1.0, 1.0] {
+            return None;
+        }
+        let size = self.targets.get(&key)?.tex.size();
+        let src = self.ui.view(key).clone();
+        Some(self.hud_resample(enc, &src, [size.width, size.height], up, [0.0, 0.0]))
     }
 
     /// Whether [`one_show`] may draw this picture. The first upscaled one
@@ -488,15 +606,37 @@ impl Renderer {
         if std::mem::replace(&mut up.finished, true) {
             return;
         }
-        let (origin, k) = (up.origin, up.k);
+        if std::mem::take(&mut up.linear) {
+            let device = self.device.clone();
+            let size = [up.tex.width(), up.tex.height()];
+            let (tex, view) = keep(&device, &mut self.taa.up.shown, "ray reconstruction shown", size, false);
+            if let Some(mut hook) = crate::native_gs::fs_hook(&mut self.scene, &self.device, &self.queue) {
+                self.tonemap.display(&device, enc, &mut hook, &up.view, &view, size);
+            }
+            (up.tex, up.view) = (tex, view);
+        }
         if up.sharpen > 0.0 {
             up.view = self.taa_sharpen(enc, &up.view, (up.tex.width(), up.tex.height()), up.sharpen);
             up.tex = up.view.texture().clone();
             up.sharpen = 0.0;
         }
-        let tex = &up.tex;
+        let size = [up.tex.width(), up.tex.height()];
+        // Drawn at the picture's size already (`hud_up`): shown as it is.
+        let layer = up.ui.texture();
+        if up.hud_step == [1.0, 1.0] && up.hud_origin == [0.0, 0.0] && layer.width() >= size[0] && layer.height() >= size[1] {
+            up.bounds = self.hud2d.as_ref().and_then(|h| h.bounds(&up.ui)).map(|(m, mc)| (m.clone(), mc.clone()));
+            // `one_show_ready` waits for it.
+            self.hud_blit();
+            return;
+        }
+        let src = up.ui.clone();
+        (up.ui, up.bounds) = self.hud_resample(enc, &src, size, up.hud_step, up.hud_origin);
+    }
+
+    /// The pipeline and sampler that resize a HUD layer.
+    fn hud_blit(&mut self) -> (gpu::RenderPipeline, gpu::Sampler) {
         let device = self.device.clone();
-        let (pipe, smp) = self
+        self
             .taa
             .up
             .blit
@@ -509,15 +649,22 @@ impl Renderer {
                 });
                 (pipeline(&device, "hud upscale", BLIT), smp)
             })
-            .clone();
-        let src = up.ui.clone();
+            .clone()
+    }
+
+    /// HUD layer `src` (with its floor and ceiling, if any) at `size`:
+    /// `step` layer pixels per pixel, from layer pixel `origin` on.
+    fn hud_resample(&mut self, enc: &mut gpu::CommandEncoder, src: &gpu::TextureView, size: [u32; 2], step: [f32; 2], origin: [f32; 2]) -> (gpu::TextureView, Option<(gpu::TextureView, gpu::TextureView)>) {
+        let device = self.device.clone();
+        let (pipe, smp) = self.hud_blit();
         let (uw, uh) = (src.texture().width().max(1), src.texture().height().max(1));
-        let (_, ui) = keep(&device, &mut self.taa.up.ui_hi, "hud upscale", [tex.width(), tex.height()], false);
-        let bounds = self.hud2d.as_ref().and_then(|h| h.bounds(&src)).map(|(m, mc)| (m.clone(), mc.clone()));
-        let ub = uniforms(&device, &[1.0 / k[0], 1.0 / k[1], origin[0], origin[1], 1.0 / uw as f32, 1.0 / uh as f32, 0.0, 0.0]);
+        self.taa.up.ui_idle.used();
+        let (_, ui) = keep(&device, &mut self.taa.up.ui_hi, "hud upscale", size, false);
+        let bounds = self.hud2d.as_ref().and_then(|h| h.bounds(src)).map(|(m, mc)| (m.clone(), mc.clone()));
+        let ub = uniforms(&device, &[step[0], step[1], origin[0], origin[1], 1.0 / uw as f32, 1.0 / uh as f32, 0.0, 0.0]);
         if let Some((m, mc)) = bounds {
+            self.taa.up.bounds_idle.used();
             let pipe = self.taa.up.blit_bounds.get_or_insert_with(|| pipeline_to(&device, "hud upscale", &blit_bounds(), 3)).clone();
-            let size = [tex.width(), tex.height()];
             let (_, floor) = keep(&device, &mut self.taa.up.floor_hi, "hud floor upscale", size, false);
             let (_, ceiling) = keep(&device, &mut self.taa.up.ceiling_hi, "hud ceiling upscale", size, false);
             let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
@@ -525,28 +672,26 @@ impl Renderer {
                 layout: &pipe.get_bind_group_layout(0),
                 entries: &[
                     gpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                    gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&src) },
+                    gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(src) },
                     gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::Sampler(&smp) },
                     gpu::BindGroupEntry { binding: 3, resource: gpu::BindingResource::TextureView(&m) },
                     gpu::BindGroupEntry { binding: 4, resource: gpu::BindingResource::TextureView(&mc) },
                 ],
             });
             draw_to(enc, "hud upscale", &pipe, &bind, &[&ui, &floor, &ceiling]);
-            up.ui = ui;
-            up.bounds = Some((floor, ceiling));
-            return;
+            return (ui, Some((floor, ceiling)));
         }
         let bind = device.create_bind_group(&gpu::BindGroupDescriptor {
             label: Some("hud upscale"),
             layout: &pipe.get_bind_group_layout(0),
             entries: &[
                 gpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(&src) },
+                gpu::BindGroupEntry { binding: 1, resource: gpu::BindingResource::TextureView(src) },
                 gpu::BindGroupEntry { binding: 2, resource: gpu::BindingResource::Sampler(&smp) },
             ],
         });
         draw(enc, "hud upscale", &pipe, &bind, &ui);
-        up.ui = ui;
+        (ui, None)
     }
 
     /// After a present: the render scale follows the upscaler and whether
@@ -603,5 +748,19 @@ impl Renderer {
 
     pub fn upscale_quality(&self) -> crate::UpscaleQuality {
         self.taa.quality
+    }
+}
+
+#[cfg(test)]
+mod hud_tests {
+    use super::hud_map;
+
+    #[test]
+    fn hud_at_screen_size_lies_one_to_one() {
+        // DLSS Performance at 4K, and Balanced with its rounded sizes.
+        assert_eq!(hud_map([2.0, 2.0], [2.0, 2.0], [0.0, 0.0], [3840, 2160]), ([1.0, 1.0], [0.0, 0.0]));
+        assert_eq!(hud_map([1.7241, 1.7241], [3840.0 / 2227.0, 2160.0 / 1253.0], [0.0, 10.0], [3840, 2160]), ([1.0, 1.0], [0.0, 17.0]));
+        // A layer at the render size is stretched, as before.
+        assert_eq!(hud_map([1.0, 1.0], [2.0, 2.0], [0.0, 3.0], [3840, 2160]), ([0.5, 0.5], [0.0, 3.0]));
     }
 }

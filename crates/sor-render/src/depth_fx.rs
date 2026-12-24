@@ -139,7 +139,7 @@ struct Late {
 
 /// `SOR_DOF_LATE=0`: the lens blur before anti-aliasing, to compare.
 fn late_on() -> bool {
-    std::env::var("SOR_DOF_LATE").map_or(true, |v| v.trim() != "0")
+    sor_fast::env::var("SOR_DOF_LATE").map_or(true, |v| v.trim() != "0")
 }
 
 /// One frame's picture, for either effect.
@@ -168,27 +168,27 @@ const FORCED: (Focus, Mist) = (
 /// `SOR_DEPTH_FX_AB=SECONDS`: the effects go off and on by the clock (on in
 /// odd stretches of Unix time / SECONDS), to compare frame times in one run.
 fn ab_on() -> bool {
-    let Some(s) = std::env::var("SOR_DEPTH_FX_AB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0) else { return true };
+    let Some(s) = sor_fast::env::var("SOR_DEPTH_FX_AB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0) else { return true };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     (now / s) % 2 == 1
 }
 
-fn tune(name: &str) -> Option<f32> {
-    let v = std::env::var("SOR_DEPTH_FX_TUNE").ok()?;
+fn tune(name: &'static str) -> Option<f32> {
+    let v = sor_fast::env::var("SOR_DEPTH_FX_TUNE").ok()?;
     v.split(',').find_map(|kv| {
         let (k, x) = kv.split_once('=')?;
         (k.trim() == name).then(|| x.trim().parse().ok()).flatten()
     })
 }
 
-fn switch(name: &str, set: bool) -> bool {
-    std::env::var(name).map_or(set, |v| v.trim() != "0")
+fn switch(name: &'static str, set: bool) -> bool {
+    sor_fast::env::var(name).map_or(set, |v| v.trim() != "0")
 }
 
 impl DepthFx {
     fn dof(&self) -> usize {
         let set = self.dof.min(2) as usize;
-        std::env::var("SOR_DOF").ok().and_then(|v| DOF_LEVELS.iter().position(|&n| n == v.trim())).unwrap_or(set)
+        sor_fast::env::var("SOR_DOF").ok().and_then(|v| DOF_LEVELS.iter().position(|&n| n == v.trim())).unwrap_or(set)
     }
 
     fn focus(&self) -> bool {
@@ -209,7 +209,7 @@ impl DepthFx {
     pub(crate) fn begin(&mut self, real: bool, cut: bool) -> bool {
         if real {
             let mut a = self.area;
-            if std::env::var_os("SOR_DEPTH_FX_FORCE").is_some() {
+            if sor_fast::env::var_os("SOR_DEPTH_FX_FORCE").is_some() {
                 a.focus = a.focus.or(Some(FORCED.0));
                 a.mist = a.mist.or(Some(FORCED.1));
             }
@@ -220,7 +220,7 @@ impl DepthFx {
             self.at_dof.step(dof, cut);
             self.at_focus.step(a.focus.filter(|_| self.focus()), cut);
             self.at_mist.step(a.mist.filter(|_| self.mist()), cut);
-            if std::env::var_os("SOR_DEPTH_FX_LOG").is_some() {
+            if sor_fast::env::var_os("SOR_DEPTH_FX_LOG").is_some() {
                 eprintln!("depth fx: area {a:?}, amounts {} {} {}", self.at_dof.amount, self.at_focus.amount, self.at_mist.amount);
             }
         }

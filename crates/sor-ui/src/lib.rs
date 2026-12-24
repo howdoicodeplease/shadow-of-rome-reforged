@@ -32,7 +32,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use sor_fast::HashMap;
 use std::sync::Arc;
 
 /// The layer's format (same as the renderer's targets).
@@ -162,18 +162,65 @@ pub fn blend(abe: bool, a: u32, b: u32, c: u32, d: u32) -> Option<Blend> {
 /// `clamp(v * k + s, m * k + s, M * k + s)`, so the present pass lays the
 /// layer over the scene as `clamp(scene * k + c, m, M)`.
 /// (A FIX or alpha above 1.0 is clamped to 1.0 for `m` and `M`: rare.)
+///
+/// Only draws that subtract or add light can leave 0..1. Those are rare (the
+/// dark rim of headings, glows), and at 4K the two pictures are 75 MB a
+/// layer that every HUD draw would blend into as well. So they are made at
+/// the first such draw, from what the layer holds by then (up to there
+/// `m = c` and `M = k + c`), and freed once none came for [`BOUNDS_KEEP`]
+/// frames.
 struct Aux {
     depth: gpu::Texture,
     depth_view: gpu::TextureView,
-    _floor: gpu::Texture,
-    floor_view: gpu::TextureView,
-    _ceiling: gpu::Texture,
-    ceiling_view: gpu::TextureView,
+    bounds: Option<Bounds>,
+    /// Drawn into since the layer started.
+    drawn: bool,
+    /// Layer starts since a draw needed the bounds.
+    quiet: u32,
     /// A draw since the layer started may have left `c` outside 0..1
     /// (subtracted or added light), so the floor and ceiling matter.
     clamps: bool,
     last: u64,
 }
+
+struct Bounds {
+    /// (Read back by the tests.)
+    _floor: gpu::Texture,
+    floor_view: gpu::TextureView,
+    _ceiling: gpu::Texture,
+    ceiling_view: gpu::TextureView,
+}
+
+/// Layer starts (one a frame) the floor and ceiling stay without use.
+const BOUNDS_KEEP: u32 = 1800;
+
+/// `SOR_HUD_BOUNDS=1`: every layer has its floor and ceiling all the time.
+fn bounds_always() -> bool {
+    std::env::var("SOR_HUD_BOUNDS").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The floor and ceiling of a layer that only held draws inside 0..1.
+const BOUNDS_WGSL: &str = r#"
+@group(0) @binding(0) var ui: texture_2d<f32>;
+struct Out {
+    @location(0) floor: vec4<f32>,
+    @location(1) ceiling: vec4<f32>,
+};
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> Out {
+    let l = textureLoad(ui, vec2<i32>(p.xy), 0);
+    var o: Out;
+    o.floor = vec4<f32>(l.rgb, 0.0);
+    o.ceiling = vec4<f32>(l.rgb + l.a, 1.0);
+    return o;
+}
+"#;
 
 /// Format of the floor and ceiling.
 pub const BOUND_FORMAT: gpu::TextureFormat = gpu::TextureFormat::Rgba16Unorm;
@@ -241,6 +288,8 @@ struct PipeKey {
     neg: bool,
     depth: Option<(gpu::CompareFunction, bool)>,
     color: bool,
+    /// Into the floor and ceiling too.
+    bounds: bool,
 }
 
 /// One primitive list to draw into a layer.
@@ -298,6 +347,9 @@ pub struct UiRenderer {
     /// Depth buffers by layer (the game orders HUD pieces with depth),
     /// with the flush they were last used in.
     aux: HashMap<usize, Aux>,
+    /// Makes a layer's floor and ceiling from the layer ([`BOUNDS_WGSL`]).
+    fill_bounds: Option<(gpu::BindGroupLayout, gpu::RenderPipeline)>,
+    always_bounds: bool,
     smp_repeat: gpu::Sampler,
     smp_clamp: gpu::Sampler,
     /// 1x1 for untextured draws.
@@ -319,6 +371,62 @@ pub struct UiRenderer {
     vbuf: Option<gpu::Buffer>,
     ubuf: Option<gpu::Buffer>,
     pub stats: Stats,
+}
+
+/// Clears a new or restarted layer's floor to 0 and ceiling to 1.
+fn clear_bounds(b: &Bounds) -> [Option<gpu::RenderPassColorAttachment<'_>>; 2] {
+    let clear = |view, color| {
+        Some(gpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: gpu::Operations { load: gpu::LoadOp::Clear(color), store: gpu::StoreOp::Store },
+        })
+    };
+    [clear(&b.floor_view, gpu::Color::TRANSPARENT), clear(&b.ceiling_view, gpu::Color::WHITE)]
+}
+
+fn fill_bounds_pipeline(device: &gpu::Device) -> (gpu::BindGroupLayout, gpu::RenderPipeline) {
+    let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
+        label: Some("ui bounds"),
+        entries: &[gpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: gpu::ShaderStages::FRAGMENT,
+            ty: gpu::BindingType::Texture {
+                sample_type: gpu::TextureSampleType::Float { filterable: true },
+                view_dimension: gpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let shader = device.create_shader_module(gpu::ShaderModuleDescriptor {
+        label: Some("ui bounds"),
+        source: gpu::ShaderSource::Wgsl(BOUNDS_WGSL.into()),
+    });
+    let pl = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
+        label: Some("ui bounds"),
+        bind_group_layouts: &[Some(&layout)],
+        immediate_size: 0,
+    });
+    let target = Some(gpu::ColorTargetState { format: BOUND_FORMAT, blend: None, write_mask: gpu::ColorWrites::ALL });
+    let pipeline = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+        label: Some("ui bounds"),
+        layout: Some(&pl),
+        vertex: gpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(gpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[target.clone(), target],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    (layout, pipeline)
 }
 
 fn key(v: &gpu::TextureView) -> usize {
@@ -428,6 +536,8 @@ impl UiRenderer {
             shader,
             pipelines: HashMap::new(),
             aux: HashMap::new(),
+            fill_bounds: None,
+            always_bounds: bounds_always(),
             no_floor: no_floor_view,
             _no_floor_tex: no_floor_tex,
             no_ceiling: no_ceiling_view,
@@ -504,7 +614,7 @@ impl UiRenderer {
             multisample: gpu::MultisampleState::default(),
             fragment: Some(gpu::FragmentState {
                 module: &self.shader,
-                entry_point: Some("fs"),
+                entry_point: Some(if k.bounds { "fs" } else { "fs_layer" }),
                 compilation_options: Default::default(),
                 targets: &[
                     Some(gpu::ColorTargetState {
@@ -519,9 +629,9 @@ impl UiRenderer {
                         }),
                         write_mask: if k.color { gpu::ColorWrites::ALL } else { gpu::ColorWrites::empty() },
                     }),
+                    bound.clone(),
                     bound,
-                    bound,
-                ],
+                ][..if k.bounds { 3 } else { 1 }],
             }),
             multiview_mask: None,
             cache: None,
@@ -551,38 +661,86 @@ impl UiRenderer {
             })
         };
         let depth = make("ui depth", DEPTH_FORMAT, gpu::TextureUsages::RENDER_ATTACHMENT);
-        let bu = gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC;
-        let floor = make("ui floor", BOUND_FORMAT, bu);
-        let ceiling = make("ui ceiling", BOUND_FORMAT, bu);
         let depth_view = depth.create_view(&Default::default());
-        let floor_view = floor.create_view(&Default::default());
-        let ceiling_view = ceiling.create_view(&Default::default());
-        self.aux.insert(
-            lk,
-            Aux { depth, depth_view, _floor: floor, floor_view, _ceiling: ceiling, ceiling_view, clamps: false, last: now },
-        );
+        let bounds = self.always_bounds.then(|| Self::make_bounds(device, w, h));
+        self.aux.insert(lk, Aux { depth, depth_view, bounds, drawn: false, quiet: 0, clamps: false, last: now });
         true
+    }
+
+    fn make_bounds(device: &gpu::Device, w: u32, h: u32) -> Bounds {
+        let make = |label| {
+            let t = device.create_texture(&gpu::TextureDescriptor {
+                label: Some(label),
+                size: gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: BOUND_FORMAT,
+                usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let v = t.create_view(&Default::default());
+            (t, v)
+        };
+        let (floor, floor_view) = make("ui floor");
+        let (ceiling, ceiling_view) = make("ui ceiling");
+        Bounds { _floor: floor, floor_view, _ceiling: ceiling, ceiling_view }
+    }
+
+    /// Gives `lk`'s layer its floor and ceiling, with the values they would
+    /// have had they been drawn into since the layer started.
+    fn start_bounds(&mut self, device: &gpu::Device, enc: &mut gpu::CommandEncoder, lk: usize, layer: &gpu::TextureView) {
+        let (layout, pipeline) = self.fill_bounds.get_or_insert_with(|| fill_bounds_pipeline(device));
+        let Some(a) = self.aux.get_mut(&lk) else { return };
+        let b = Self::make_bounds(device, a.depth.width(), a.depth.height());
+        let group = a.drawn.then(|| {
+            device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: Some("ui bounds"),
+                layout,
+                entries: &[gpu::BindGroupEntry { binding: 0, resource: gpu::BindingResource::TextureView(layer) }],
+            })
+        });
+        let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
+            label: Some("ui bounds"),
+            color_attachments: &clear_bounds(&b),
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some(g) = &group {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, g, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        drop(pass);
+        a.bounds = Some(b);
+    }
+
+    /// Frees the floor, ceiling and depth of every layer but `live` (a
+    /// layer's go with it; they would stay for [`TEXTURE_KEEP`] flushes, at
+    /// 4K 230 MB a layer, just when an area loads).
+    pub fn keep_layers<'a>(&mut self, live: impl Iterator<Item = &'a gpu::TextureView>) {
+        if self.aux.is_empty() || !self.pending.is_empty() {
+            return;
+        }
+        let live: Vec<usize> = live.map(key).collect();
+        self.aux.retain(|k, _| live.contains(k));
     }
 
     fn clear_aux(&mut self, enc: &mut gpu::CommandEncoder, lk: usize) {
         let Some(a) = self.aux.get_mut(&lk) else { return };
+        a.quiet = if a.clamps { 0 } else { a.quiet.saturating_add(1) };
         a.clamps = false;
+        a.drawn = false;
+        if a.quiet > BOUNDS_KEEP && !self.always_bounds {
+            a.bounds = None;
+        }
+        let bounds = a.bounds.as_ref().map(clear_bounds);
         let _ = enc.begin_render_pass(&gpu::RenderPassDescriptor {
             label: Some("ui start"),
-            color_attachments: &[
-                Some(gpu::RenderPassColorAttachment {
-                    view: &a.floor_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT), store: gpu::StoreOp::Store },
-                }),
-                Some(gpu::RenderPassColorAttachment {
-                    view: &a.ceiling_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: gpu::Operations { load: gpu::LoadOp::Clear(gpu::Color::WHITE), store: gpu::StoreOp::Store },
-                }),
-            ],
+            color_attachments: bounds.as_ref().map_or(&[], |b| &b[..]),
             depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
                 view: &a.depth_view,
                 // 1.0 is depth 0 (see `flipped`).
@@ -606,19 +764,19 @@ impl UiRenderer {
     /// The floor to lay `layer` over the scene with (`clamp(scene * k + c,
     /// m, M)`), or one that changes nothing.
     pub fn floor(&self, layer: &gpu::TextureView) -> &gpu::TextureView {
-        self.aux.get(&key(layer)).map(|a| &a.floor_view).unwrap_or(&self.no_floor)
+        self.aux.get(&key(layer)).and_then(|a| a.bounds.as_ref()).map(|b| &b.floor_view).unwrap_or(&self.no_floor)
     }
 
     /// The ceiling `M` that goes with [`UiRenderer::floor`].
     pub fn ceiling(&self, layer: &gpu::TextureView) -> &gpu::TextureView {
-        self.aux.get(&key(layer)).map(|a| &a.ceiling_view).unwrap_or(&self.no_ceiling)
+        self.aux.get(&key(layer)).and_then(|a| a.bounds.as_ref()).map(|b| &b.ceiling_view).unwrap_or(&self.no_ceiling)
     }
 
     /// The floor and ceiling of `layer` when its draws need them: some draw
     /// subtracted or added light (the dark rim of outlined text, glows). A
     /// layer of plain transparency stays inside them by itself.
     pub fn bounds(&self, layer: &gpu::TextureView) -> Option<(&gpu::TextureView, &gpu::TextureView)> {
-        self.aux.get(&key(layer)).filter(|a| a.clamps).map(|a| (&a.floor_view, &a.ceiling_view))
+        self.aux.get(&key(layer)).filter(|a| a.clamps).and_then(|a| a.bounds.as_ref()).map(|b| (&b.floor_view, &b.ceiling_view))
     }
 
     /// Queues `d` for `layer` (`layer_size` in pixels). Nothing is recorded
@@ -722,8 +880,10 @@ impl UiRenderer {
         });
         for n in 0..self.pending.len() {
             let p = &self.pending[n];
-            let k = PipeKey { keep: p.keep, neg: p.neg, depth: p.depth, color: p.color };
+            let k = PipeKey { keep: p.keep, neg: p.neg, depth: p.depth, color: p.color, bounds: false };
+            // Both kinds at once: a heading must not wait for shaders.
             self.pipeline(device, k);
+            self.pipeline(device, PipeKey { bounds: true, ..k });
         }
         let mut i = 0;
         while i < self.pending.len() {
@@ -737,37 +897,32 @@ impl UiRenderer {
                 self.clear_aux(enc, lk);
             }
             let clamps = self.pending[i..j].iter().any(|p| p.neg || matches!(p.keep, Keep::One | Keep::Alpha | Keep::Fix));
+            if clamps && self.aux[&lk].bounds.is_none() {
+                let layer = self.pending[i].layer.clone();
+                self.start_bounds(device, enc, lk, &layer);
+            }
             if let Some(a) = self.aux.get_mut(&lk) {
                 a.clamps |= clamps;
+                a.drawn = true;
             }
-            let (dv, fv, cv) = {
+            let (dv, bv) = {
                 let a = &self.aux[&lk];
-                (a.depth_view.clone(), a.floor_view.clone(), a.ceiling_view.clone())
+                (a.depth_view.clone(), a.bounds.as_ref().map(|b| [b.floor_view.clone(), b.ceiling_view.clone()]))
             };
-            let first = &self.pending[i];
+            let views: Vec<&gpu::TextureView> = std::iter::once(&self.pending[i].layer).chain(bv.iter().flatten()).collect();
+            let load = |view| {
+                Some(gpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
+                })
+            };
+            let colors: Vec<_> = views.into_iter().map(load).collect();
             {
                 let mut pass = enc.begin_render_pass(&gpu::RenderPassDescriptor {
                     label: Some("ui"),
-                    color_attachments: &[
-                        Some(gpu::RenderPassColorAttachment {
-                            view: &first.layer,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
-                        }),
-                        Some(gpu::RenderPassColorAttachment {
-                            view: &fv,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
-                        }),
-                        Some(gpu::RenderPassColorAttachment {
-                            view: &cv,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store },
-                        }),
-                    ],
+                    color_attachments: &colors,
                     depth_stencil_attachment: Some(gpu::RenderPassDepthStencilAttachment {
                         view: &dv,
                         depth_ops: Some(gpu::Operations { load: gpu::LoadOp::Load, store: gpu::StoreOp::Store }),
@@ -789,7 +944,7 @@ impl UiRenderer {
                     if x1 <= x0 || y1 <= y0 {
                         continue;
                     }
-                    let pk = PipeKey { keep: p.keep, neg: p.neg, depth: p.depth, color: p.color };
+                    let pk = PipeKey { keep: p.keep, neg: p.neg, depth: p.depth, color: p.color, bounds: bv.is_some() };
                     if cur != Some(pk) {
                         pass.set_pipeline(&self.pipelines[&pk]);
                         cur = Some(pk);

@@ -530,10 +530,17 @@ impl Timing {
         self.intervals.iter().skip(self.intervals.len().saturating_sub(n)).copied()
     }
 
-    /// Counts a new picture on screen (a game frame's or an in-between one).
+    /// Counts a new picture (a game frame's or an in-between one).
     pub fn shown(&mut self) {
         self.live.shown += 1;
-        let now = Instant::now();
+    }
+
+    /// A new picture came on screen at `now`: when the GPU had finished it,
+    /// not when it was handed over or its present returned (those come 25
+    /// and 8 ms apart by turns where the pictures are 16.7 apart).
+    pub fn shown_at(&mut self, now: Instant) {
+        // (Even pacing's times may be a little ahead of the clock.)
+        let now = self.last_shown.map_or(now, |t| t.max(now));
         if let Some(t) = self.last_shown.replace(now) {
             if now - t > Duration::from_secs(1) {
                 return;
