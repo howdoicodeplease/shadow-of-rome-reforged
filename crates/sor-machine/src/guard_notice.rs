@@ -17,6 +17,13 @@
 //! bumped into behave as the game has it. Noise is untouched too, but a
 //! guard who has just heard something makes up his mind faster.
 //!
+//! Only while Octavianus wears his own clothes. In a disguise the game has
+//! a slower way of its own: a guard who sees him from afar grows
+//! suspicious, and if he is gone two seconds later, turns to look round
+//! and goes back. That starts with the very first look, so there nothing
+//! is held back; hiding it would leave a guard in a doorway facing ahead
+//! for ever, with no way past him.
+//!
 //! Off (the original) changes nothing: the game runs bit for bit as before.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -231,6 +238,13 @@ impl CallHook for NoticeHook {
         let now = g.read_u32(STEPS);
         let found = call.ret.map_or(0, |r| r.0 as u32);
         let player = ok(found) && (0..4).any(|k| g.read_u32(crate::coop::PLAYER_SLOTS + 4 * k) == found);
+        let who = if player { found } else { g.read_u32(crate::coop::PLAYER_SLOTS) };
+        if crate::guard_sight::disguised(who, |a| g.read_u8(a)) {
+            if !self.trial {
+                self.shared.meters().retain(|m| m.guard != guard);
+            }
+            return;
+        }
         let suspicion = g.read_u8(guard + SUSPICION);
         let after_him = g.read_u8(guard + ALERT) != 0 || suspicion >= 3;
 
@@ -260,7 +274,6 @@ impl CallHook for NoticeHook {
         if now.wrapping_sub(m.asked) >= FORGET {
             *m = new;
         }
-        let who = if player { found } else { g.read_u32(crate::coop::PLAYER_SLOTS) };
         let per_step = if ok(who) {
             let mut at = |w: u32, i: u32| f32::from_bits(g.read_u32(w + POS + 4 * i));
             let d = (0..3).map(|i| at(guard, i) - at(who, i)).map(|v| v * v).sum::<f32>().sqrt();

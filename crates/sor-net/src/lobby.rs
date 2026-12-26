@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped whenever the messages or the game's state layout change: both
 /// sides must run the same build of the game anyway.
-pub const PROTOCOL: u32 = 12;
+pub const PROTOCOL: u32 = 13;
 
 /// Biggest message accepted (the start snapshot, compressed, fits easily).
 pub const MAX_MSG: usize = 256 << 20;

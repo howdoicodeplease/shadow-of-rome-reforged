@@ -293,7 +293,13 @@ pub fn read(m: &mut Machine) -> Option<View> {
     let mut v = read_ram(&m.ram.main)?;
     // F1 Guard sight: the hook hands stealth guards a shorter, narrower
     // view; the cones follow.
-    let l = crate::guard_sight::global().get();
+    let ram = &m.ram.main;
+    let byte = |a: u32| ram.get(a as usize).copied().unwrap_or(0);
+    let who = (0..4).fold(0u32, |v, i| v | (byte(PLAYER + i) as u32) << (8 * i));
+    let l = match crate::guard_sight::disguised(who, byte) {
+        true => crate::guard_sight::Level::Original,
+        false => crate::guard_sight::global().get(),
+    };
     for g in v.guards.iter_mut().filter(|g| g.stealth && g.sight > 0.0) {
         let half = (g.half * 4096.0 / std::f32::consts::TAU).round() as i32;
         let (r, a) = crate::guard_sight::scale(l, g.sight, half);

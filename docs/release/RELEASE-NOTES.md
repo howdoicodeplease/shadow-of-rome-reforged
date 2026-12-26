@@ -1,18 +1,20 @@
-# Shadow of Rome: Reforged v0.2.0
+# Shadow of Rome: Reforged v0.2.1
 
 **Early pre-release: it plays, but expect bugs.** A native PC port of
 *Shadow of Rome* (PS2, 2005, PAL SLES-52950), rebuilt in Rust from a
 decompilation, with a new PC engine around the game's own logic. **No game
 content is included:** you install the game from your own disc image.
 
-**Updating from 0.1.x:** copy the files from this zip over your old folder and
+**0.2.1 is a small fix for 0.2.0.** If a guard blocked your way, update.
+
+**Updating from an older version:** copy the files from this zip over your old folder and
 say yes to replacing them. Your installed game, settings and saves stay. Save
 in the game's own save menu before you update: F5 saves from an older version
 have not been tried in this one.
 
 ## New players
 
-1. Download `ShadowOfRome-Reforged-v0.2.0-windows-x64.zip` below and unzip it
+1. Download `ShadowOfRome-Reforged-v0.2.1-windows-x64.zip` below and unzip it
    into its own folder.
 2. Run `Shadow of Rome.exe`. If Windows shows "Windows protected your PC",
    click **More info**, then **Run anyway** (the exe is not signed).
@@ -23,7 +25,16 @@ If Windows says `VCRUNTIME140.dll` or `MSVCP140.dll` is missing, install
 Microsoft's [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 More help: `README.txt` in the zip.
 
-## What's new since 0.1.1
+## Fixed in 0.2.1
+
+- When Octavianus was in disguise, guards never got suspicious and looked round, because Guards notice you (Gradually) and the shorter Guard sight settings hid the first look from them. That could leave a guard in a doorway facing ahead for good, with no way past him. In a disguise, guards now behave as in the original.
+- **Guards notice you** and **Guards alert others** (F1 > Game > Story) now switch at once, without restarting the game.
+
+**Playing online:** everyone needs 0.2.1. It can't play with 0.2.0 or older.
+
+If you switched those two settings to the original because of this, you can switch them back.
+
+## New in 0.2.0
 
 **New ways to play** (title menu > More Modes; each can be hidden in F1 > Extras > Extra modes)
 - **Boss Rush**: every boss of the story in a row, against the clock, with best times for each difficulty.
@@ -80,7 +91,6 @@ More help: `README.txt` in the zip.
 - Online: games of 3 and 4 players crashed or dropped out, games could drift apart, the host could crash when a friend left, starting could hang on a hidden difficulty screen, and Quit now takes everyone back to the lobby.
 
 **Changed**
-- Everyone in an online game needs 0.2.0: it can't play with 0.1.x.
 - F1 rows that only brought PS2 picture faults back are gone: 3D renderer, HUD and menus, Texture source, Texture edges, Shadow overlap, Screen effects, and the "PS2 way" choice for Movies. Style choices (original textures, HUD look, 4:3) stay.
 - The zip now includes the DirectX shader compiler (ray tracing on DirectX 12 did not work without it unless the Windows SDK was installed) and the AMD FSR 4 / 3.1 and Intel XeSS libraries (both fell back to FSR 1).
 - Fixes for Steam Deck and Proton, with a guide: [STEAM-DECK.md](https://github.com/howdoicodeplease/shadow-of-rome-reforged/blob/main/docs/STEAM-DECK.md). Not tried on a real Deck yet.
@@ -98,13 +108,12 @@ More help: `README.txt` in the zip.
 - Coming back to a place you left long ago can show the game's own textures
   for a moment before the enhanced ones return.
 - Ray tracing, and path tracing most of all, can drop below 60 fps.
-- Memory use still rises slowly over a long session (measured at 4K with path
-  tracing on DirectX 12: up to about 15 GB in 10 minutes). Restart the game if
-  your PC runs short.
+- With path tracing at 4K the game uses a lot of memory: about 14 GB after half an
+  hour on DirectX 12, where it levelled off. Restart the game if your PC runs short.
 - DLSS frame generation is not in this zip.
 - The 16:9 menu art generator needs an NVIDIA GPU and Python; without it,
   menus fill the screen sides with a soft edge blend.
 
 ## Checksum
 
-Next to the zip: `ShadowOfRome-Reforged-v0.2.0-windows-x64.zip.sha256`.
+Next to the zip: `ShadowOfRome-Reforged-v0.2.1-windows-x64.zip.sha256`.

@@ -11,6 +11,10 @@
 //! has it. Original (the default) changes nothing: the game runs bit for
 //! bit as before. The mini map scales the cones it reads the same way
 //! ([`scale`]), so they keep matching what the guards really see.
+//!
+//! While Octavianus wears a disguise ([`disguised`]) the guards see as in
+//! the original: some of them first turn and look round when they see him
+//! from afar, and that is the only chance to get behind them.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -21,6 +25,15 @@ const TARGET_CHECK_SIGHT: u32 = 0x0017_3c50;
 const TARGET_SEARCH_SIGHT: u32 = 0x0017_5590;
 /// `classEMNPC_CORE::mCtrl_attr`, bit 0x80: a stealth-rules guard.
 const CTRL_ATTR: u32 = 0x714;
+
+/// Whether the character work `who` is Octavianus in a disguise. A guard's
+/// AI asks for the same two bytes (its parameter 218: the target's kind
+/// +0x1 and +0x2) once it has spotted him: 0x10, 0x16 and 0x17 are the
+/// alarm at once, 0x11 to 0x15 are weighed first (how far away, what he
+/// does, what he carries).
+pub fn disguised(who: u32, mut byte: impl FnMut(u32) -> u8) -> bool {
+    who != 0 && who < 0x0200_0000 && byte(who + 1) == 0 && (0x11..=0x15).contains(&byte(who + 2))
+}
 
 /// How far and wide guards see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +142,10 @@ impl CallHook for Sight {
         if em == 0 || em >= 0x0200_0000 || cx.guest().read_u32(em + CTRL_ATTR) & 0x80 == 0 {
             return;
         }
+        let who = cx.guest().read_u32(crate::coop::PLAYER_SLOTS);
+        if disguised(who, |a| cx.guest().read_u8(a)) {
+            return;
+        }
         let half = call.int[ang] as i16 as i32;
         let (r, a) = scale(l, f32::from_bits(call.float[0].to_bits()), half);
         call.float[0] = sor_ps2::Ps2F32::from_bits(r.to_bits());
@@ -148,5 +165,14 @@ mod tests {
         for l in Level::ALL {
             assert_eq!(Level::parse(l.as_str()), Some(l));
         }
+    }
+
+    #[test]
+    fn a_disguise_is_told_from_the_plain_clothes() {
+        let of = |kind: [u8; 2]| disguised(0x1000, |a| kind[(a - 0x1001) as usize]);
+        assert!((0x11..=0x15).all(|k| of([0, k])));
+        assert!([0x00, 0x10, 0x16, 0x17].iter().all(|&k| !of([0, k])));
+        assert!(!of([1, 0x14]));
+        assert!(!disguised(0, |_| 0x14));
     }
 }

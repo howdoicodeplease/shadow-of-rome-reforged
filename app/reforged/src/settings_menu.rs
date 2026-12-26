@@ -2361,8 +2361,14 @@ impl SettingsMenu {
             }
             Item::MiniMapSize => d.minimap_size = cycle((d.minimap_size as usize).min(2), crate::minimap::SIZES.len()) as u8,
             Item::DropPrompt => d.drop_prompt = !d.drop_prompt,
-            Item::GuardNotice => d.guard_notice = !d.guard_notice,
-            Item::GuardAlarm => d.guard_alarm = !d.guard_alarm,
+            Item::GuardNotice => {
+                d.guard_notice = !d.guard_notice;
+                d.apply_octavian();
+            }
+            Item::GuardAlarm => {
+                d.guard_alarm = !d.guard_alarm;
+                d.apply_octavian();
+            }
             Item::MiniMapRange => d.minimap_range = cycle((d.minimap_range as usize).min(2), crate::minimap::RANGES.len()) as u8,
             Item::ShadowOverlap => {
                 d.shadow_merge = !d.shadow_merge;
@@ -5374,13 +5380,13 @@ fn help(item: Item, ctx: &Ctx) -> String {
         Item::Octavianus => "Play: the original game. Skip: Octavianus's stealth missions are skipped; the three rows below choose whether their cutscenes still play, whether a recap card tells what he learns, and whether the Fortune Coins they hold are added. Progress, saves and chapters stay as if the mission was played.".into(),
         Item::OctCutscenes => "Watch: a skipped mission's opening, middle and closing cutscenes still play, only the sneaking is skipped. Skip: straight to the end of the mission.".into(),
         Item::OctRecap => "After a skipped mission, a 16:9 card sums up what Octavianus saw and learned. Press Enter, Space or Cross to go on.".into(),
-        Item::GuardSight => "How far and how wide the guards in Octavianus's stealth missions see you. Original: as the game has it. Reduced: three quarters as far and a little narrower. Short: half as far and narrower. A guard still notices you right beside it, and walls block its view as before. Takes effect at once; the mini map's cones follow. Other enemies are not changed.".into(),
+        Item::GuardSight => "How far and how wide the guards in Octavianus's stealth missions see you. Original: as the game has it. Reduced: three quarters as far and a little narrower. Short: half as far and narrower. A guard still notices you right beside it, and walls block its view as before. While Octavianus wears a disguise they see as in the original. Takes effect at once; the mini map's cones follow. Other enemies are not changed.".into(),
         Item::OctCoins => "Add: the Fortune Coins a skipped mission holds (on the ground, in breakable objects and on guards) go into Octavianus's purse, as if he had picked them all up. Lose: no coins, like an unplayed mission.".into(),
         Item::TravelMap => "In game: the game's own map of Rome is drawn over the scene, with no map screen or fade; pick a place, or press Back, Start or Esc to stay where you are. Original: the game's own map screen.".into(),
         Item::MiniMap => "A round map in the top right corner with you in the middle, the guards around you and what each guard can see, worked out from the game's own guard AI: its view cone, the half circle right in front of it where it notices you even from the side, and (faint ring) how far it hears. Pale = calm, orange = getting suspicious, red = alert; up is where the camera looks. Walls also block a guard's view, which the map does not show. Stealth missions: only where guards follow the stealth rules (Octavianus's missions). Always: whenever you play. Off: the original game.".into(),
         Item::MiniMapSize => "How big the mini map is on screen.".into(),
         Item::GuardAlarm => "By shouting: only the guard who saw you knows. He shouts, and guards who can hear him join in (12 metres in the open, 6 through walls); after that he tells whoever he comes near. The others keep their rounds. All at once: the original game, every guard in the area knows where you are the moment one of them sees you.".into(),
-        Item::GuardNotice => "Gradually: a guard in Octavianus's stealth missions who sees you takes about a second to be sure, less when you are close or running, more when you crouch. A mark over him fills while he looks and empties when you get out of sight; red means he raises the alarm. Instantly: the original game, alarm at first sight.".into(),
+        Item::GuardNotice => "Gradually: a guard in Octavianus's stealth missions who sees you takes about a second to be sure, less when you are close or running, more when you crouch. A mark over him fills while he looks and empties when you get out of sight; red means he raises the alarm. In a disguise the guards behave as in the original: they get suspicious first and look round. Instantly: the original game, alarm at first sight.".into(),
         Item::DropPrompt => "Shows the key or controller button that drops what Octavianus holds, under his item box while he holds something. Off: the original game, which never says.".into(),
         Item::MiniMapRange => "How far the mini map reaches: Near about 15 m, Normal about 25 m, Far about 40 m from you to the edge.".into(),
         Item::TravelHub => "On: hold Select (or press the travel map key, M) anywhere outdoors in the hub to open the travel map; a quick tap of Select still does what it did. Not indoors, in missions or during scenes. Needs Travel map: In game.".into(),
@@ -6057,6 +6063,20 @@ mod tests {
         assert!(back.startup.debug_tools);
         assert_eq!(back.startup.render_stats, None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn guard_rows_reach_the_game_at_once() {
+        let (mut d, mut c) = fixture("guards");
+        let mut po = PadOptions::default();
+        let mut ctx = Ctx { display: &mut d, controls: &mut c, pad: &mut po, device: None };
+        let mut m = SettingsMenu::new();
+        for _ in 0..2 {
+            m.adjust(Item::GuardNotice, 1, &mut ctx);
+            assert_eq!(sor_machine::guard_notice::global().on(), ctx.display.guard_notice);
+            m.adjust(Item::GuardAlarm, 1, &mut ctx);
+            assert_eq!(sor_machine::guard_alarm::global().on(), ctx.display.guard_alarm);
+        }
     }
 
     #[test]

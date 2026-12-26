@@ -2,6 +2,13 @@
 
 What changed for players in each public version. Newest first.
 
+## 0.2.1 (26 December 2026)
+
+**Fixed**
+- When Octavianus was in disguise, guards never got suspicious and looked round, because Guards notice you (Gradually) and the shorter Guard sight settings hid the first look from them. That could leave a guard in a doorway facing ahead for good, with no way past him. In a disguise, guards now behave as in the original.
+- **Guards notice you** and **Guards alert others** (F1 > Game > Story) now switch at once, without restarting the game.
+- Everyone in an online game needs 0.2.1: it can't play with 0.2.0.
+
 ## 0.2.0 (24 December 2026)
 
 **New ways to play** (title menu > More Modes; each can be hidden in F1 > Extras > Extra modes)
