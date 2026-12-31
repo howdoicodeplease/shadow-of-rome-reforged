@@ -1,0 +1,45 @@
+# Temporary: how often the DirectX 12 tests stop on Windows, and where.
+name: DX12 check
+on:
+  push:
+    branches: [dx12-check]
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Loop
+        shell: pwsh
+        run: |
+          function Build($name) {
+            cargo test -p sor-native-rhi --test rt_dx12 --locked --no-run 2>&1 | Select-Object -Last 1
+            $exe = Get-ChildItem -Recurse target\debug -Filter 'rt_dx12-*.exe' | Sort-Object LastWriteTime | Select-Object -Last 1
+            Copy-Item $exe.FullName ".\$name.exe"
+            Copy-Item ($exe.FullName -replace '\.exe$','.pdb') . -ErrorAction SilentlyContinue
+          }
+          function Loop($name, $threads, $n) {
+            $bad = 0
+            foreach ($i in 1..$n) {
+              $o = & ".\$name.exe" --nocapture "--test-threads=$threads" 2>&1
+              if ($LASTEXITCODE -ne 0) { $bad++; if ($bad -le 2) { Write-Host "--- $name threads $threads run $i exit $LASTEXITCODE"; $o | Select-Object -Last 14 | Out-Host } }
+            }
+            Write-Host "RESULT $name threads=$threads : $bad of $n failed"
+          }
+          Build new
+          git fetch --depth 1 origin 7e59442d1f2d78caaffcf03d59a62051c8a7c955
+          git checkout FETCH_HEAD -- crates/rhi-dx12 crates/sor-native-rhi
+          Build v021
+          foreach ($t in 4, 1) { foreach ($e in 'new', 'v021') { Loop $e $t 50 } }
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Write-Host "cdb: $(Test-Path $cdb)"
+          if (Test-Path $cdb) {
+            $seen = 0
+            foreach ($i in 1..60) {
+              $o = & $cdb -g -G -c '~*k 25; q' ".\new.exe" --test-threads=4 2>&1
+              if ($o -match 'Access violation') { $seen++; Write-Host "=== STACKS run $i"; $o | Select-String -Pattern 'Access violation' -Context 6,170 | Out-Host; if ($seen -ge 2) { break } }
+            }
+          }
+          exit 0
