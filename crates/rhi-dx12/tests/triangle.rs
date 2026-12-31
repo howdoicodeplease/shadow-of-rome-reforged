@@ -12,10 +12,11 @@ use rhi_dx12::windows::Win32::Graphics::Dxgi::Common::*;
 use rhi_dx12::{Context, Options};
 use std::sync::Arc;
 
-/// One test, so one device, at a time. With one device closing while others
-/// work, Windows' software device (WARP) stops the whole test program with an
-/// access violation in about 1 of 15 runs; one at a time it never did in 180.
-/// The game has one device. Hold it from before the device to after it.
+/// One test, so one device, at a time. Windows' software device (WARP)
+/// sometimes stops the whole test program with an access violation in its own
+/// shader compiler (`d3d10warp!FeCleanup::Pass2`) when several devices
+/// compile at once: up to 22 of 50 runs here, none one at a time. The game has
+/// one device. Hold it from before the device to after it.
 fn one_device() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     ONE.lock().unwrap_or_else(|e| e.into_inner())

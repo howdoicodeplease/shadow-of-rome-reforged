@@ -11,6 +11,16 @@
 use sor_native::rt::gpu::*;
 use sor_native_rhi::rt_dx12::RtDx12;
 
+/// One test, so one device, at a time. Windows' software device (WARP)
+/// sometimes stops the whole test program with an access violation in its own
+/// shader compiler (`d3d10warp!FeCleanup::Pass2`) when several devices
+/// compile at once: up to 22 of 50 runs here, none one at a time. The game has
+/// one device. Hold it from before the device to after it.
+fn one_device() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn device() -> Option<RtDx12> {
     match RtDx12::standalone() {
         Ok(g) => Some(g),
@@ -123,6 +133,7 @@ fn near(a: f32, b: f32) -> bool {
 
 #[test]
 fn blas_tlas_two_instances() {
+    let _one = one_device();
     let Some(mut g) = rt_device() else { return };
     let t = trace_setup(&mut g);
     let verts = g.create_buffer("verts", 36, BufferUsage::GEOMETRY);
@@ -176,6 +187,7 @@ fn blas_tlas_two_instances() {
 
 #[test]
 fn blas_rebuilt_with_moved_vertices() {
+    let _one = one_device();
     let Some(mut g) = rt_device() else { return };
     let t = trace_setup(&mut g);
     let verts = g.create_buffer("verts", 36, BufferUsage::GEOMETRY);
@@ -244,6 +256,7 @@ fn fs_full(v: VOut) -> @location(0) vec4<f32> {
 
 #[test]
 fn raster_depth_greater_two_targets_then_rgb_only() {
+    let _one = one_device();
     let Some(mut g) = device() else { return };
     let pre = g.raster_pipeline(&RasterDesc {
         label: "test prepass",
@@ -334,6 +347,7 @@ fn raster_depth_greater_two_targets_then_rgb_only() {
 
 #[test]
 fn two_uniform_writes_between_dispatches() {
+    let _one = one_device();
     let Some(mut g) = device() else { return };
     let src = r#"
 @group(0) @binding(0) var<uniform> u: vec4<u32>;
@@ -363,6 +377,7 @@ fn main() {
 
 #[test]
 fn texture_array_layers_and_copy() {
+    let _one = one_device();
     let Some(mut g) = device() else { return };
     let src = r#"
 @group(0) @binding(0) var layers: texture_2d_array<f32>;
@@ -399,6 +414,7 @@ const COMMON: &str = include_str!("../../sor-native/src/backend/rt_common.wgsl")
 
 #[test]
 fn real_rt_pipelines() {
+    let _one = one_device();
     let Some(mut g) = rt_device() else { return };
     let common = format!("{PBR}\n{COMMON}\n");
     g.compute_pipeline("rt trace", &format!("enable wgpu_ray_query;\n{common}{}", include_str!("../../sor-native/src/backend/rt_trace.wgsl")), "main");
@@ -465,6 +481,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 #[test]
 fn joined_blas_tells_its_meshes_apart() {
+    let _one = one_device();
     let Some(mut g) = rt_device() else { return };
     let mut t = trace_setup(&mut g);
     t.pipe = g.compute_pipeline("joined test", JOINED, "main");
@@ -493,6 +510,7 @@ fn joined_blas_tells_its_meshes_apart() {
 /// in one call.
 #[test]
 fn joined_blas_updated_in_place() {
+    let _one = one_device();
     let Some(mut g) = rt_device() else { return };
     let t = trace_setup(&mut g);
     let verts = g.create_buffer("three", 108, BufferUsage::GEOMETRY);
@@ -515,6 +533,7 @@ fn joined_blas_updated_in_place() {
 
 #[test]
 fn blas_updated_in_place() {
+    let _one = one_device();
     let Some(mut g) = rt_device() else { return };
     let t = trace_setup(&mut g);
     let verts = g.create_buffer("verts", 36, BufferUsage::GEOMETRY);
@@ -546,6 +565,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 /// An array grown by a copy keeps every layer and level, and takes new ones.
 #[test]
 fn copied_layers_keep_every_level() {
+    let _one = one_device();
     let Some(mut g) = device() else { return };
     let array = |g: &mut RtDx12, layers| {
         let usage = ImageUsage { sampled: true, ..Default::default() };
@@ -594,6 +614,7 @@ fn main() {
 /// more of it with every frame.
 #[test]
 fn draws_on_when_the_view_heap_is_nearly_full() {
+    let _one = one_device();
     let Some(mut g) = device() else { return };
     let ctx = g.context().clone();
     let pipe = g.compute_pipeline("test put", PUT, "main");
