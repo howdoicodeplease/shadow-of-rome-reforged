@@ -56,8 +56,8 @@ const DISP_SLOT_CURSOR: u32 = 0x0033_c410;
 /// `classTITLE_TASK::task_init` (the title screen starts: no playthrough)
 /// and `move_to_continue` (the title's continue, from the file the boot
 /// loaded).
-const TITLE_TASK_INIT: u32 = 0x0013_fc30;
-const TITLE_TO_CONTINUE: u32 = 0x0013_e560;
+pub(crate) const TITLE_TASK_INIT: u32 = 0x0013_fc30;
+pub(crate) const TITLE_TO_CONTINUE: u32 = 0x0013_e560;
 /// `classTITLE_TASK` `mRno1` steps that leave the title: continue (from a
 /// loaded save) and a new game.
 pub const TITLE_STEP_CONTINUE: u8 = 4;
@@ -367,7 +367,11 @@ fn place_msg(e: &[u8]) -> Option<u16> {
     PLACE_BY_AREA.iter().find(|&&(a, s, _)| a == area && s == e[0x22]).map(|&(_, _, m)| m)
 }
 
-/// Every function [`hook`] looks at.
+/// Every function that reaches [`hook`]. One that is missing here never
+/// does after its first call: the runtime then runs the port straight away
+/// (`plain`), past its arm in `hook`. So it is still with the mission
+/// results' save question, their picture and the title's own steps (the
+/// loading card).
 pub(crate) const HOOKED: &[u32] = &[
     SAVE_SUB00,
     SAVE_SUB01,
@@ -381,6 +385,10 @@ pub(crate) const HOOKED: &[u32] = &[
     DISP,
     MESSAGE_PRINT,
     DISP_SLOT_CURSOR,
+    // A title starts: no playthrough, so a new game's first save never goes
+    // into the file played or saved last. Continue: that file goes on.
+    TITLE_TASK_INIT,
+    TITLE_TO_CONTINUE,
 ];
 
 /// Handles `addr` when it is a save or load step; `None` lets the call go

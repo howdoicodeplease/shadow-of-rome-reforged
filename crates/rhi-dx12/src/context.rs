@@ -381,6 +381,20 @@ impl Context {
         wait_fence(&self.fence, &self.event, v)
     }
 
+    /// Slots of the shader-visible view heap that are free: (all of them,
+    /// the most in a row).
+    pub fn view_heap_room(&self) -> (u32, u32) {
+        self.heaps.views.room()
+    }
+
+    /// Who holds the shader-visible view heap, in words (crash messages,
+    /// `SOR_DX12_STATS`).
+    pub fn view_heap_report(&self) -> String {
+        let (free, row) = self.view_heap_room();
+        let [pools, tables, ranges] = self.heaps.views_held();
+        format!("view heap: {free} of {} slots free, {row} in a row; held by native pools {pools}, bind groups {tables}, ray tracing {ranges}", crate::descriptors::VIEWS)
+    }
+
     /// The shader-visible heaps, for `SetDescriptorHeaps`.
     pub fn shader_heaps(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
         [Some(self.heaps.views.heap.clone()), Some(self.heaps.samplers.heap.clone())]

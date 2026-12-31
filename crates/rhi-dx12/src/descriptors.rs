@@ -5,6 +5,7 @@
 //! HLSL indexes directly).
 
 use crate::{DxCtx, Error, Result};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -93,6 +94,12 @@ impl RangeHeap {
         Ok(start)
     }
 
+    /// (slots free, slots of the largest free range), for diagnostics.
+    pub fn room(&self) -> (u32, u32) {
+        let f = self.free.lock().unwrap();
+        (f.iter().map(|r| r.1).sum(), f.iter().map(|r| r.1).max().unwrap_or(0))
+    }
+
     pub fn free(&self, start: u32, n: u32) {
         let mut f = self.free.lock().unwrap();
         let at = f.partition_point(|r| r.0 < start);
@@ -117,6 +124,23 @@ impl RangeHeap {
     }
 }
 
+/// Slots of the shader-visible view heap: every table of every renderer on
+/// the device (sor-gpu's bind groups, the native renderer, ray tracing)
+/// comes out of these. Every Direct3D 12 device takes 1,000,000 (resource
+/// binding tier 1); a slot is 32 bytes on NVIDIA and AMD.
+pub(crate) const VIEWS: u32 = 1_000_000;
+
+/// What the view heap's ranges were handed out for ([`Heaps::views_by`]).
+#[derive(Clone, Copy)]
+pub(crate) enum ViewUse {
+    /// `pipeline::DescriptorPool`.
+    Pool,
+    /// `gpu::Table` (sor-gpu's bind groups).
+    Table,
+    /// `rt::ViewRange` (ray tracing).
+    Range,
+}
+
 /// All heaps of a context.
 pub(crate) struct Heaps {
     pub rtv: SlotHeap,
@@ -125,6 +149,8 @@ pub(crate) struct Heaps {
     /// descriptor sets copy them into `views`.
     pub staging: SlotHeap,
     pub views: RangeHeap,
+    /// Slots held, by [`ViewUse`] (diagnostics).
+    views_by: [AtomicU32; 3],
     pub samplers: SlotHeap,
 }
 
@@ -134,8 +160,26 @@ impl Heaps {
             rtv: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8192, false, "render target")?,
             dsv: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2048, false, "depth")?,
             staging: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1 << 17, false, "staging view")?,
-            views: RangeHeap::new(device, 1 << 18)?,
+            views: RangeHeap::new(device, VIEWS)?,
+            views_by: Default::default(),
             samplers: SlotHeap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, crate::shader::SAMPLER_HEAP_SIZE, true, "sampler")?,
         })
+    }
+
+    /// `n` slots of the view heap in a row, for `of`.
+    pub fn take_views(&self, n: u32, of: ViewUse) -> Result<u32> {
+        let start = self.views.alloc(n)?;
+        self.views_by[of as usize].fetch_add(n, Ordering::Relaxed);
+        Ok(start)
+    }
+
+    pub fn give_views(&self, start: u32, n: u32, of: ViewUse) {
+        self.views.free(start, n);
+        self.views_by[of as usize].fetch_sub(n, Ordering::Relaxed);
+    }
+
+    /// Slots held as (pools, tables, ranges).
+    pub fn views_held(&self) -> [u32; 3] {
+        [0, 1, 2].map(|i| self.views_by[i].load(Ordering::Relaxed))
     }
 }

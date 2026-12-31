@@ -2,6 +2,13 @@
 
 What changed for players in each public version. Newest first.
 
+## 0.2.2 (31 December 2026)
+
+**Fixed**
+- Starting a New Game without closing the program first could make your next save overwrite the playthrough you had played or loaded before. A New Game now always gets a save file of its own.
+- With ray tracing on DirectX 12 the game could close with an error about "shader-visible descriptors" (its list of pictures and buffers for the graphics card had run full). The list is now four times as long, and the game uses it far more sparingly.
+- Everyone in an online game needs 0.2.2: it can't play with 0.2.1 or older.
+
 ## 0.2.1 (26 December 2026)
 
 **Fixed**

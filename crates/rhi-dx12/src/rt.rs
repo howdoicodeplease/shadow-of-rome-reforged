@@ -552,7 +552,7 @@ mod win {
 
     impl ViewRange {
         pub fn new(ctx: &Arc<Context>, len: u32) -> Result<Self> {
-            let start = ctx.heaps.views.alloc(len)?;
+            let start = ctx.heaps.take_views(len, crate::descriptors::ViewUse::Range)?;
             Ok(ViewRange { ctx: ctx.clone(), start, len })
         }
 
@@ -569,7 +569,7 @@ mod win {
 
     impl Drop for ViewRange {
         fn drop(&mut self) {
-            self.ctx.heaps.views.free(self.start, self.len);
+            self.ctx.heaps.give_views(self.start, self.len, crate::descriptors::ViewUse::Range);
         }
     }
 

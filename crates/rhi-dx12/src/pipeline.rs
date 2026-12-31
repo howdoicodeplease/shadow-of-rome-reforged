@@ -605,7 +605,7 @@ impl DescriptorPool {
     }
 
     pub fn with_capacity(ctx: &Arc<Context>, views: u32, sampler_slots: u32) -> Result<Self> {
-        let start = ctx.heaps.views.alloc(views)?;
+        let start = ctx.heaps.take_views(views, crate::descriptors::ViewUse::Pool)?;
         let indices = Buffer::new(ctx, sampler_slots.max(1) as u64 * 4, crate::resource::BufferUsage::STORAGE, MemoryLocation::CpuToGpu, "sampler indices")?;
         Ok(DescriptorPool {
             ctx: ctx.clone(),
@@ -739,6 +739,6 @@ impl DescriptorPool {
 
 impl Drop for DescriptorPool {
     fn drop(&mut self) {
-        self.ctx.heaps.views.free(self.start, self.cap);
+        self.ctx.heaps.give_views(self.start, self.cap, crate::descriptors::ViewUse::Pool);
     }
 }

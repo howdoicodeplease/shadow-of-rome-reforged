@@ -1,11 +1,12 @@
-# Shadow of Rome: Reforged v0.2.1
+# Shadow of Rome: Reforged v0.2.2
 
 **Early pre-release: it plays, but expect bugs.** A native PC port of
 *Shadow of Rome* (PS2, 2005, PAL SLES-52950), rebuilt in Rust from a
 decompilation, with a new PC engine around the game's own logic. **No game
 content is included:** you install the game from your own disc image.
 
-**0.2.1 is a small fix for 0.2.0.** If a guard blocked your way, update.
+**0.2.2 is a small fix, and everyone should update:** in 0.2.0 and 0.2.1 a New Game
+could overwrite an older playthrough's save.
 
 **Updating from an older version:** copy the files from this zip over your old folder and
 say yes to replacing them. Your installed game, settings and saves stay. Save
@@ -14,7 +15,7 @@ have not been tried in this one.
 
 ## New players
 
-1. Download `ShadowOfRome-Reforged-v0.2.1-windows-x64.zip` below and unzip it
+1. Download `ShadowOfRome-Reforged-v0.2.2-windows-x64.zip` below and unzip it
    into its own folder.
 2. Run `Shadow of Rome.exe`. If Windows shows "Windows protected your PC",
    click **More info**, then **Run anyway** (the exe is not signed).
@@ -25,12 +26,20 @@ If Windows says `VCRUNTIME140.dll` or `MSVCP140.dll` is missing, install
 Microsoft's [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 More help: `README.txt` in the zip.
 
+## Fixed in 0.2.2
+
+- Starting a New Game without closing the program first could make your next save overwrite the playthrough you had played or loaded before. A New Game now always gets a save file of its own.
+- With ray tracing on DirectX 12 the game could close with an error about "shader-visible descriptors" (its list of pictures and buffers for the graphics card had run full). The list is now four times as long, and the game uses it far more sparingly.
+
+**Lost a save this way?** Close the game and look in the `backups` folder inside your
+save folder: the game keeps copies of the last saves there.
+
+**Playing online:** everyone needs 0.2.2. It can't play with 0.2.1 or older.
+
 ## Fixed in 0.2.1
 
 - When Octavianus was in disguise, guards never got suspicious and looked round, because Guards notice you (Gradually) and the shorter Guard sight settings hid the first look from them. That could leave a guard in a doorway facing ahead for good, with no way past him. In a disguise, guards now behave as in the original.
 - **Guards notice you** and **Guards alert others** (F1 > Game > Story) now switch at once, without restarting the game.
-
-**Playing online:** everyone needs 0.2.1. It can't play with 0.2.0 or older.
 
 If you switched those two settings to the original because of this, you can switch them back.
 
@@ -116,4 +125,4 @@ If you switched those two settings to the original because of this, you can swit
 
 ## Checksum
 
-Next to the zip: `ShadowOfRome-Reforged-v0.2.1-windows-x64.zip.sha256`.
+Next to the zip: `ShadowOfRome-Reforged-v0.2.2-windows-x64.zip.sha256`.

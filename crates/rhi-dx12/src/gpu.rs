@@ -732,7 +732,7 @@ pub struct Table {
 
 impl Table {
     pub fn new(ctx: &Arc<Context>, len: u32) -> Result<Self> {
-        let first = if len > 0 { ctx.heaps.views.alloc(len)? } else { 0 };
+        let first = if len > 0 { ctx.heaps.take_views(len, crate::descriptors::ViewUse::Table)? } else { 0 };
         Ok(Table { ctx: ctx.clone(), first, len })
     }
 
@@ -814,7 +814,7 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         if self.len > 0 {
-            self.ctx.heaps.views.free(self.first, self.len);
+            self.ctx.heaps.give_views(self.first, self.len, crate::descriptors::ViewUse::Table);
         }
     }
 }

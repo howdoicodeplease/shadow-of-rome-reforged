@@ -41,7 +41,12 @@ const LISTS: usize = 96;
 const CHUNK: u64 = 4 << 20;
 const ALIGN: u64 = 256;
 const POOL_VIEWS: u32 = 16384;
-const POOL_SAMPLERS: u32 = 4096;
+/// Twice the views: no layout here has more sampler entries than that for
+/// its views (`fs_material`: 3 views, 4 entries), so a pool is full when its
+/// views are. With 4096 a pool of material tables was full after 1024 of
+/// them and three quarters of its views were never used, and each pool takes
+/// its views from the one heap all of Direct3D 12 draws from.
+const POOL_SAMPLERS: u32 = 2 * POOL_VIEWS;
 /// Frames a wrapped wgpu target may go unused before its views go.
 const TARGET_FRAMES: u64 = 3;
 
@@ -225,11 +230,13 @@ struct Persist {
     tex: HashMap<(usize, usize), DescriptorSet>,
     /// material key -> its maps' table.
     mat: HashMap<u64, DescriptorSet>,
+    /// Views in tables that point at nothing any more.
     leaked: u32,
 }
 
-/// Persistent path: kept tables left behind before all are made again.
-const LEAK_MAX: u32 = 16384;
+/// Persistent path: views of kept tables left behind before all are made
+/// again (two pools' worth).
+const LEAK_MAX: u32 = 2 * POOL_VIEWS;
 
 enum Draw {
     /// `mat`: a material draw's group 2 (`fs_material`); `roots`: the
@@ -839,6 +846,9 @@ impl Dx12Native {
         for p in &slot.pools {
             let _ = p.reset();
         }
+        // Pools the slot's last frame had no use for go back to the heap: one
+        // heavy frame would hold them for good. One spare stays.
+        slot.pools.truncate(slot.pool_at + 2);
         slot.pool_at = 0;
         slot.garbage = Garbage::default();
         self.poll_pack();
@@ -879,6 +889,8 @@ impl Dx12Native {
             gpipes,
             vram
         );
+        let kept = self.persist.as_ref().map_or((0, 0, [0; 4]), |p| (p.pools.len(), p.leaked, [p.model.len(), p.stage.len(), p.tex.len(), p.mat.len()]));
+        eprintln!("dx12 tables f{}: {}; frame pools {pools}, kept pools {} {:?} (models, levels, textures, materials), views left behind {}", self.frame, self.ctx.view_heap_report(), kept.0, kept.2, kept.1);
         if let Some((used, cap, blocks, allocs, top)) = self.ctx.memory_report(8) {
             let top: Vec<String> = top.iter().map(|(n, b, c)| format!("{n} {}M x{c}", b >> 20)).collect();
             eprintln!("dx12 mem f{}: allocations {} MiB in {allocs}, heaps {} MiB in {blocks}; top: {}", self.frame, used >> 20, cap >> 20, top.join(", "));
@@ -898,7 +910,7 @@ impl Dx12Native {
         if let Some(s) = p.pools.last().and_then(|pool| pool.alloc(layout).ok()) {
             return s;
         }
-        p.pools.push(DescriptorPool::with_capacity(&ctx, POOL_VIEWS, POOL_SAMPLERS).expect("native: descriptor pool"));
+        p.pools.push(new_pool(&ctx));
         p.pools.last().expect("pushed").alloc(layout).expect("native: descriptor set")
     }
 
@@ -909,10 +921,12 @@ impl Dx12Native {
 
     fn forget_mesh(&mut self, key: MeshKey) {
         if let Some(p) = self.persist.as_mut() {
-            let n = p.model.len() + p.stage.len();
+            let n = p.model.len();
             p.model.retain(|k, _| k.0 != key);
-            p.stage.remove(&key);
-            p.leaked += (n - p.model.len() - p.stage.len()) as u32;
+            p.leaked += (n - p.model.len()) as u32 * self.parts.model_set.table_len;
+            if p.stage.remove(&key).is_some() {
+                p.leaked += self.parts.stage_set.table_len;
+            }
         }
     }
 
@@ -920,14 +934,14 @@ impl Dx12Native {
         if let Some(p) = self.persist.as_mut() {
             let n = p.tex.len();
             p.tex.retain(|k, _| k.0 != img);
-            p.leaked += (n - p.tex.len()) as u32;
+            p.leaked += (n - p.tex.len()) as u32 * self.parts.tex_set.table_len;
         }
     }
 
     fn forget_material(&mut self, key: u64) {
         if let Some(p) = self.persist.as_mut() {
             if p.mat.remove(&key).is_some() {
-                p.leaked += 1;
+                p.leaked += self.parts.mat_set.table_len;
             }
         }
     }
@@ -1583,13 +1597,17 @@ impl Dx12Native {
     }
 }
 
+fn new_pool(ctx: &Arc<Context>) -> DescriptorPool {
+    DescriptorPool::with_capacity(ctx, POOL_VIEWS, POOL_SAMPLERS).unwrap_or_else(|e| panic!("native: descriptor pool: {e} ({})", ctx.view_heap_report()))
+}
+
 /// SAFETY of the calls: `cl` is recording; resources are live until the
 /// slot's fence passes.
 /// A set of `layout` from `slot`'s pools (a new pool when they are full).
 fn alloc_in(ctx: &Arc<Context>, slot: &mut Slot, layout: &SetLayout) -> DescriptorSet {
     loop {
         if slot.pool_at == slot.pools.len() {
-            slot.pools.push(DescriptorPool::with_capacity(ctx, POOL_VIEWS, POOL_SAMPLERS).expect("native: descriptor pool"));
+            slot.pools.push(new_pool(ctx));
         }
         match slot.pools[slot.pool_at].alloc(layout) {
             Ok(s) => return s,

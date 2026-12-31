@@ -3217,6 +3217,11 @@ mod plain_tests {
             }
         }
         assert!(n >= 12, "{n} checks found");
+        // Without these a new game keeps saving into the file played last,
+        // and Continue forgets which file it came from.
+        for a in [pcsave::TITLE_TASK_INIT, pcsave::TITLE_TO_CONTINUE] {
+            assert!(pcsave::HOOKED.contains(&a), "{a:#x} is missing from pcsave::HOOKED");
+        }
         for a in CHECKED.iter().chain(pcboot::HOOKED).chain(pcsave::HOOKED).chain(native::OBSERVED) {
             assert!(plain(*a).is_none(), "{a:#x}");
         }

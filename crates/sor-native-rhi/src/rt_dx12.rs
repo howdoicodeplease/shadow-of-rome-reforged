@@ -626,9 +626,10 @@ impl RtDx12 {
         if let Some((c, _)) = self.up.take() {
             self.cur.uploads.push(c);
         }
-        if let Some((v, _)) = self.views.take() {
-            self.cur.views.push(v);
-        }
+        // The views' range stays open: the next frame writes on behind this
+        // one's tables, and it is recycled with the frame that fills it (the
+        // fence passes that one last). A range a frame held a whole one of
+        // for a few hundred tables' views.
         let value = self.next_value;
         self.next_value += 1;
         self.ended = Some((value, std::mem::take(&mut self.cur)));
@@ -841,16 +842,33 @@ impl RtDx12 {
         (c.raw.clone(), off, c.address() + off)
     }
 
+    /// A new range for at least `n` views: [`VIEW_CHUNK`] of them, or what
+    /// the heap still has in a row.
+    fn new_views(&self, n: u32) -> ViewRange {
+        let mut len = VIEW_CHUNK;
+        loop {
+            match ViewRange::new(&self.ctx, len) {
+                Ok(v) => return v,
+                Err(_) if len / 2 >= n => len /= 2,
+                Err(_) if len > n => len = n,
+                Err(e) => {
+                    let held: usize = self.in_flight.iter().map(|f| f.1.views.len()).sum();
+                    panic!("rt_dx12: {n} shader-visible descriptors: {e} ({}; {} traced frames in flight hold {held} ranges, this one {})", self.ctx.view_heap_report(), self.in_flight.len(), self.cur.views.len());
+                }
+            }
+        }
+    }
+
     /// `n` contiguous shader-visible descriptors for this frame.
     fn table(&mut self, n: u32) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE) {
         assert!(n <= VIEW_CHUNK, "rt_dx12: a group with more than {VIEW_CHUNK} bindings");
-        if !self.views.as_ref().is_some_and(|(_, used)| used + n <= VIEW_CHUNK) {
+        if !self.views.as_ref().is_some_and(|(v, used)| used + n <= v.len) {
             if let Some((v, _)) = self.views.take() {
                 self.cur.views.push(v);
             }
-            let v = match self.views_pool.pop() {
-                Some(v) => v,
-                None => ViewRange::new(&self.ctx, VIEW_CHUNK).expect("rt_dx12: shader-visible descriptors"),
+            let v = match self.views_pool.iter().position(|v| v.len >= n) {
+                Some(i) => self.views_pool.swap_remove(i),
+                None => self.new_views(n),
             };
             self.views = Some((v, 0));
         }

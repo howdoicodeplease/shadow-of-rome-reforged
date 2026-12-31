@@ -578,3 +578,60 @@ fn copied_layers_keep_every_level() {
     let got: Vec<u32> = px.chunks_exact(4).map(|p| (p[0] * 255.0).round() as u32).collect();
     assert_eq!(got, (0..9).map(|i| i * 5 + 5).collect::<Vec<_>>());
 }
+
+/// Writes `v` into pixel `x` of a row.
+const PUT: &str = r#"
+@group(0) @binding(0) var<uniform> u: vec4<u32>;
+@group(0) @binding(1) var out_img: texture_storage_2d<r32float, write>;
+@compute @workgroup_size(1)
+fn main() {
+    textureStore(out_img, vec2<i32>(i32(u.y), 0), vec4<f32>(f32(u.x), 0.0, 0.0, 1.0));
+}
+"#;
+
+/// The heap every Direct3D 12 user shares has no 4096 slots in a row left
+/// (only holes of 1024): frames are still drawn, right, and without taking
+/// more of it with every frame.
+#[test]
+fn draws_on_when_the_view_heap_is_nearly_full() {
+    let Some(mut g) = device() else { return };
+    let ctx = g.context().clone();
+    let pipe = g.compute_pipeline("test put", PUT, "main");
+    const N: u32 = 64;
+    let out = g.create_image(&ImageDesc {
+        label: "out",
+        width: N,
+        height: 1,
+        layers: 1,
+        format: Format::R32Float,
+        usage: ImageUsage { sampled: false, storage: true, target: false },
+    });
+    let ub = g.create_buffer("u", 16, BufferUsage::UNIFORM);
+    let binds = [Bind::new(0, 0, uniform(ub, 16)), Bind::new(0, 1, Res::StorageImage(out))];
+
+    let mut held = Vec::new();
+    for len in [1024, 1] {
+        while let Ok(v) = rhi_dx12::rt::ViewRange::new(&ctx, len) {
+            held.push(Some(v));
+        }
+    }
+    assert_eq!(ctx.view_heap_room(), (0, 0));
+    for i in 0..8 {
+        held[i * 2] = None;
+    }
+    assert_eq!(ctx.view_heap_room(), (8 * 1024, 1024));
+
+    let mut least = u32::MAX;
+    // Enough frames to go around every hole more than once.
+    for frame in 0..200u32 {
+        for x in 0..N {
+            g.write_buffer(ub, 0, &bytes_u32(&[frame * 100 + x, x, 0, 0]));
+            g.dispatch(pipe, &binds, [1, 1, 1]);
+        }
+        let want: Vec<f32> = (0..N).map(|x| (frame * 100 + x) as f32).collect();
+        assert_eq!(f32s(&g.read_image(out).unwrap()), want, "frame {frame}");
+        least = least.min(ctx.view_heap_room().0);
+    }
+    eprintln!("{}; least free {least}", ctx.view_heap_report());
+    assert!(least >= 4 * 1024, "the frames took more and more of the heap: {least} slots left");
+}
