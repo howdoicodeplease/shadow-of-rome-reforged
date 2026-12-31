@@ -12,6 +12,15 @@ use rhi_dx12::windows::Win32::Graphics::Dxgi::Common::*;
 use rhi_dx12::{Context, Options};
 use std::sync::Arc;
 
+/// One test, so one device, at a time. With one device closing while others
+/// work, Windows' software device (WARP) stops the whole test program with an
+/// access violation in about 1 of 15 runs; one at a time it never did in 180.
+/// The game has one device. Hold it from before the device to after it.
+fn one_device() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn ctx() -> Option<Arc<Context>> {
     match Context::new(&Options {
         validation: std::env::var("RHI_DX12_VALIDATION").is_ok(),
@@ -74,6 +83,7 @@ fn read(ctx: &Arc<Context>, img: &Image, from: Use) -> Vec<u8> {
 
 #[test]
 fn triangle_with_depth_and_push_constants() {
+    let _one = one_device();
     let Some(ctx) = ctx() else { return };
     let (w, h) = (64u32, 64u32);
     let color = Image::new(&ctx, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, ImageUsage::COLOR_TARGET | ImageUsage::COPY_SRC, 1, "color").unwrap();
@@ -149,6 +159,7 @@ fn triangle_with_depth_and_push_constants() {
 
 #[test]
 fn compute_writes_a_storage_buffer() {
+    let _one = one_device();
     let Some(ctx) = ctx() else { return };
     let src = r#"
 @group(0) @binding(0) var<storage, read_write> data: array<u32>;
@@ -196,6 +207,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 fn sampled_texture_through_a_set() {
     // Exercises the parts rhi-vk's tests leave to the descriptor sets here:
     // a uniform buffer, a texture, and a sampler through naga's sampler heap.
+    let _one = one_device();
     let Some(ctx) = ctx() else { return };
     let src = r#"
 struct U { scale: vec4<f32> }
@@ -285,6 +297,7 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 
 #[test]
 fn frames_in_flight_cycle() {
+    let _one = one_device();
     let Some(ctx) = ctx() else { return };
     let mut frames = rhi_dx12::cmd::Frames::new(&ctx, 3).unwrap();
     for _ in 0..10 {
