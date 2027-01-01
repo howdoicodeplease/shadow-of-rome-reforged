@@ -2,6 +2,13 @@
 
 What changed for players in each public version. Newest first.
 
+## 0.2.3 (1 January 2027)
+
+**Fixed**
+- With a frame rate cap on (F1: Frame rate cap), loading a save or changing area could leave the game standing still for minutes, most often where a movie follows.
+- The game could freeze for good at a movie while it waited for the movie's data. It now keeps going until the data is there, and skips a movie whose data never comes.
+- Online, 0.2.3 and 0.2.2 can play together.
+
 ## 0.2.2 (31 December 2026)
 
 **Fixed**

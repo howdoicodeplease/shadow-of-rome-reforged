@@ -75,6 +75,7 @@ pub mod hooks;
 pub mod import;
 pub mod iop;
 pub mod mem;
+mod movie_wait;
 pub mod native;
 pub mod pcboot;
 pub mod pcsave;
@@ -236,6 +237,8 @@ pub struct Machine {
     /// Ticks since the game last asked for a movie frame (host only, not in
     /// snapshots; see [`transition::covered`]).
     pub movie_quiet: u32,
+    /// How long the movie player has waited for data (`movie_wait`).
+    movie_wait: movie_wait::Waited,
     /// [`plain`] of the functions called lately, by a few bits of their
     /// address: the whole table is spread over 2 MB, and a call that looks
     /// there mostly waits for memory.
@@ -646,6 +649,7 @@ impl Machine {
             movie_forced: None,
             near: Box::new([(u32::MAX, None); NEAR]),
             movie_quiet: u32::MAX,
+            movie_wait: Default::default(),
             cam_mouse: None,
             orbit: None,
             camera_shared: false,
@@ -748,6 +752,8 @@ fn ported(addr: u32) -> Option<GenFn> {
 /// one of those compares `addr` with belongs here or in the lists
 /// [`plain`] adds, or its check never runs.
 const CHECKED: &[u32] = &[
+    movie_wait::NO_DATA,
+    movie_wait::WAIT_SEMA,
     EV_SCHEDULER_MAIN,
     MOVIE_GET_FRAME,
     AUDIENCE_MOVE,
@@ -1536,6 +1542,11 @@ impl Ctx<'_> {
             }
         }
         let arg0 = int.first().copied().unwrap_or(0) as u32;
+        if addr == movie_wait::NO_DATA {
+            self.m().movie_wait = Default::default();
+        } else if addr == movie_wait::WAIT_SEMA {
+            self.movie_wait();
+        }
         if addr == live::TASK_MOVE_MAIN {
             let (tid, real) = (self.tid, self.trial.is_none());
             let m = self.m();

@@ -1,12 +1,12 @@
-# Shadow of Rome: Reforged v0.2.2
+# Shadow of Rome: Reforged v0.2.3
 
 **Early pre-release: it plays, but expect bugs.** A native PC port of
 *Shadow of Rome* (PS2, 2005, PAL SLES-52950), rebuilt in Rust from a
 decompilation, with a new PC engine around the game's own logic. **No game
 content is included:** you install the game from your own disc image.
 
-**0.2.2 is a small fix, and everyone should update:** in 0.2.0 and 0.2.1 a New Game
-could overwrite an older playthrough's save.
+**0.2.3 is a small fix for two freezes around movies and loading.** If you have 0.2.1 or
+older, do update: there a New Game could overwrite an older playthrough's save.
 
 **Updating from an older version:** copy the files from this zip over your old folder and
 say yes to replacing them. Your installed game, settings and saves stay. Save
@@ -15,7 +15,7 @@ have not been tried in this one.
 
 ## New players
 
-1. Download `ShadowOfRome-Reforged-v0.2.2-windows-x64.zip` below and unzip it
+1. Download `ShadowOfRome-Reforged-v0.2.3-windows-x64.zip` below and unzip it
    into its own folder.
 2. Run `Shadow of Rome.exe`. If Windows shows "Windows protected your PC",
    click **More info**, then **Run anyway** (the exe is not signed).
@@ -26,6 +26,14 @@ If Windows says `VCRUNTIME140.dll` or `MSVCP140.dll` is missing, install
 Microsoft's [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 More help: `README.txt` in the zip.
 
+## Fixed in 0.2.3
+
+- With a frame rate cap on (F1: Frame rate cap), loading a save or changing area could leave the game standing still for minutes, most often where a movie follows.
+- The game could freeze for good at a movie while it waited for the movie's data. It now keeps going until the data is there, and skips a movie whose data never comes.
+
+**Playing online:** 0.2.3 can play with 0.2.2, but not with 0.2.1 or older. The freezes
+are only gone for players who have 0.2.3.
+
 ## Fixed in 0.2.2
 
 - Starting a New Game without closing the program first could make your next save overwrite the playthrough you had played or loaded before. A New Game now always gets a save file of its own.
@@ -33,8 +41,6 @@ More help: `README.txt` in the zip.
 
 **Lost a save this way?** Close the game and look in the `backups` folder inside your
 save folder: the game keeps copies of the last saves there.
-
-**Playing online:** everyone needs 0.2.2. It can't play with 0.2.1 or older.
 
 ## Fixed in 0.2.1
 
@@ -125,4 +131,4 @@ If you switched those two settings to the original because of this, you can swit
 
 ## Checksum
 
-Next to the zip: `ShadowOfRome-Reforged-v0.2.2-windows-x64.zip.sha256`.
+Next to the zip: `ShadowOfRome-Reforged-v0.2.3-windows-x64.zip.sha256`.

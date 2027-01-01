@@ -66,7 +66,10 @@ impl Pacer {
     }
 
     /// A frame was drawn at `now`: the next one is due one period after
-    /// this one's slot.
+    /// this one's slot, and never more than one period after `now`. Redraws
+    /// that do not wait for their slot (the hidden ones of an area change)
+    /// would otherwise each push it a period further: thousands of them at a
+    /// 60 fps cap stood the game still for minutes.
     pub fn drawn(&mut self, cap: u32, now: Instant) {
         let Some(p) = Self::period(cap) else {
             self.next = None;
@@ -75,7 +78,7 @@ impl Pacer {
         self.cap = cap;
         self.next = Some(match self.next {
             // On time, or less than a period late: keep the rhythm.
-            Some(slot) if now < slot + p => slot + p,
+            Some(slot) if now < slot + p => (slot + p).min(now + p),
             // First frame or a stall: start from now.
             _ => now + p,
         });
@@ -130,6 +133,20 @@ mod tests {
         let late = t0 + Duration::from_millis(500);
         p.drawn(100, late);
         assert_eq!(p.next, Some(late + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn redraws_without_waiting_do_not_pile_up() {
+        // An area change redraws thousands of times without waiting.
+        let mut p = Pacer::default();
+        let t0 = Instant::now();
+        let mut now = t0;
+        for _ in 0..7000 {
+            p.drawn(60, now);
+            now += Duration::from_micros(200);
+        }
+        let last = now - Duration::from_micros(200);
+        assert_eq!(p.next, Some(last + Pacer::period(60).unwrap()));
     }
 
     #[test]
